@@ -11,7 +11,11 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
-#include <cstdlib>
+#include <cstdlib> // aidevgenengine: getenv/atoi for the AIDEV_* flags (O1, O2, K1)
+
+#if defined(__AVX2__)
+#include <immintrin.h> // aidevgenengine: AVX2 intrinsics for the fused Gated DeltaNet kernel (K1)
+#endif
 
 // ggml_compute_forward_dup
 
@@ -11396,6 +11400,105 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+
+// aidevgenengine (K1): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's scalar
+// code path below, byte-for-byte unchanged. Set to 1 = the fused AVX2 path (ggml_compute_forward_
+// gated_delta_net_fast_token), used only where it is applicable (see use_fast_gdn below); every
+// configuration it cannot handle falls back to the unchanged scalar code in the same function.
+static int aidev_fused_gdn_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_FUSED_GDN");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+// aidevgenengine: ported from third_party/ik_llama.cpp ggml/src/iqk/iqk_mul_mat.cpp:2081-2267
+// (iqk_fused_delta_net_impl / the AVX2 branch of it, called from ggml.c:26252-26257; MIT license,
+// notice kept in licenses/), changed:
+//  - ik stores the state column-major (state[row + col*head_dim]) and sweeps per-column, each
+//    column contiguous over "row"; our state is stored "transposed" (s_out[j*S_v + i] == S[i][j],
+//    see the comment above ggml_compute_forward_gated_delta_net_one_chunk), row j contiguous over
+//    i. The loops below are written against OUR layout (sweep per output row j, contiguous over
+//    the contraction index i) instead of ik's; the arithmetic is the same fusion ik uses:
+//      1. one pass computing kqsum = dot(k, q) once per token (shared by every row);
+//      2. one pass that reads each row of the OLD (pre-update) state exactly once and reduces it
+//         against both k and q simultaneously (ik's fused v_prime/out_val column sweep), instead
+//         of the scalar path's 4 separate passes over the S_v x S_v matrix (vec_scale, vec_dot x k,
+//         vec_mad, vec_dot x q);
+//      3. one update pass writing new_state[j] = decay*old_state[j] + delta[j]*k in place.
+//    This algebraic reorganization is derived and checked in the K1 commit message / notes; it
+//    computes the identical delta[j] and attn_data[j] formulas as the scalar path, just from the
+//    old (pre-decay, pre-update) state read once instead of a decayed-then-updated state read
+//    twice, so the float summation order differs from the scalar path (fewer, differently-ordered
+//    adds) and results match only within float tolerance, not bit-for-bit.
+//  - no gqa/repeat-type handling here (ik's qkv_head_offset_kq / repeat_type): the caller already
+//    resolved Q/K broadcast (iq1/ik1, GQA) before computing k_d/q_d, so this function only does the
+//    per-(head,token) S_v x S_v state math.
+//  - ik's K-slot-less "saved_steps" (per-token intermediate state dump) and its no-AVX2/NEON
+//    variants are not ported; our K-slot snapshots and rs_replay stay on the scalar path (see
+//    use_fast_gdn below).
+static inline float aidev_hsum256_ps(__m256 v) {
+    __m128 lo   = _mm256_castps256_ps128(v);
+    __m128 hi   = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(lo);
+    __m128 sums = _mm_add_ps(lo, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+// S_v must be a multiple of 8 (checked by the caller via use_fast_gdn); s_out is S_v*S_v floats,
+// row j contiguous ([j*S_v .. j*S_v+S_v)); k_d/q_d/v_d are S_v contiguous floats each; delta is a
+// scratch buffer of >= S_v floats (the caller's existing per-thread "delta" wdata scratch); attn_data
+// is the S_v-float output slice for this (head, seq, token).
+static void ggml_compute_forward_gated_delta_net_fast_token(
+        float * s_out, const float * k_d, const float * q_d, const float * v_d,
+        float decay, float beta_val, float scale, int64_t S_v,
+        float * delta, float * attn_data) {
+
+    // one scalar dot(k, q), shared by every row this token (ik's kq_sum / attn_score)
+    __m256 acc_kq = _mm256_setzero_ps();
+    for (int64_t i = 0; i < S_v; i += 8) {
+        acc_kq = _mm256_fmadd_ps(_mm256_loadu_ps(k_d + i), _mm256_loadu_ps(q_d + i), acc_kq);
+    }
+    const float attn_score = aidev_hsum256_ps(acc_kq) * scale;
+
+    // pass 1: read each row of the OLD state once, reduce it against both k and q (ik's fused
+    // v_prime/out_val sweep, adapted to our row-contiguous layout)
+    for (int64_t j = 0; j < S_v; ++j) {
+        const float * row = s_out + j * S_v;
+        __m256 acc_k = _mm256_setzero_ps();
+        __m256 acc_q = _mm256_setzero_ps();
+        for (int64_t i = 0; i < S_v; i += 8) {
+            __m256 s = _mm256_loadu_ps(row + i);
+            acc_k = _mm256_fmadd_ps(s, _mm256_loadu_ps(k_d + i), acc_k);
+            acc_q = _mm256_fmadd_ps(s, _mm256_loadu_ps(q_d + i), acc_q);
+        }
+        const float kdot_old = aidev_hsum256_ps(acc_k);
+        const float qdot_old = aidev_hsum256_ps(acc_q);
+
+        delta[j]      = (v_d[j] - decay * kdot_old) * beta_val;
+        attn_data[j]  = decay * qdot_old * scale + delta[j] * attn_score;
+    }
+
+    // pass 2: new_state[j][:] = decay * old_state[j][:] + delta[j] * k[:], in place
+    const __m256 vdecay = _mm256_set1_ps(decay);
+    for (int64_t j = 0; j < S_v; ++j) {
+        float * row = s_out + j * S_v;
+        const __m256 vdelta = _mm256_set1_ps(delta[j]);
+        for (int64_t i = 0; i < S_v; i += 8) {
+            __m256 s = _mm256_loadu_ps(row + i);
+            s = _mm256_fmadd_ps(vdelta, _mm256_loadu_ps(k_d + i), _mm256_mul_ps(s, vdecay));
+            _mm256_storeu_ps(row + i, s);
+        }
+    }
+}
+#endif // __AVX2__ && __FMA__
+
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
@@ -11449,6 +11552,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * src_n_rep = dst->src[9];
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+
+    // aidevgenengine (K1): eligibility for the fused AVX2 path (AIDEV_FUSED_GDN=1). qwen4exp only
+    // ever uses the single-scalar-gate branch (!kda, src_g->ne[0] == 1), so that is all this ports;
+    // anything else (per-channel gate, rs_replay pending tokens, K-slot snapshots, an S_v not a
+    // multiple of 8, or no AVX2+FMA at compile time) falls back to the scalar code unchanged.
+#if defined(__AVX2__) && defined(__FMA__)
+    const bool use_fast_gdn = aidev_fused_gdn_enabled() && !kda && !src_pk && K == 1 && S_v % 8 == 0;
+#else
+    const bool use_fast_gdn = false;
+#endif
 
     const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
     const int ith = params->ith;
@@ -11553,6 +11666,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
+#if defined(__AVX2__) && defined(__FMA__)
+            if (use_fast_gdn) {
+                // aidevgenengine (K1): fused AVX2 path, see ggml_compute_forward_gated_delta_net_
+                // fast_token above for the derivation (same delta[j]/attn_data[j] formulas as the
+                // scalar branch below, computed from one read of the old state instead of two).
+                const float decay = expf(g_d[0]);
+                ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
+            } else
+#endif
+            {
             if (kda) {
                 // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
@@ -11584,6 +11707,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                 attn_data[j] = sum * scale;
             }
+            } // !use_fast_gdn
 
             attn_data += S_v * H; // advance to next token
 
