@@ -1846,7 +1846,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_all = hparams.n_layer_all;
     const int n_gpu_layers = this->n_gpu_layers();
 
-    const bool use_mmap_buffer = true;
+    bool use_mmap_buffer = true;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
@@ -1986,6 +1986,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+    }
+
+    // aidevgenengine K4 (AIDEV_MERGE_UP_GATE): a merged ffn_gate_up_exps tensor has no gguf entry of its
+    // own, so the mmap zero-copy buffer path below (which only ever assigns ->data to tensors it finds by
+    // name in weights_map) would leave it with ->data == nullptr forever; force the real allocate-and-copy
+    // path instead, same tradeoff ik_llama.cpp's own loader takes for the same reason
+    // (`use_mmap_buffer &= !merged` throughout src/llama-load-tensors.cpp). This affects loading speed/peak
+    // transient RAM only, not any tensor's values, and only when at least one layer actually merged.
+    if (!aidev_merged_gate_up.empty()) {
+        use_mmap_buffer = false;
     }
 
     ml.done_getting_tensors();
@@ -2155,6 +2165,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return false;
         }
     }
+
+    // aidevgenengine K4 (AIDEV_MERGE_UP_GATE): load_all_data() above skipped every merged ffn_gate_up_exps
+    // tensor (it has no weights_map entry of its own); load its gate/up halves now that its buffer, and
+    // every other tensor's data, exist. ml.mappings is still intact here (use_mmap_buffer is false
+    // whenever this is non-empty, so the mapping-keep-alive block below never runs for this load).
+    apply_merged_gate_up_exps(ml);
 
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
@@ -4428,6 +4444,18 @@ int32_t llama_model_set_moe_experts_per_layer(struct llama_model * model, const 
 // llama_model_base
 //
 
+// aidevgenengine K4: AIDEV_MERGE_UP_GATE, read once and cached (brief rule 1). Unset or 0: today's code
+// path, byte-for-byte unchanged (separate ffn_up_exps/ffn_gate_exps). Set to 1: merge them at load time
+// into one ffn_gate_up_exps tensor where possible (see try_merge_gate_up_exps()).
+static bool aidev_merge_up_gate_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_MERGE_UP_GATE");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 llama_model_base::llama_model_base(const struct llama_model_params & params) : llama_model(params), model(this), tn(model->arch),
     TENSOR_DUPLICATED     (llama_model_loader::TENSOR_DUPLICATED),
     TENSOR_NOT_REQUIRED   (llama_model_loader::TENSOR_NOT_REQUIRED),
@@ -4454,9 +4482,151 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
 
     layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", bid), {n_embd_, n_ff_ * 2, n_expert_}, TENSOR_NOT_REQUIRED);
     if (layer.ffn_gate_up_exps == nullptr) {
+        // aidevgenengine K4 (ID K4, env AIDEV_MERGE_UP_GATE, off by default): the gguf has no pre-merged
+        // ffn_gate_up_exps key (that case was handled above); try merging the separate ffn_up_exps and
+        // ffn_gate_exps tensors into one at load time instead, so the graph still runs one routed matmul
+        // per layer. Ported from ik_llama.cpp src/llama-load-tensors.cpp:6292-6316
+        // (create_std_ffn_exps()) and :6222-6294 (merge_up_gate_exps(), MIT license); changed: uses our
+        // create_tensor()'s own buft/context selection via the new TENSOR_PROBE_BUFT flag instead of
+        // re-deriving it, defers the actual data load to apply_merged_gate_up_exps() (see there for why),
+        // and is unconditionally off unless AIDEV_MERGE_UP_GATE=1.
+        if (aidev_merge_up_gate_enabled() && try_merge_gate_up_exps(layer, bid, n_embd_, n_ff_, n_expert_, flags)) {
+            return;
+        }
         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
     }
+}
+
+bool llama_model_base::try_merge_gate_up_exps(llama_layer & layer, int bid,
+        int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
+    GGML_ASSERT(ml != nullptr);
+
+    const LLM_TN_IMPL tn_gate = tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid);
+    const LLM_TN_IMPL tn_up   = tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid);
+
+    // decline quietly (keep the separate tensors, exact behaviour unaffected) whenever the merge does not
+    // trivially apply; only real I/O errors below are allowed to throw
+    const ggml_tensor * g_meta = ml->get_tensor_meta(tn_gate.str().c_str());
+    const ggml_tensor * u_meta = ml->get_tensor_meta(tn_up.str().c_str());
+    if (g_meta == nullptr || u_meta == nullptr) {
+        return false;
+    }
+    if (g_meta->type != u_meta->type ||
+        g_meta->ne[0] != u_meta->ne[0] || g_meta->ne[1] != u_meta->ne[1] || g_meta->ne[2] != u_meta->ne[2] ||
+        g_meta->ne[1] != n_ff_ || g_meta->ne[2] != n_expert_) {
+        // ik_llama.cpp's merge_up_gate_exps() allows ne[1] (n_ff) to differ between gate and up and sums
+        // them; our build_moe_ffn gate_up_exps split (llama-graph.cpp ~2645: "n_ff = gate_up->ne[0] / 2")
+        // requires an exact even half each, so we require ne[1] to already match instead
+        return false;
+    }
+    if (ggml_needs_scale(g_meta->type)) {
+        // NVFP4/F8 formats carry a separate weight-scale tensor; out of scope for the load-time merge (none
+        // of our Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ4_NL/IQ3_S/F32/BF16/F16 quant types need one)
+        return false;
+    }
+    // qwen4exp never writes an ffn_up_exps/ffn_gate_exps bias; decline rather than silently drop one if a
+    // future gguf ever has one
+    if (ml->get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_EXPS, "bias", bid).str().c_str()) != nullptr ||
+        ml->get_tensor_meta(tn(LLM_TENSOR_FFN_UP_EXPS,   "bias", bid).str().c_str()) != nullptr) {
+        return false;
+    }
+
+    const buft_list_t * buft_list_layer = (size_t) bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(bid).buft_list : pimpl->dev_output.buft_list;
+
+    // probe where create_tensor() would place each tensor, without creating it (see TENSOR_PROBE_BUFT)
+    ml->probed_buft = nullptr;
+    ml->create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+            buft_list_layer, tn_gate, { n_embd_, n_ff_, n_expert_ }, flags | llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_PROBE_BUFT);
+    ggml_backend_buffer_type_t gate_buft = ml->probed_buft;
+    ggml_context *             gate_ctx  = ml->probed_ctx;
+    const bool                 gate_lazy = ml->probed_is_lazy;
+
+    ml->probed_buft = nullptr;
+    ml->create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+            buft_list_layer, tn_up, { n_embd_, n_ff_, n_expert_ }, flags | llama_model_loader::TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_PROBE_BUFT);
+    ggml_backend_buffer_type_t up_buft = ml->probed_buft;
+    ggml_context *             up_ctx  = ml->probed_ctx;
+    const bool                 up_lazy = ml->probed_is_lazy;
+
+    if (gate_buft == nullptr || up_buft == nullptr || gate_ctx != up_ctx || gate_lazy || up_lazy) {
+        // different buffer type/context (e.g. a --override-tensor regex that targets only one of the two)
+        // or --lazy-mode read-on-demand (merging would defeat the point of reading lazily): keep the
+        // separate tensors, exact behaviour is unaffected either way
+        return false;
+    }
+
+    // apply_merged_gate_up_exps() below loads each expert's gate/up half with its own partial,
+    // non-zero-offset ggml_backend_tensor_set() call. A plain host (CPU/GPU) buffer supports that, but a
+    // CPU "extra" buffer that repacks weights into a transformed SIMD layout (ggml-cpu/repack.cpp, used for
+    // IQ4_XS/IQ3_S/Q4_0-family repacking) only accepts one whole-tensor write
+    // (ggml_backend_cpu_repack_buffer_set_tensor() asserts offset == 0); keep the separate tensors there.
+    {
+        ggml_backend_dev_t gate_dev = ggml_backend_buft_get_device(gate_buft);
+        if (gate_dev != nullptr && ggml_backend_dev_type(gate_dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            !ggml_backend_buft_is_host(gate_buft)) {
+            return false;
+        }
+    }
+
+    // the actual merged weight: same ne/type build_moe_ffn's gate_up_exps branch already expects (it is
+    // the same tensor GPT-OSS-style archs get for free when the gguf already stores it pre-merged)
+    ggml_tensor * merged = ggml_new_tensor_3d(gate_ctx, g_meta->type, n_embd_, n_ff_ * 2, n_expert_);
+    ggml_format_name(merged, "blk.%d.ffn_gate_up_exps.weight", bid);
+
+    // create_tensor() would have counted the separate gate/up tensors as created; the probes above
+    // deliberately did not (see TENSOR_PROBE_BUFT), so account for both here instead
+    ml->n_created += 2;
+
+    layer.ffn_gate_up_exps = merged;
+
+    aidev_merged_gate_up.push_back({ merged, tn_gate.str(), tn_up.str(), n_ff_, n_expert_ });
+
+    return true;
+}
+
+// AIDEV_MERGE_UP_GATE: populate every pending merged ffn_gate_up_exps tensor with the real gate/up bytes.
+//
+// Why this runs separately from the normal load, instead of letting load_all_data() load it like any other
+// tensor: llm_graph_context::build_moe_ffn's gate_up_exps branch needs one routed matmul per expert, i.e.
+// each expert's gate and up rows contiguous *within that expert's slab* (merged's own standard contiguous
+// layout, ne = [n_embd, 2*n_ff, n_expert], nb[2] = nb[1]*2*n_ff - the same layout GPT-OSS-style pre-merged
+// gguf tensors already use). But the gguf stores ffn_gate_exps and ffn_up_exps as two whole, separate
+// tensors (each itself contiguous over all experts), so no single ggml view with linear strides can read
+// "gate of every expert, then up of every expert" out of that source data as "gate+up interleaved per
+// expert" without an actual reshuffle: a per-expert scatter copy is unavoidable. This loop is exactly that
+// copy, done once per expert per merged layer, using ggml_backend_tensor_set() the same way load_all_data()
+// already does for every other tensor; nothing here changes the weight values.
+void llama_model_base::apply_merged_gate_up_exps(llama_model_loader & ml) {
+    if (aidev_merged_gate_up.empty()) {
+        return;
+    }
+
+    size_t scratch_cap = 0;
+    std::vector<uint8_t> scratch; // only touched when the file is not memory-mapped
+
+    for (const auto & m : aidev_merged_gate_up) {
+        const llama_model_loader::llama_tensor_weight & gw = ml.require_weight(m.gate_name.c_str());
+        const llama_model_loader::llama_tensor_weight & uw = ml.require_weight(m.up_name.c_str());
+
+        const size_t chunk_bytes = (size_t) m.merged->nb[1] * (size_t) m.n_ff; // one expert's gate (or up) half
+        if (!ml.use_mmap && chunk_bytes > scratch_cap) {
+            scratch.resize(chunk_bytes);
+            scratch_cap = chunk_bytes;
+        }
+
+        for (int64_t e = 0; e < m.n_expert; ++e) {
+            const size_t slab_offset = (size_t) e * (size_t) m.merged->nb[2]; // start of expert e's gate+up slab
+
+            const void * gate_src = ml.load_data_range(gw, (size_t) e * chunk_bytes, chunk_bytes, scratch.data());
+            ggml_backend_tensor_set(m.merged, gate_src, slab_offset, chunk_bytes);
+
+            const void * up_src = ml.load_data_range(uw, (size_t) e * chunk_bytes, chunk_bytes, scratch.data());
+            ggml_backend_tensor_set(m.merged, up_src, slab_offset + chunk_bytes, chunk_bytes);
+        }
+    }
+
+    aidev_merged_gate_up.clear();
 }
 
 void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
