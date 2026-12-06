@@ -1888,6 +1888,275 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_compute_forward_mul_mat_id_scale(params, dst);
 }
 
+// ggml_compute_forward_moe_fused_up_gate (GGML_OP_MOE_FUSED_UP_GATE, AIDEV_FUSED_MOE, piece K3)
+//
+// aidevgenengine: ported from ik_llama.cpp ggml/src/ggml.c ggml_compute_forward_mul_mat_id_up_gate()
+// ~:19820-20065 (MIT). Changed: reimplemented on this engine's own type_traits_cpu vec_dot/from_float
+// (the iqk_mul_mat.cpp microkernel library -- ik's mul_mat_up_gate_NxM batching -- is not linked in; this
+// instead mirrors ggml_compute_forward_mul_mat_id()/ggml_compute_forward_mul_mat_id_one_chunk() directly
+// above, reusing their mmid_row_mapping/MMID_MATRIX_ROW/incr_ptr_aligned helpers), dropped the LoRA-bias,
+// SITU activation and expert-chunking parameters ik's op also carries (qwen4exp needs plain SiLU and no
+// LoRA), and does not call the "tiled" fast path (see tiled/tiled.h) that ggml_compute_forward_mul_mat_id
+// uses -- a possible follow-up, noted in wt-logs/fusedmoe_notes.md.
+//
+// the point of the fusion: today's path runs ggml_compute_forward_mul_mat_id() twice (once for up_exps,
+// once for gate_exps), each of which quantizes the same activation row into vec_dot_type from scratch, then
+// a separate ggml_swiglu_split() pass reads both result tensors back to combine them. Here the activation
+// row is quantized once and both dot products are done back to back while it is already in registers/cache,
+// and SiLU(gate)*up is combined immediately with ggml_vec_swiglu_f32() -- the same routine
+// ggml_compute_forward_swiglu_f32() (ops.cpp) uses for today's path -- so the result is bit-identical:
+// quantizing the same F32 row twice with a deterministic from_float produces the same bytes both times, the
+// vec_dot summation order per output element is unchanged, and the SiLU(gate)*up formula is the same call.
+static void ggml_compute_forward_moe_fused_up_gate_one_chunk(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0_up, // src0_gate shares its type/shape (asserted by the caller)
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_up_cur,
+    const char * src0_gate_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata) {
+
+    const enum ggml_type type = src0_up->type;
+
+    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
+    enum ggml_type  const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+
+    const int64_t ne00 = src0_up->ne[0];
+    const size_t  nb01 = src0_up->nb[1]; // same row stride for src0_up and src0_gate (same type/shape)
+    const int64_t ne11 = src1->ne[1];
+
+    const int64_t blck_0 = 16;
+    const int64_t blck_1 = 16;
+
+    float tmp_up[16];
+    float tmp_gate[16];
+
+    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+                const int64_t _i12 = ir1; // logical row index for this expert
+
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
+                const int id = row_mapping.i1; // selected expert slot (output column index)
+
+                const int64_t i11 = id % ne11;
+                const int64_t i12 = row_mapping.i2; // row index in src1 (token index)
+
+                const int64_t i1 = id;
+                const int64_t i2 = i12;
+
+                // same addressing as ggml_compute_forward_mul_mat_id_one_chunk: the quantized activation
+                // row is shared by both the up and gate dot products below
+                const char * src1_col = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*src1->nb[1] + i12*src1->nb[2]));
+
+                float * dst_col = (float *) ((char *) dst->data + (i1*dst->nb[1] + i2*dst->nb[2]));
+
+                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                    vec_dot(ne00, &tmp_gate[ir0 - iir0], 0, src0_gate_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    vec_dot(ne00, &tmp_up[ir0 - iir0],   0, src0_up_cur   + ir0*nb01, 0, src1_col, 0, 1);
+                }
+
+                const int64_t n = MIN(iir0 + blck_0, ir0_end) - iir0;
+                ggml_vec_swiglu_f32((int) n, &dst_col[iir0], tmp_gate, tmp_up); // dst = silu(gate) * up
+            }
+        }
+    }
+}
+
+static void ggml_compute_forward_moe_fused_up_gate(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0_up   = dst->src[0];
+    const struct ggml_tensor * src0_gate = dst->src[1];
+    const struct ggml_tensor * src1      = dst->src[2]; // activations, [n_embd, n_expert_used, n_tokens]
+    const struct ggml_tensor * ids       = dst->src[3];
+
+    GGML_ASSERT(src0_up->type == src0_gate->type);
+    GGML_ASSERT(ggml_are_same_shape(src0_up, src0_gate));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const enum ggml_type type = src0_up->type;
+
+    const bool src1_cont = ggml_is_contiguous(src1);
+
+    enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+
+    // we don't support permuted src0 or src1
+    GGML_ASSERT(src0_up->nb[0] == ggml_type_size(type));
+    GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
+
+    // dst cannot be transposed or permuted
+    GGML_ASSERT(dst->nb[0] == sizeof(float));
+    GGML_ASSERT(dst->nb[0] <= dst->nb[1]);
+    GGML_ASSERT(dst->nb[1] <= dst->nb[2]);
+    GGML_ASSERT(dst->nb[2] <= dst->nb[3]);
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+
+    // row groups
+    const int n_ids = ids->ne[0]; // n_expert_used
+    const int n_as  = src0_up->ne[2]; // n_expert
+
+    void * wdata_cur = params->wdata;
+
+    if (src1->type != vec_dot_type) {
+        incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
+    }
+
+    int64_t * matrix_row_counts = // [n_as]
+        incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
+
+    struct mmid_row_mapping * matrix_rows = // [n_as][ids->ne[0]*ids->ne[1]]
+        incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
+
+    char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
+        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
+
+    GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+
+    if (src1->type != vec_dot_type) {
+        char * wdata = params->wdata;
+
+        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+        const size_t nbw2 = nbw1*ne11;
+        const size_t nbw3 = nbw2*ne12;
+
+        assert(params->wsize >= ne13*nbw3);
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+
+        // quantize the activation row ONCE for this op (today's path quantizes it twice: once inside the
+        // up_exps MUL_MAT_ID, once inside the separate gate_exps MUL_MAT_ID)
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    size_t bs = ggml_blck_size(vec_dot_type);
+                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                    const void * src1_row  = (const char *) src1->data + i13*src1->nb[3] + i12*src1->nb[2] + i11*src1->nb[1] + ne10_block_start*bs*src1->nb[0];
+                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*ggml_type_size(vec_dot_type);
+                    if (src1->type == GGML_TYPE_BF16) {
+                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
+                    } else {
+                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                    }
+                }
+            }
+        }
+    }
+
+    if (ith == 0) {
+        // initialize matrix_row_counts
+        memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
+
+        // group rows by src0 matrix (same grouping as ggml_compute_forward_mul_mat_id)
+        for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+            for (int id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+
+                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+
+                if (i02 == -1) {
+                    // an id of -1 skips the slot: zero the matching output row (same as GGML_OP_MUL_MAT_ID)
+                    memset((char *) dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
+                    continue;
+                }
+
+                MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
+                matrix_row_counts[i02] += 1;
+            }
+        }
+    }
+
+    // reset current_chunk
+    for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+        *current_chunk_ctr = nth;
+    }
+
+    ggml_barrier(params->threadpool);
+
+    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+        const int64_t cne1 = matrix_row_counts[cur_a];
+
+        if (cne1 == 0) {
+            continue;
+        }
+
+        const char * src0_up_cur   = (const char *) src0_up->data   + cur_a * src0_up->nb[2];
+        const char * src0_gate_cur = (const char *) src0_gate->data + cur_a * src0_gate->nb[2];
+        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+        const int64_t nr0 = src0_up->ne[1];
+        const int64_t nr1 = cne1;
+
+        int chunk_size = 16;
+        if (nr0 == 1 || nr1 == 1) {
+            chunk_size = 64;
+        }
+
+        // disable for NUMA
+        const bool disable_chunking = ggml_is_numa();
+
+        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
+        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+
+        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+            nchunk0 = nr0 > nr1 ? nth : 1;
+            nchunk1 = nr0 > nr1 ? 1 : nth;
+        }
+
+        const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+        const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+        int current_chunk = ith;
+
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+
+        while (current_chunk < nchunk0 * nchunk1) {
+            const int64_t ith0 = current_chunk % nchunk0;
+            const int64_t ith1 = current_chunk / nchunk0;
+
+            const int64_t ir0_start = dr0 * ith0;
+            const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+
+            const int64_t ir1_start = dr1 * ith1;
+            const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+
+            ggml_compute_forward_moe_fused_up_gate_one_chunk(
+                dst, src0_up, src1, ids, cur_a,
+                ir0_start, ir0_end, ir1_start, ir1_end,
+                src0_up_cur, src0_gate_cur, matrix_rows, row_size, src1_cont, wdata
+            );
+
+            if (nth >= nchunk0 * nchunk1) {
+                break;
+            }
+
+            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+        }
+    }
+}
+
 /////////////////////////////////
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
@@ -2027,6 +2296,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_MUL_MAT_ID:
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_MOE_FUSED_UP_GATE:
+            {
+                ggml_compute_forward_moe_fused_up_gate(params, tensor);
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -2519,6 +2792,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MOE_FUSED_UP_GATE:
         case GGML_OP_OUT_PROD:
         case GGML_OP_SET_ROWS:
             {
@@ -3066,6 +3340,29 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                    } break;
+                case GGML_OP_MOE_FUSED_UP_GATE:
+                    {
+                        // same layout as GGML_OP_MUL_MAT_ID, minus the "tiled" reservation (not used by this
+                        // op yet, see wt-logs/fusedmoe_notes.md): one quantized copy of the activation
+                        // (src[2], shared by the up and gate matmuls) + matrix_row_counts + matrix_rows +
+                        // atomic_current_chunk
+                        cur = 0;
+                        const struct ggml_tensor * src0_up = node->src[0];
+                        const struct ggml_tensor * src1    = node->src[2]; // activations
+                        const struct ggml_tensor * ids      = node->src[3];
+                        const enum ggml_type vec_dot_type = type_traits_cpu[src0_up->type].vec_dot_type;
+                        const int n_as = src0_up->ne[2];
+                        // src1
+                        if (src1->type != vec_dot_type) {
+                            cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
+                        }
+                        // matrix_row_counts
+                        cur += n_as * sizeof(int64_t) + sizeof(int64_t);
+                        // matrix_rows
+                        cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                        // atomic_current_chunk
+                        cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

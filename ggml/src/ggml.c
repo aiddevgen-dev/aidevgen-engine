@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "MOE_FUSED_UP_GATE",
 
     "UNARY",
 
@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1217,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "silu(gate(as_gate,b,ids))*up(as_up,b,ids)",
 
     "unary(x)",
 
@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6872,6 +6874,49 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_moe_fused_up_gate
+//
+// aidevgenengine (K3, AIDEV_FUSED_MOE): fused MoE up+gate matmul for the CPU.
+// ported from ik_llama.cpp ggml/src/ggml.c ggml_moe_up_gate() ~:8733-8764 (MIT); changed: dropped the LoRA-bias
+// (as_up_b/as_gate_b), SITU activation and expert-chunking parameters ik also carries on this op (qwen4exp uses
+// plain SiLU and no LoRA), and requires as_up/as_gate to share type and shape rather than allowing the merged
+// gate_up tensor layout (the "same type, same shape" asserts below) -- our CPU kernel quantizes the activation
+// row once and reuses it for both matmuls, instead of ik's microkernel batching.
+struct ggml_tensor * ggml_moe_fused_up_gate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as_up,
+        struct ggml_tensor  * as_gate,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(!ggml_is_transposed(as_up));
+    GGML_ASSERT(!ggml_is_transposed(as_gate));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+
+    // the CPU kernel shares one quantized copy of a row of b between the up and gate matmuls, so both expert
+    // tensors must read it the same way
+    GGML_ASSERT(as_up->type == as_gate->type);
+    GGML_ASSERT(ggml_are_same_shape(as_up, as_gate));
+    GGML_ASSERT(!ggml_needs_scale(as_up->type)); // no NVFP4/F8 weight-scale support in the fused kernel yet
+
+    GGML_ASSERT(as_up->ne[3] == 1); // as is 3d (one matrix per expert)
+    GGML_ASSERT(b->ne[3] == 1); // b is 3d
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1); // ids is 2d
+    GGML_ASSERT(ids->ne[1] == b->ne[2]); // must have an expert list per b row
+    GGML_ASSERT(as_up->ne[0] == b->ne[0]); // can_mul_mat
+    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
+
+    const int64_t ne[4] = { as_up->ne[1], ids->ne[0], b->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_MOE_FUSED_UP_GATE;
+    result->src[0] = as_up;
+    result->src[1] = as_gate;
+    result->src[2] = b;
+    result->src[3] = ids;
 
     return result;
 }

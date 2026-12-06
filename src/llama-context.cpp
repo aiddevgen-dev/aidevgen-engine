@@ -27,6 +27,18 @@
 // llama_context
 //
 
+// aidevgenengine K3: AIDEV_FUSED_MOE=1 enables the fused MoE up+gate matmul (GGML_OP_MOE_FUSED_UP_GATE),
+// read once and cached per rule 1 of the porting brief. Unset or 0 keeps today's 2x MUL_MAT_ID + swiglu path
+// byte-for-byte unchanged.
+static bool llama_aidev_fused_moe_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_FUSED_MOE");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -157,6 +169,13 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
     /*.name             =*/ "fused top-k mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+// aidevgenengine K3
+static const llm_fused_op_probe llm_fused_op_moe_up_gate_probe = {
+    /*.op               =*/ LLM_FUSED_OP_MOE_UP_GATE,
+    /*.name             =*/ "fused MoE up+gate matmul",
     /*.n_tokens_per_seq =*/ 1,
 };
 
@@ -314,6 +333,12 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // aidevgenengine K3: off unless AIDEV_FUSED_MOE=1; when on, probe once below and fall back to today's
+    // path if the device that would run a MoE layer's expert matmuls does not support the fused op (e.g.
+    // GPU-offloaded or MoE-cache layers; see llm_graph_context::build_moe_ffn)
+    cparams.fused_moe_up_gate = llama_aidev_fused_moe_enabled();
+    cparams.auto_fmug         = cparams.fused_moe_up_gate;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -715,6 +740,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    // aidevgenengine K3
+    if (cparams.auto_fmug) {
+        resolve(llm_fused_op_moe_up_gate_probe, cparams.fused_moe_up_gate);
+        cparams.auto_fmug = false;
     }
 }
 

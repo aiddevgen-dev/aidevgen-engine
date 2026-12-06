@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_MOE_FUSED_UP_GATE,
 
         GGML_OP_UNARY,
 
@@ -1357,6 +1358,24 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
+
+    // aidevgenengine (AIDEV_FUSED_MOE, piece K3): fused MoE up+gate matmul.
+    // ported from ik_llama.cpp ggml/src/ggml.c ggml_moe_up_gate() ~:8733-8764 (MIT), changed: dropped the
+    // LoRA-bias/SITU/chunking parameters (not needed for qwen4exp), requires as_up and as_gate to share type
+    // and shape (the CPU kernel quantizes the activation row once and reuses it for both matmuls).
+    //
+    // as_up, as_gate -> [cols, rows, n_expert] (same type, same shape)
+    // b              -> [cols, n_expert_used, n_tokens]
+    // ids            -> [n_expert_used, n_tokens] (i32)
+    // result         -> [rows, n_expert_used, n_tokens]
+    //   result[:,e,t] = silu(as_gate[:,:,i] @ b[:,e%r,t]) * (as_up[:,:,i] @ b[:,e%r,t]), i = ids[e,t]
+    // an id of -1 skips the slot and zeroes the matching row of the result, same as ggml_mul_mat_id
+    GGML_API struct ggml_tensor * ggml_moe_fused_up_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as_up,
+            struct ggml_tensor  * as_gate,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

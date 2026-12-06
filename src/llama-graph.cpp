@@ -2622,6 +2622,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    // aidevgenengine K3 (AIDEV_FUSED_MOE): one MUL_MAT_ID-style op (GGML_OP_MOE_FUSED_UP_GATE) computing up
+    // and gate for the selected experts with a single activation-quantize pass, applying SiLU(gate)*up in
+    // registers -- see build_experts below, replacing 2x build_lora_mm_id + ggml_swiglu_split. Only the
+    // separate up_exps/gate_exps branch is eligible: not the merged gate_up_exps tensor layout, not the
+    // clamp-limited SwiGLU variant some archs use, no LoRA, no weight/input scale (NVFP4) and no Hadamard
+    // rotation (none of those are ported to the fused kernel). cache.slots == nullptr is required so this
+    // never applies to a cache-looked-up expert: on a GPU run with the MoE expert cache, those matmuls must
+    // keep running on the GPU, not get pulled onto the CPU by this CPU-only op. The fused op is unsupported
+    // on every other backend (see ggml-cuda/-vulkan/-metal/-sycl/-opencl supports_op, which all fall through
+    // to "unsupported" for GGML_OP_MOE_FUSED_UP_GATE), and llama_context::resolve_fused_ops() additionally
+    // disables cparams.fused_moe_up_gate for the whole context if any MoE layer's expert weights end up
+    // assigned to a non-CPU backend (e.g. full GPU offload without the expert cache).
+    const bool fused_moe_up_gate_eligible =
+        cparams.fused_moe_up_gate &&
+        cache.slots == nullptr &&
+        gate_up_exps == nullptr &&
+        gate_exps != nullptr &&
+        up_exps_b == nullptr && gate_exps_b == nullptr &&
+        up_exps->type == gate_exps->type &&
+        ggml_are_same_shape(up_exps, gate_exps) &&
+        !ggml_needs_scale(up_exps->type) &&
+        get_weight_scale(up_exps) == nullptr && get_input_scale(up_exps) == nullptr &&
+        get_weight_scale(gate_exps) == nullptr && get_input_scale(gate_exps) == nullptr &&
+        loras->empty() &&
+        type_op == LLM_FFN_SILU &&
+        (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
+        build_hadamard_input(up_exps, cur) == cur &&
+        build_hadamard_input(gate_exps, cur) == cur;
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2635,8 +2664,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
+        bool fused_up_gate_applied = false;
 
-        if (gate_up_exps) {
+        if (fused_moe_up_gate_eligible) {
+            // aidevgenengine: ported from ik_llama.cpp ggml/src/ggml.c ggml_moe_up_gate() ~:8733-8764 and
+            // ggml_compute_forward_mul_mat_id_up_gate() ~:19820-20065 (MIT); changed: reimplemented on our
+            // own ggml-cpu type_traits_cpu vec_dot/from_float instead of ik's iqk_mul_mat.cpp microkernels,
+            // dropped the LoRA-bias/SITU/chunking parameters (see fused_moe_up_gate_eligible above and
+            // ggml.c ggml_moe_fused_up_gate()). cur_mm == cur here because fused_moe_up_gate_eligible already
+            // required build_hadamard_input() to be a no-op for both weights.
+            cur = ggml_moe_fused_up_gate(ctx0, up_exps, gate_exps, cur, ids);
+            cb(cur, "ffn_moe_up_gate_fused", il);
+            res->add_fused_node({LLM_FUSED_OP_MOE_UP_GATE, cur, il});
+            fused_up_gate_applied = true;
+        } else if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
             ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
@@ -2676,7 +2717,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         const bool has_gate = gate_exps || gate_up_exps;
 
-        switch (type_op) {
+        // aidevgenengine K3: when the fused up+gate op above already applied, cur already equals
+        // silu(gate)*up (see ggml_moe_fused_up_gate / ggml_compute_forward_moe_fused_up_gate), so skip the
+        // activation switch below entirely instead of reapplying it.
+        if (!fused_up_gate_applied) switch (type_op) {
             case LLM_FFN_SILU:
                 if (gate_exps) {
                     if (il >= 0) {
