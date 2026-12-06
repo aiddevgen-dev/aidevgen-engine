@@ -15,6 +15,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -248,6 +249,237 @@ int32_t common_cpu_get_num_math() {
     return common_cpu_get_num_physical_cores();
 }
 
+//
+// AIDEV_THREAD_PROBE (C3): a default thread count that is right on any CPU. Gated by the
+// AIDEV_THREAD_PROBE env var, read once and cached (see postprocess_cpu_params() below).
+// Unset or 0: today's path (common_cpu_get_num_math()), byte-for-byte unchanged -- nothing
+// below this comment is reached. Set to 1: used only when the user gave no -t
+// (postprocess_cpu_params() only calls it when cpuparams.n_threads < 0); an explicit -t
+// always wins because that check short-circuits first.
+//
+// aidevgenengine: ported from colibri c/omp_tune.h (Apache-2.0, license text in licenses/;
+// colibri file is itself marked changed per its license), changed:
+//  - combined coli_physical_cores()'s SMT-dedup core counting (omp_tune.h:68-207) with
+//    coli_performance_cores()'s hybrid P/E-core detection (omp_tune.h:215-261) and the live
+//    team probe that steps a team down on VMs/WSL (omp_tune.h:276-350) into the functions
+//    below, reusing this file's own common_cpu_get_num_physical_cores() (above) for the
+//    SMT-dedup physical-core count instead of re-porting it: that function already dedups
+//    SMT the same way colibri does (Linux: /sys thread_siblings; Windows: one record per
+//    RelationProcessorCore) and on macOS already returns the performance-core count via
+//    hw.perflevel0.physicalcpu (matching the note at omp_tune.h:258-259, "macOS:
+//    coli_physical_cores counts the performance level already"), so aidev_thread_probe_
+//    performance_cores() below only needs a Windows and a Linux branch;
+//  - Windows hybrid detection reads PROCESSOR_RELATIONSHIP::EfficiencyClass through the
+//    typed struct our SDK headers expose, instead of the raw byte offset colibri used to
+//    work around older MinGW headers that named the field differently (omp_tune.h:69-71);
+//  - the live region timer no longer depends on OpenMP (coli_omp_region_s's
+//    `#pragma omp parallel`, omp_tune.h:309): it spawns std::thread workers doing the same
+//    fixed dependent-chain work per thread instead, so the probe works whether or not
+//    ggml-cpu was built with GGML_USE_OPENMP (this build has GGML_OPENMP=ON, but the probe
+//    must not assume that);
+//  - the hot spin-wait re-exec (coli_omp_hot_team, omp_tune.h:499-536) was intentionally NOT
+//    ported, per the task: this piece only changes which thread count is picked as the
+//    default, it must never re-execute the process.
+//
+
+#if defined(_WIN32)
+// aidevgenengine: ported from colibri c/omp_tune.h:72-106 (coli_count_windows_physical_cores_ex),
+// changed: walks the already-typed PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records (as
+// common_cpu_get_num_physical_cores() above already does) and reads EfficiencyClass directly
+// instead of colibri's raw byte-offset parsing. Returns the count of cores in the highest
+// EfficiencyClass found, or 0 when every core reports the same class (no hybrid split) or the
+// query fails.
+static int32_t aidev_thread_probe_performance_cores_win() {
+    DWORD buffer_size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &buffer_size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return 0;
+        }
+    }
+    if (buffer_size == 0) {
+        return 0;
+    }
+    std::vector<char> buffer(buffer_size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &buffer_size)) {
+        return 0;
+    }
+    int32_t cores = 0, cls_max = -1, cls_min = 256, at_max = 0;
+    DWORD remaining = buffer_size;
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info =
+        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    while (remaining > 0 && info->Size > 0 && info->Size <= remaining) {
+        if (info->Relationship == RelationProcessorCore) {
+            const int cls = info->Processor.EfficiencyClass;
+            cores++;
+            if (cls > cls_max) { cls_max = cls; at_max = 0; }
+            if (cls == cls_max) at_max++;
+            if (cls < cls_min) cls_min = cls;
+        }
+        remaining -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char *>(info) + info->Size);
+    }
+    return cores > 0 && cls_max > cls_min ? at_max : 0;
+}
+#elif defined(__linux__)
+// aidevgenengine: ported from colibri c/omp_tune.h:228-261 (coli_performance_cores, Linux
+// branch), changed: uses std::ifstream/std::unordered_set (matching this file's own
+// common_cpu_get_num_physical_cores() style above) instead of colibri's fopen/strtok. A
+// hybrid Intel CPU registers two core PMUs, cpu_core (P) and cpu_atom (E); counts the
+// distinct thread_siblings lists among the cpu_core CPUs (SMT dedup). Returns 0 when the
+// sysfs files are absent (most CPUs, and kernels too old for cpu_core/cpu_atom) or there are
+// no E-cores reported (not a hybrid split worth acting on).
+static int32_t aidev_thread_probe_performance_cores_linux() {
+    std::ifstream pcore("/sys/devices/cpu_core/cpus");
+    std::ifstream ecore("/sys/devices/cpu_atom/cpus");
+    if (!pcore.is_open() || !ecore.is_open()) {
+        return 0;
+    }
+    std::string el;
+    if (!std::getline(ecore, el) || el.empty() || el[0] < '0' || el[0] > '9') {
+        return 0;
+    }
+    std::string pl;
+    if (!std::getline(pcore, pl)) {
+        return 0;
+    }
+    std::unordered_set<std::string> siblings;
+    std::stringstream ranges(pl);
+    std::string range;
+    while (std::getline(ranges, range, ',')) {
+        int lo = 0, hi = 0;
+        if (sscanf(range.c_str(), "%d-%d", &lo, &hi) != 2) {
+            if (sscanf(range.c_str(), "%d", &lo) != 1) {
+                return 0;
+            }
+            hi = lo;
+        }
+        for (int cpu = lo; cpu <= hi; ++cpu) {
+            std::ifstream sib("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
+            if (!sib.is_open()) {
+                return 0;
+            }
+            std::string line;
+            if (std::getline(sib, line)) {
+                siblings.insert(line);
+            }
+        }
+    }
+    return siblings.empty() ? 0 : static_cast<int32_t>(siblings.size());
+}
+#endif
+
+// The performance-core count of a hybrid CPU, or 0 if not hybrid or undetermined. Platforms
+// not handled above (macOS, FreeBSD, other Unix) return 0 here: for them
+// common_cpu_get_num_physical_cores() above already returns the performance-core count (see
+// the port note).
+static int32_t aidev_thread_probe_performance_cores() {
+#if defined(_WIN32)
+    return aidev_thread_probe_performance_cores_win();
+#elif defined(__linux__)
+    return aidev_thread_probe_performance_cores_linux();
+#else
+    return 0;
+#endif
+}
+
+// aidevgenengine: ported from colibri c/omp_tune.h:284-287,299-322 (COLI_OMP_PROBE_WORK,
+// coli_omp_region_s), changed: one std::thread worker per team member instead of an OpenMP
+// `#pragma omp parallel` region, so the probe does not depend on GGML_USE_OPENMP. Each worker
+// does the same fixed dependent-chain float loop (~tens of microseconds; the compiler cannot
+// fold or vectorize away a chain that depends on its own previous result).
+static void aidev_thread_probe_work(std::atomic<float> * sink) {
+    float a = 1.f;
+    for (int i = 0; i < (1 << 16); ++i) {
+        a = a * 0.9999999f + (float) (i & 7);
+    }
+    sink->store(sink->load(std::memory_order_relaxed) + a, std::memory_order_relaxed);
+}
+
+// Median wall time (seconds) of a region of `team` worker threads each doing
+// aidev_thread_probe_work. Up to 16 timed regions after 2 warmup ones, or as many as 50 ms
+// hold (4 at least) -- a team that does not get its CPUs at once is slow in nearly every
+// region, so a few are enough to see it, and the median keeps one late region (e.g. a page
+// fault) from condemning a healthy team.
+static double aidev_thread_probe_region_s(int32_t team) {
+    constexpr int WARM = 2, MOST = 16, LEAST = 4;
+    double samples[MOST];
+    int n = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int r = 0; r < WARM + MOST; ++r) {
+        std::atomic<float> sink{0.f};
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) team);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int32_t t = 0; t < team; ++t) {
+            workers.emplace_back(aidev_thread_probe_work, &sink);
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        if (r >= WARM) {
+            samples[n++] = std::chrono::duration<double>(t1 - t0).count();
+        }
+        if (n >= LEAST && std::chrono::duration<double>(t1 - start).count() > 0.05) {
+            break;
+        }
+    }
+    if (n <= 0) {
+        return 0.0;
+    }
+    std::sort(samples, samples + n);
+    return samples[n / 2];
+}
+
+// aidevgenengine: ported from colibri c/omp_tune.h:325-350 (coli_omp_probe_pick), changed:
+// calls aidev_thread_probe_region_s (std::thread) instead of the OpenMP-backed
+// coli_omp_region_s; otherwise the same step-down logic. Steps `team` down to what the
+// machine actually gives this process right now: a region at team/4 threads ("base") and at
+// `team` threads ("full"); if `full` is not much slower than 4x `base` the team is healthy.
+// If it is (a WSL2/VM guest whose vCPUs are not all scheduled at once), step down by eighths
+// to the largest size that still times in budget, and one step more -- a team just under the
+// edge is already slower than a smaller one. Teams under 4 are returned unchanged: there is
+// no smaller team to compare against.
+static int32_t aidev_thread_probe_pick(int32_t team) {
+    if (team < 4) {
+        return team;
+    }
+    constexpr double SLOW = 4.0;
+    const int32_t small = team / 4 < 2 ? 2 : team / 4;
+    const double base = aidev_thread_probe_region_s(small);
+    const double full = aidev_thread_probe_region_s(team);
+    if (!(base > 0.0) || !(full > 0.0) || full <= SLOW * base) {
+        return team;
+    }
+    for (int32_t k = 7; k >= 3; --k) {
+        const int32_t t = team * k / 8;
+        if (t <= small) {
+            break;
+        }
+        if (t < team && aidev_thread_probe_region_s(t) <= SLOW * base) {
+            const int32_t under = team * (k - 1) / 8;
+            return under > small ? under : small;
+        }
+    }
+    return small;
+}
+
+// The default thread count for AIDEV_THREAD_PROBE=1: a hybrid CPU's performance cores (never
+// above the physical core count), else all physical cores; then the live probe in case this
+// process does not actually get that many CPUs at once (WSL2/VM). 0 physical cores (topology
+// unreadable) falls back to common_cpu_get_num_math() unchanged: never guess (the rule at
+// omp_tune.h:35-38, "a wrong count is worse than no count").
+static int32_t aidev_thread_probe_default_threads() {
+    const int32_t phys = common_cpu_get_num_physical_cores();
+    if (phys <= 0) {
+        return common_cpu_get_num_math();
+    }
+    const int32_t perf = aidev_thread_probe_performance_cores();
+    const int32_t team = perf > 0 && perf < phys ? perf : phys;
+    return aidev_thread_probe_pick(team);
+}
+
 // Helper for setting process priority
 
 #if defined(_WIN32)
@@ -314,7 +546,18 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
         if (role_model != nullptr) {
             cpuparams = *role_model;
         } else {
-            cpuparams.n_threads = common_cpu_get_num_math();
+            // AIDEV_THREAD_PROBE (C3): read once and cached, rule 1 pattern. Only reached
+            // when the user gave no -t (cpuparams.n_threads < 0); an explicit -t always
+            // wins, since this whole branch is skipped then. Unset or 0: common_cpu_get_num_math(),
+            // today's path, byte-for-byte unchanged.
+            static int aidev_thread_probe = -1;
+            if (aidev_thread_probe < 0) {
+                const char * e = getenv("AIDEV_THREAD_PROBE");
+                aidev_thread_probe = e && atoi(e) ? 1 : 0;
+            }
+            cpuparams.n_threads = aidev_thread_probe
+                ? aidev_thread_probe_default_threads()
+                : common_cpu_get_num_math();
         }
     }
 

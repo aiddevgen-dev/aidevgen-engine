@@ -1,5 +1,6 @@
 #include "llama.h"
 
+#include "aidev-isa-check.h"
 #include "llama-impl.h"
 #include "llama-version.h"
 
@@ -120,6 +121,12 @@ const char * llama_version(void) {
 }
 
 void llama_backend_init(void) {
+    // AIDEV_ISA_CHECK (C4): fail-closed ISA guard, called from every tool (server, cli,
+    // llama-bench, perplexity all call llama_backend_init() before anything else). No-op
+    // unless AIDEV_ISA_CHECK=1 (see aidev-isa-check.cpp): today's behaviour (crash on an
+    // unsupported CPU) is unchanged by default.
+    aidev_isa_check();
+
     ggml_time_init();
 
     // needed to initialize f16 tables
