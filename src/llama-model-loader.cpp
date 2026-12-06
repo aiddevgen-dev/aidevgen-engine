@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 
+#include "aidev-ramtier.h"
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -575,6 +576,15 @@ llama_model_loader::llama_model_loader(
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+
+    // aidevgenengine: ported idea from colibri (RAM tier residency control needs an mmap to page
+    // in/out of -- a model loaded fully into anonymous RAM via -lm none gives it nothing to
+    // release). AIDEV_RAM_TIER overrides the caller's load mode so experts (and, in this first
+    // version, every other tensor too -- the loader has no per-tensor use_mmap) stay mmap-backed.
+    // Unset/"0": this line is a no-op, byte-for-byte unchanged behaviour (rule 1 in BRIEF.md).
+    if (aidev_ramtier::force_mmap() && !this->use_direct_io) {
+        this->use_mmap = true;
+    }
 
     if (!fname.empty()) {
         // Load the main GGUF
