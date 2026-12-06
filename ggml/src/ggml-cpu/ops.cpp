@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 
 // ggml_compute_forward_dup
 
@@ -1960,6 +1961,11 @@ static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src,
         default: GGML_ABORT("unsupported element size");
     }
 }
+
+// aidevgenengine note (AIDEV_ROWSPLIT / O1): openset-llm patches/0001 also spreads CONCAT's work over all
+// threads for a dim-2 extent of 1 (their ops.cpp concat_f32 ~:2040-2090, looping only over i2 otherwise).
+// Not ported here: this function already flattens (i1, i2, i3) into one `nr = ne1*ne2*ne3` row count split
+// evenly across params->nth below, so it never leaves most threads idle for ne2==1 -- no change needed.
 
 // each dst row comes from src0 or src1, or for dim 0 from the row of src0 followed by the row of src1
 void ggml_compute_forward_concat(
@@ -5511,6 +5517,20 @@ static void ggml_compute_forward_get_rows_bf16(
     }
 }
 
+// aidevgenengine: ported from openset-llm patches/0001 (GGML_ROWSPLIT), ggml-cpu/ops.cpp get_rows_f32
+// ~:4999-5028 in their tree (MIT), changed: gated by AIDEV_ROWSPLIT (default off, our rule) instead of
+// GGML_ROWSPLIT (their default on); kept local to this function instead of a shared ggml_rowsplit() used
+// by concat too, since our ggml_compute_forward_concat already flattens (i1,i2,i3) across all threads and
+// does not have the idle-thread problem this flag works around.
+static int ggml_aidev_rowsplit_on = -1;
+static bool ggml_aidev_rowsplit_enabled(void) {
+    if (ggml_aidev_rowsplit_on < 0) {
+        const char * e = getenv("AIDEV_ROWSPLIT");
+        ggml_aidev_rowsplit_on = (e && atoi(e)) ? 1 : 0;
+    }
+    return ggml_aidev_rowsplit_on > 0;
+}
+
 static void ggml_compute_forward_get_rows_f32(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5530,6 +5550,29 @@ static void ggml_compute_forward_get_rows_f32(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (nr < nth && ggml_aidev_rowsplit_enabled()) {
+        // AIDEV_ROWSPLIT=1: fewer rows to gather than threads (e.g. a single-sequence recurrent-state
+        // lookup in GATED_DELTA_NET / rs_replay) would otherwise leave (nth - nr) threads idle; instead
+        // every thread handles all nr rows but copies only its own column range, so the same bytes are
+        // still written exactly once in total -> bit-identical output, same op, different thread split.
+        const int64_t dc = ((nc + nth - 1)/nth + 15)/16*16;
+        const int64_t c0 = MIN(dc*ith, nc);
+        const int64_t c1 = MIN(c0 + dc, nc);
+        for (int64_t i = 0; i < nr && c0 < c1; ++i) {
+            const int64_t i12 = i/(ne11*ne10);
+            const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+            const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+            const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+            GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+            ggml_vec_cpy_f32(c1 - c0,
+                    (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + c0,
+                    (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03) + c0);
+        }
+        return;
+    }
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;

@@ -11,6 +11,7 @@
 #include "json.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -175,6 +176,17 @@ struct common_chat_msg_span {
     }
 };
 
+// aidevgenengine: ported from openset-llm patches/0006 (tool-turn checkpoints), common/chat.h ~:172-186
+// (MIT), changed: gated by AIDEV_TOOL_CHECKPOINTS (default off, our rule) instead of being unconditional.
+inline bool common_chat_tool_checkpoints_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_TOOL_CHECKPOINTS");
+        v = (e && atoi(e)) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 struct common_chat_msg_spans {
     std::vector<common_chat_msg_span> spans;
 
@@ -183,8 +195,10 @@ struct common_chat_msg_spans {
     }
 
     bool is_user_start(int32_t pos) const {
+        const bool tool_ck = common_chat_tool_checkpoints_enabled();
         for (auto it = spans.begin(); it != spans.end(); ++it) {
-            if (it->role == COMMON_CHAT_ROLE_USER && pos == (int32_t) it->pos) {
+            if ((it->role == COMMON_CHAT_ROLE_USER || (tool_ck && it->role == COMMON_CHAT_ROLE_TOOL)) &&
+                pos == (int32_t) it->pos) {
                 return true;
             }
         }
@@ -192,8 +206,9 @@ struct common_chat_msg_spans {
     }
 
     int32_t last_user_message_pos() const {
+        const bool tool_ck = common_chat_tool_checkpoints_enabled();
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
-            if (it->role == COMMON_CHAT_ROLE_USER) {
+            if (it->role == COMMON_CHAT_ROLE_USER || (tool_ck && it->role == COMMON_CHAT_ROLE_TOOL)) {
                 return (int32_t) it->pos;
             }
         }
