@@ -8967,6 +8967,36 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// aidevgenengine: ported from openset-llm kernels/attn-fast.inc (MIT license), changed: took only the
+// "skip a fully -INFINITY-masked span of keys" idea (attnf_visible / the chunk loop around attnf_range)
+// and re-implemented it as a small per-chunk mask prescan inside this scalar reference kernel, instead
+// of lifting openset's AVX-512-only fused kernel body. Piece O2, env AIDEV_MASK_SKIP.
+//
+// Why a chunk, not just the per-key "if (mv == -INFINITY) continue" already below: that check still
+// pays for a mask read, a slope multiply and a branch for every masked key. Qwen4 (qwen4exp) QSA
+// sparse attention masks out almost all of a long context every step (ggml_top_k_mask in
+// src/models/qwen4exp.cpp build_qsa_sel keeps indexer_top_k cells, e.g. 2048, out of a context that
+// can be tens of thousands of cells), so this prescan turns most of a decode step's key range into a
+// handful of chunk-sized skips instead of thousands of individual -INFINITY checks.
+//
+// Chunk size: 64 keys. The shipped Qwen4-35B-A3B config (models/qwen4-35b-a3b-meta/config.json) has
+// indexer_compress_ratio = 4 (QSA selects/rejects whole blocks of 4 cache cells at a time, see the
+// "QSA pools the indexer keys of blocks of compress_ratio cells" comment in qwen4exp.cpp), so 64 is 16
+// of those blocks: small enough that a real selected block anywhere nearby still defeats the skip for
+// only a short span, large enough that the prescan (a tight loop of fp16 reads) is paid for by the
+// vec_dot + mad work it avoids on a fully-masked span. The decision is purely a performance tradeoff:
+// correctness does not depend on this number, see the proof in the comment at its use site below.
+static constexpr int64_t GGML_FATTN_MASK_SKIP_CHUNK = 64;
+
+static bool ggml_mask_skip_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_MASK_SKIP");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9097,7 +9127,38 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        // aidevgenengine (O2, AIDEV_MASK_SKIP): walk the key range in GGML_FATTN_MASK_SKIP_CHUNK-sized
+        // spans so a fully-masked span can be skipped as a unit instead of one "continue" per key.
+        // Exactness: for any key ic, if the *raw* mask value mp[ic] is -INFINITY then mv below is also
+        // -INFINITY regardless of bias_row/slope, because mv is built as
+        // (mp[ic] [+ bias_row[bins[ic]]]) * slope, bias_row entries are finite, slope is strictly > 0
+        // and finite (it is either 1.0f or a powf() of a base in (0,1], never 0 or inf/nan), and in
+        // IEEE754 (-INFINITY + finite) == -INFINITY and (-INFINITY * positive finite) == -INFINITY.
+        // So "every mp[ic] in [cs, ce) is -INFINITY" implies the untouched loop below would have hit
+        // its own `if (mv == -INFINITY) continue;` for every one of those ic, i.e. left M, S and VKQ32
+        // exactly as they were. Skipping the span therefore reproduces the unskipped result bit for
+        // bit; the prescan only ever *adds* skips it can prove are no-ops, it never changes a key that
+        // would otherwise have been processed (a finite mp[ic] always falls through to the normal
+        // per-key loop, unchanged).
+        const bool mask_skip = mp != nullptr && ggml_mask_skip_enabled();
+
+        for (int64_t cs = ic_start; cs < ic_end; cs += GGML_FATTN_MASK_SKIP_CHUNK) {
+            const int64_t ce = std::min(cs + GGML_FATTN_MASK_SKIP_CHUNK, ic_end);
+
+            if (mask_skip) {
+                bool all_masked = true;
+                for (int64_t ic = cs; ic < ce; ++ic) {
+                    if (GGML_CPU_FP16_TO_FP32(mp[ic]) != -INFINITY) {
+                        all_masked = false;
+                        break;
+                    }
+                }
+                if (all_masked) {
+                    continue;
+                }
+            }
+
+        for (int64_t ic = cs; ic < ce; ++ic) {
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
@@ -9157,6 +9218,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             S = S*ms + vs; // scale and increment sum with partial sum
+        }
         }
 
         // sinks - apply only on the first kv-chunk
