@@ -35,6 +35,7 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <iterator>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -44,6 +45,184 @@
 #endif
 #include <windows.h>
 #endif
+
+// aidevgenengine: ported from openset-llm patches/0007-resume.patch, patches/0010-multi-resume.patch (MIT),
+// changed: re-implemented against our server_tokens / common_chat_msg_spans / server_slot / server_context_impl
+// types (see the bullets below for specifics) rather than applied as a diff, since openset's server tree differs
+// from ours.
+//
+// aidevgenengine piece O4 (resume): on-disk prompt-prefix state, keyed by content hash + environment hash, so a
+// later request with the same prefix resumes from disk instead of reprocessing it - also after a server restart.
+// Ported from openset-llm patches/0007-resume.patch (part c: environment+content-hash keyed prefix state, file
+// naming, drop-from-page-cache) and patches/0010-multi-resume.patch (16-byte sealed-file trailer so a half
+// -written file is rewritten, never loaded), both MIT, re-implemented against our tree:
+//  - the environment hash uses llama_build_info() / llama_compiler() / llama_build_target() (build-info.h,
+//    already a per-build identity string) instead of hashing /proc/self/exe, so it is meaningful on Windows too;
+//  - the token/content hash and save/restore plumbing are rewritten against our server_tokens,
+//    common_chat_msg_spans and server_slot types instead of openset's server tree;
+//  - disk-directory eviction here is a plain size budget (AIDEV_RESUME_MAX_GB), oldest-used first, matching what
+//    openset's own disk tier actually does (a file-count LRU, LLAMA_RESUME_DIR_MAX); the patch's cost-aware
+//    "rsm_value = resume_rate(kind) x tokens_saved" formula is ported instead onto our in-memory context
+//    checkpoint pool below (see create_checkpoint()), the place that formula is actually applied upstream;
+//  - divergence-signature learning (0007 parts a/b: discovering resume points byte-by-byte when a client edits
+//      its prompt tail) is simplified to the message-span boundaries our checkpoint logic already computes
+//      (the system/tool prefix end, and user-turn starts) - no learning phase, same idea.
+// Env: AIDEV_RESUME_DIR=<dir> turns the feature on (unset/empty = off, byte-identical to before this piece).
+//      AIDEV_RESUME_MAX_GB=<float> overrides the default 8 GiB disk budget.
+namespace aidev_resume {
+
+// a resumed prefix is one of these kinds for the cost model below; the disk tier only ever produces KIND_PREFIX,
+// KIND_USER_TURN is for the in-memory checkpoint pool (create_checkpoint()).
+enum kind { KIND_PREFIX = 0, KIND_USER_TURN = 1, KIND_OTHER = 2, KIND_N };
+
+struct state {
+    int         on        = -1; // -1 = not checked yet, see enabled()
+    std::string dir;
+    uint64_t    max_bytes = 8ull * 1024 * 1024 * 1024; // AIDEV_RESUME_MAX_GB, default 8 GiB
+    uint64_t    env_hash  = 0;  // computed once on first use, see env_hash_get()
+    double      hits [KIND_N] = { 0, 0, 0 };
+    double      tries[KIND_N] = { 0, 0, 0 };
+};
+
+inline state & g() {
+    static state s;
+    return s;
+}
+
+// AIDEV_RESUME_DIR=<dir>: feature on when set and non-empty (rule: env var read once and cached)
+inline bool enabled() {
+    auto & s = g();
+    if (s.on < 0) {
+        s.on = 0;
+        const char * d = getenv("AIDEV_RESUME_DIR");
+        if (d && *d) {
+            std::error_code ec;
+            std::filesystem::create_directories(d, ec);
+            if (!ec) {
+                s.dir = d;
+                s.on  = 1;
+            }
+        }
+        const char * m = getenv("AIDEV_RESUME_MAX_GB");
+        if (m && atof(m) > 0) {
+            s.max_bytes = (uint64_t) (atof(m) * 1024.0 * 1024.0 * 1024.0);
+        }
+        if (s.on) {
+            SRV_INF("resume: on, prefix states in '%s', disk budget %.2f GiB\n", s.dir.c_str(), s.max_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+    return s.on == 1;
+}
+
+// resume rate of a kind: observed (hits, tries) with a prior worth 2 tries, so a fresh server is not stuck at 0
+inline double rate(int k) {
+    static const double prior[KIND_N] = { 0.6, 0.3, 0.2 };
+    auto & s = g();
+    return (s.hits[k] + 2.0 * prior[k]) / (s.tries[k] + 2.0);
+}
+
+inline double value(int k, int64_t n_tokens) {
+    return rate(k) * (double) n_tokens;
+}
+
+inline uint64_t fnv(uint64_t h, const void * p, size_t n) {
+    const uint8_t * b = (const uint8_t *) p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t hash_tokens(const llama_tokens & t, uint64_t env_hash) {
+    uint64_t h = 1469598103934665603ULL;
+    for (llama_token x : t) {
+        h = fnv(h, &x, sizeof(x));
+    }
+    return (h ^ (uint64_t) t.size()) * 31 + env_hash; // the file name keys the tokens AND the environment
+}
+
+// what else a saved state depends on: the model file's identity (path, size, mtime, FNV of its first MiB), this
+// engine's build (commit + compiler + target - any source change, including one from another piece, changes the
+// build string and so this key), and the context/cache flags that change what the state bytes mean (KV types,
+// flash-attention mode, context size, whether a draft context exists). A file is never loaded into a mismatched
+// setup because its name would simply not match what that setup looks for.
+inline std::string env_desc(const common_params & params, bool has_dft) {
+    std::error_code ec;
+    const std::string & model_path = params.model.path;
+
+    std::string d = "model=" + model_path;
+    d += " size=" + std::to_string((unsigned long long) std::filesystem::file_size(model_path, ec));
+    const auto mt = std::filesystem::last_write_time(model_path, ec).time_since_epoch().count();
+    d += " mtime=" + (ec ? std::string("na") : std::to_string((long long) mt));
+    {
+        std::ifstream f(model_path, std::ios::binary);
+        std::vector<char> head(1 << 20);
+        f.read(head.data(), (std::streamsize) head.size());
+        char b[32];
+        snprintf(b, sizeof(b), "%016llx", (unsigned long long) fnv(1469598103934665603ULL, head.data(), (size_t) f.gcount()));
+        d += std::string(" head=") + b;
+    }
+    d += " build=";    d += llama_build_info();
+    d += " compiler="; d += llama_compiler();
+    d += " target=";   d += llama_build_target();
+    d += " ctk="  + std::to_string((int) params.cache_type_k);
+    d += " ctv="  + std::to_string((int) params.cache_type_v);
+    d += " fa="   + std::to_string((int) params.flash_attn_type);
+    d += " dft="  + std::to_string(has_dft ? 1 : 0);
+    d += " nctx=" + std::to_string(params.n_ctx);
+    return d;
+}
+
+inline uint64_t env_hash_get(const common_params & params, bool has_dft) {
+    auto & s = g();
+    if (s.env_hash == 0) {
+        const std::string d = env_desc(params, has_dft);
+        s.env_hash = fnv(1469598103934665603ULL, d.data(), d.size()) | 1;
+        SRV_INF("resume: environment key %016llx (%s)\n", (unsigned long long) s.env_hash, d.c_str());
+    }
+    return s.env_hash;
+}
+
+inline std::string path_for(uint64_t h, const char * part) {
+    char b[64];
+    snprintf(b, sizeof(b), "/prefix-%016llx.%s", (unsigned long long) h, part);
+    return g().dir + b;
+}
+
+// 0010: a state file is sealed with a 16-byte trailer (8-byte magic + 8-byte payload length) once it is complete
+// on disk. A file without a matching trailer (cut short by a crash, a full disk, a copy that broke off) is never
+// handed to the state loader.
+constexpr char SEAL[8] = { 'A', 'I', 'D', 'E', 'V', 'R', 'S', '1' };
+
+inline bool seal(const std::string & path, uint64_t n) {
+    std::error_code ec;
+    if (n == 0 || std::filesystem::file_size(path, ec) != n || ec) {
+        return false;
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::app);
+    f.write(SEAL, sizeof(SEAL));
+    f.write((const char *) &n, sizeof(n));
+    f.flush();
+    return (bool) f;
+}
+
+inline bool sealed(const std::string & path) {
+    std::error_code ec;
+    const uint64_t sz = std::filesystem::file_size(path, ec);
+    if (ec || sz < 16) {
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    f.seekg((std::streamoff) (sz - 16));
+    char m[sizeof(SEAL)];
+    uint64_t n = 0;
+    f.read(m, sizeof(m));
+    f.read((char *) &n, sizeof(n));
+    return (bool) f && std::equal(m, m + sizeof(m), SEAL) && n == sz - 16;
+}
+
+} // namespace aidev_resume
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -405,6 +584,11 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
+    // aidevgenengine piece O4 (resume): position in the current task's prompt where the system/tool prefix
+    // ends and has no saved disk state yet; -1 = nothing pending. Set by aidev_resume_try_load(), consumed by
+    // aidev_resume_try_save() once the prefill reaches it.
+    int32_t aidev_resume_save_at = -1;
+
     // sampling
     json json_schema;
 
@@ -473,6 +657,9 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+
+        // aidevgenengine piece O4 (resume): drop any pending disk-save point from the task that just finished
+        aidev_resume_save_at = -1;
 
         // clear multimodal state
         mbatch.reset();
@@ -2715,34 +2902,93 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        if (!aidev_resume::enabled()) {
+            // evict checkpoints within min-step of a previous checkpoint, unless they were
+            // created by the current task
+            // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+            int64_t last = -1;
+            for (auto it = slot.prompt.checkpoints.begin();
+                    slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
+                    it != slot.prompt.checkpoints.end(); ) {
+                const auto & cur = **it;
+                if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+                    SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+                    it = slot.prompt.checkpoints.erase(it);
+                    continue;
+                }
+
+                last = cur.n_tokens;
+                ++it;
             }
 
-            last = cur.n_tokens;
-            ++it;
-        }
+            while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+                // make room for the new checkpoint, if needed
+                const auto & cur = *slot.prompt.checkpoints.front();
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            }
+        } else {
+            // aidevgenengine piece O4 (resume): cost-aware pool instead of min-step thinning + FIFO, ported from
+            // openset-llm patches/0007-resume.patch (create_checkpoint, rsm_value/rsm_rate), re-implemented
+            // against our checkpoint list and common_chat_msg_spans instead of a dedicated "kind" field on
+            // common_prompt_checkpoint (shared struct, not touched): a checkpoint's kind is derived from its
+            // n_tokens position against the current task's message spans, which is stable within one slot's
+            // ongoing conversation.
+            const auto &   spans      = slot.task->params.message_spans;
+            const int64_t  n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            int32_t p_prefix = -1;
+            for (const auto & sp : spans.spans) {
+                if (sp.role != COMMON_CHAT_ROLE_SYSTEM && sp.role != COMMON_CHAT_ROLE_UNKNOWN) {
+                    p_prefix = (int32_t) sp.pos;
+                    break;
+                }
+            }
+
+            const auto kind_of = [&](int64_t n_tokens) {
+                if (p_prefix > 0 && n_tokens == p_prefix) {
+                    return aidev_resume::KIND_PREFIX;
+                }
+                if (spans.is_user_start((int32_t) n_tokens)) {
+                    return aidev_resume::KIND_USER_TURN;
+                }
+                return aidev_resume::KIND_OTHER;
+            };
+
+            const double v_new = aidev_resume::value(kind_of(n_tokens_new), n_tokens_new);
+
+            // supersede an existing checkpoint at the same n_tokens first, same as the else branch does below -
+            // it must not compete with itself for room
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                if ((*it)->n_tokens == n_tokens_new) {
+                    it = slot.prompt.checkpoints.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints && !slot.prompt.checkpoints.empty()) {
+                const auto victim = std::min_element(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                        [&](const auto & a, const auto & b) {
+                            return aidev_resume::value(kind_of(a->n_tokens), a->n_tokens) <
+                                   aidev_resume::value(kind_of(b->n_tokens), b->n_tokens);
+                        });
+                const double v_old = aidev_resume::value(kind_of((*victim)->n_tokens), (*victim)->n_tokens);
+
+                if (v_old > v_new) {
+                    SLT_INF(slot, "resume: not keeping a new checkpoint at %" PRId64 " (worth %.0f < %.0f of the one it would evict)\n",
+                            n_tokens_new, v_new, v_old);
+                    return;
+                }
+
+                SLT_TRC(slot, "resume: evicting a checkpoint worth %.0f to keep a new one worth %.0f\n", v_old, v_new);
+                slot.prompt.checkpoints.erase(victim);
+            }
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -2994,6 +3240,260 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    // aidevgenengine piece O4 (resume): look for the on-disk state of this task's system/tool prefix (the first
+    // message span whose role is not system/unknown; see aidev_resume namespace above for the "why ported this
+    // way" notes). Returns true and advances n_past when a disk state was loaded into the live memory for
+    // slot.id; otherwise n_past is left untouched, EXCEPT when a matching file existed but failed to load or
+    // verify, where the slot's memory for this seq is cleared and n_past is forced to 0 for a safe full
+    // reprocess (llama_state_seq_load_file writes into the context's cells as it reads, so a bad/partial file
+    // can never be left half-applied).
+    bool aidev_resume_try_load(server_slot & slot, int32_t & n_past) {
+        if (!aidev_resume::enabled()) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->params.cache_prompt || slot.task->is_stateless()) {
+            return false;
+        }
+        if (slot.task->tokens.has_mtmd) {
+            return false;
+        }
+        // adapter weights and per-request scales are not part of the disk-cache namespace yet
+        if (std::any_of(slot.lora.begin(), slot.lora.end(), [](const common_adapter_lora_info & a) { return a.scale != 0.0f; })) {
+            return false;
+        }
+
+        const auto & spans = slot.task->params.message_spans;
+        int32_t p = -1;
+        for (const auto & sp : spans.spans) {
+            if (sp.role != COMMON_CHAT_ROLE_SYSTEM && sp.role != COMMON_CHAT_ROLE_UNKNOWN) {
+                p = (int32_t) sp.pos;
+                break;
+            }
+        }
+
+        const int32_t n_new = slot.task->n_tokens();
+        if (p < 64 || p >= n_new) {
+            return false;
+        }
+
+        const auto & tokens_full = slot.task->tokens.get_tokens();
+        llama_tokens pre(tokens_full.begin(), tokens_full.begin() + p);
+        if (std::find(pre.begin(), pre.end(), LLAMA_TOKEN_NULL) != pre.end()) {
+            return false;
+        }
+
+        const uint64_t env_hash = aidev_resume::env_hash_get(params_base, ctx_dft != nullptr);
+        const uint64_t h        = aidev_resume::hash_tokens(pre, env_hash);
+        const std::string ft    = aidev_resume::path_for(h, "tgt");
+
+        std::error_code ec;
+        const bool have_file = std::filesystem::exists(ft, ec) && !ec;
+
+        if (n_past >= p) {
+            // this slot's own state already covers the prefix - still make sure it reaches disk, for other
+            // slots, other conversations sharing the same system/tool prefix, or a server restart to reuse later
+            if (!have_file && slot.aidev_resume_save_at < 0) {
+                slot.aidev_resume_save_at = p;
+            }
+            return false;
+        }
+
+        if (!have_file) {
+            slot.aidev_resume_save_at = p;
+            return false;
+        }
+
+        const int64_t t0 = ggml_time_us();
+
+        slot.mem.seq_rm(slot.id, -1, -1);
+
+        llama_tokens got(p);
+        size_t n_got = 0;
+        bool ok = aidev_resume::sealed(ft) &&
+                  (ctx_dft == nullptr || aidev_resume::sealed(aidev_resume::path_for(h, "dft")));
+        ok = ok && llama_state_seq_load_file(ctx_tgt, ft.c_str(), slot.id, got.data(), got.size(), &n_got) > 0 &&
+             n_got == (size_t) p && got == pre;
+        if (ok && ctx_dft != nullptr) {
+            size_t n_d = 0;
+            ok = llama_state_seq_load_file(ctx_dft, aidev_resume::path_for(h, "dft").c_str(), slot.id, got.data(), got.size(), &n_d) > 0 &&
+                 n_d == (size_t) p;
+        }
+
+        if (ok) {
+            std::vector<uint8_t> sp_data;
+            std::ifstream f(aidev_resume::path_for(h, "spec"), std::ios::binary);
+            if (f) {
+                sp_data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+            if (!sp_data.empty()) {
+                common_speculative_set_state(spec.get(), slot.id, sp_data);
+            }
+
+            aidev_resume::g().hits [aidev_resume::KIND_PREFIX] += 1;
+            aidev_resume::g().tries[aidev_resume::KIND_PREFIX] += 1;
+
+            // refresh mtime so the disk budget below evicts the least recently *used* entry first
+            std::filesystem::last_write_time(ft, std::filesystem::file_time_type::clock::now(), ec);
+
+            slot.prompt.clear();
+            for (llama_token t : pre) {
+                slot.prompt.tokens.push_back(t);
+            }
+            n_past = p;
+
+            SLT_INF(slot, "resume: loaded the %d-token prefix state from disk in %.2f s (hit rate %.2f)\n",
+                    p, (ggml_time_us() - t0) / 1e6, aidev_resume::rate(aidev_resume::KIND_PREFIX));
+            return true;
+        }
+
+        SLT_WRN(slot, "resume: could not load the prefix state '%s' (removing it; the prompt is reprocessed from token 0)\n", ft.c_str());
+        for (const char * ext : { "tgt", "dft", "spec" }) {
+            std::filesystem::remove(aidev_resume::path_for(h, ext), ec);
+        }
+        slot.mem.seq_rm(slot.id, -1, -1);
+        slot.prompt.clear();
+        slot.aidev_resume_save_at = p;
+        n_past = 0;
+        return false;
+    }
+
+    // aidevgenengine piece O4 (resume): write the prefix state once the prefill reaches slot.aidev_resume_save_at.
+    void aidev_resume_try_save(server_slot & slot) {
+        const int32_t p = slot.aidev_resume_save_at;
+        slot.aidev_resume_save_at = -1;
+
+        if (p <= 0 || (size_t) p > slot.task->tokens.size()) {
+            return;
+        }
+
+        const auto & tokens_full = slot.task->tokens.get_tokens();
+        llama_tokens pre(tokens_full.begin(), tokens_full.begin() + p);
+        if (std::find(pre.begin(), pre.end(), LLAMA_TOKEN_NULL) != pre.end()) {
+            return;
+        }
+
+        const uint64_t env_hash = aidev_resume::env_hash_get(params_base, ctx_dft != nullptr);
+        const uint64_t h        = aidev_resume::hash_tokens(pre, env_hash);
+
+        const int64_t t0 = ggml_time_us();
+        size_t bytes = 0;
+        bool ok = true;
+        std::error_code ec;
+
+        if (ctx_dft != nullptr) {
+            const std::string fd = aidev_resume::path_for(h, "dft");
+            const size_t n_d = llama_state_seq_save_file(ctx_dft, fd.c_str(), slot.id, pre.data(), pre.size());
+            bytes += n_d;
+            ok = aidev_resume::seal(fd, n_d);
+            if (!ok) {
+                std::filesystem::remove(fd, ec);
+            }
+        }
+
+        std::vector<uint8_t> sp_data;
+        if (ok && common_speculative_get_state(spec.get(), slot.id, sp_data) && !sp_data.empty()) {
+            std::ofstream f(aidev_resume::path_for(h, "spec"), std::ios::binary);
+            f.write((const char *) sp_data.data(), (std::streamsize) sp_data.size());
+            ok = ok && (bool) f;
+            bytes += sp_data.size();
+        } else {
+            std::filesystem::remove(aidev_resume::path_for(h, "spec"), ec);
+        }
+
+        if (ok) {
+            const std::string ft     = aidev_resume::path_for(h, "tgt");
+            const std::string ft_tmp = ft + ".tmp";
+
+            const size_t n_t = llama_state_seq_save_file(ctx_tgt, ft_tmp.c_str(), slot.id, pre.data(), pre.size());
+            bytes += n_t;
+            ok = aidev_resume::seal(ft_tmp, n_t);
+            if (ok) {
+                // the .tgt file at its final name appears last, and only via a rename, so a reader never sees a
+                // partially written file there; std::filesystem::rename does not replace an existing destination
+                // on Windows, so a previous entry for the same (content, environment) hash is removed first
+                std::filesystem::remove(ft, ec);
+                std::filesystem::rename(ft_tmp, ft, ec);
+                ok = !ec;
+            }
+            if (!ok) {
+                std::filesystem::remove(ft_tmp, ec);
+            }
+        }
+
+        SLT_INF(slot, "resume: %s the %d-token prefix state (%.1f MiB) to disk in %.2f s\n",
+                ok ? "wrote" : "failed to write", p, bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1e6);
+
+        if (ok) {
+            aidev_resume::g().tries[aidev_resume::KIND_PREFIX] += 1;
+            aidev_resume_prune();
+        }
+    }
+
+    // aidevgenengine piece O4 (resume): keep the resume directory under AIDEV_RESUME_MAX_GB, oldest-used first.
+    // (the disk tier only ever produces one kind of entry - the system/tool prefix - so this is an LRU budget;
+    // the source patch's cost-aware "rsm_value = resume_rate(kind) x tokens_saved" formula is applied instead to
+    // the in-memory checkpoint pool below, in create_checkpoint(), where several kinds actually compete.)
+    void aidev_resume_prune() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+
+        struct item {
+            fs::path path_tgt, path_dft, path_spec;
+            uint64_t bytes = 0;
+            fs::file_time_type mtime{};
+        };
+
+        std::vector<item> items;
+        uint64_t total = 0;
+
+        for (const auto & e : fs::directory_iterator(aidev_resume::g().dir, ec)) {
+            if (ec) {
+                break;
+            }
+            const auto & path = e.path();
+            if (path.extension() != ".tgt") {
+                continue;
+            }
+
+            item it;
+            it.path_tgt  = path;
+            it.path_dft  = path; it.path_dft.replace_extension(".dft");
+            it.path_spec = path; it.path_spec.replace_extension(".spec");
+
+            for (const auto & pp : { it.path_tgt, it.path_dft, it.path_spec }) {
+                std::error_code ec2;
+                const auto sz = fs::file_size(pp, ec2);
+                if (!ec2) {
+                    it.bytes += sz;
+                }
+            }
+            std::error_code ec3;
+            it.mtime = fs::last_write_time(path, ec3);
+
+            total += it.bytes;
+            items.push_back(std::move(it));
+        }
+
+        if (total <= aidev_resume::g().max_bytes) {
+            return;
+        }
+
+        std::sort(items.begin(), items.end(), [](const item & a, const item & b) { return a.mtime < b.mtime; });
+
+        for (const auto & it : items) {
+            if (total <= aidev_resume::g().max_bytes) {
+                break;
+            }
+            std::error_code ec4;
+            fs::remove(it.path_tgt,  ec4);
+            fs::remove(it.path_dft,  ec4);
+            fs::remove(it.path_spec, ec4);
+            total -= it.bytes;
+            SRV_INF("resume: evicted a prefix state (%.1f MiB) to stay under the %.1f GiB disk budget\n",
+                    it.bytes / (1024.0 * 1024.0), aidev_resume::g().max_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -4185,6 +4685,12 @@ private:
                                 n_past = 0;
                             }
 
+                            // aidevgenengine piece O4 (resume): the system/tool prefix may be on disk even when
+                            // this slot's own cache does not cover it yet (a new conversation, another slot's
+                            // conversation, or a server restart). Loading it here, before the in-memory
+                            // checkpoint search below, lets that search see n_past already at the prefix end.
+                            aidev_resume_try_load(slot, n_past);
+
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
@@ -4268,6 +4774,16 @@ private:
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
                                     SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+
+                                    // aidevgenengine piece O4 (resume): the live memory and in-memory
+                                    // checkpoints could not continue the prompt at all (typical for this
+                                    // model's recurrent memory, which holds one position only) - try the
+                                    // disk-saved prefix state before falling back to a full reprocess from 0.
+                                    int32_t n_past_disk = 0;
+                                    if (aidev_resume_try_load(slot, n_past_disk)) {
+                                        reuse.n_past   = n_past_disk;
+                                        reuse.pos_next = slot.prompt.tokens.pos_next(n_past_disk);
+                                    }
                                 }
 
                                 pos_next = reuse.pos_next;
@@ -4485,6 +5001,12 @@ private:
                             }
                         }
 
+                        // aidevgenengine piece O4 (resume): stop exactly at a pending disk-save point (the
+                        // system/tool prefix end) so it can be written before the next token is added
+                        if (aidev_resume::enabled() && slot.prompt.n_tokens() == slot.aidev_resume_save_at) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
@@ -4516,6 +5038,14 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+
+                    // aidevgenengine piece O4 (resume): the prefill has reached the pending disk-save point -
+                    // write it now, before this batch (which starts past it) is decoded. Not gated on has_mtmd
+                    // like the checkpoint logic below because aidev_resume_try_load() already refuses mtmd
+                    // prompts, so slot.aidev_resume_save_at is never set for one.
+                    if (aidev_resume::enabled() && n_tokens_start == slot.aidev_resume_save_at) {
+                        aidev_resume_try_save(slot);
+                    }
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
