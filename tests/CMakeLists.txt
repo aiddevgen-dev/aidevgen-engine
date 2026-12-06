@@ -229,6 +229,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
 endif()
 
+# aidevgenengine: "ramtier" piece (RAM tier for MoE experts, IDs C1 + C2). Pure policy/ledger
+# math, no model/ggml/mmap dependency, so it needs no gating and no non-exported llama symbols.
+llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
+
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

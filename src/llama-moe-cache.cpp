@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "aidev-ramtier.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -944,6 +945,11 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
+                // aidevgenengine: RAM tier (piece "ramtier"). w->data is the still mmap-backed
+                // host weight; make sure these bytes are paged in before reading them for the
+                // upload below (our module may have released cold experts' pages under a RAM
+                // budget). No-op when AIDEV_RAM_TIER is unset.
+                aidev_ramtier::ensure_resident((const uint8_t *) w->data + fills[i].expert*expert_size, n*expert_size);
                 ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {

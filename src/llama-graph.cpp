@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include "aidev-ramtier.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2614,6 +2615,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
     }
+
+    // aidevgenengine: RAM tier (piece "ramtier", IDs C1 + C2; AIDEV_RAM_TIER / AIDEV_EXPERT_PREFETCH).
+    // Registers this layer's expert weight tensors and the just-built selected_experts node so
+    // src/aidev-ramtier.cpp can manage mmap residency and prefetch without changing a single
+    // output token (see src/aidev-ramtier.h for the full design). Both calls return immediately
+    // when AIDEV_RAM_TIER is unset: byte-for-byte unchanged behaviour (rule 1 in BRIEF.md).
+    aidev_ramtier::register_layer(il, n_expert, (int) hparams.n_expert_used_max(), (int) hparams.n_layer_all,
+                                   up_exps, gate_exps, down_exps, gate_up_exps);
+    aidev_ramtier::note_layer_build(il, selected_experts, (int) n_expert_used);
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);

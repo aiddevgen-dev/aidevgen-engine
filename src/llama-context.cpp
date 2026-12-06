@@ -1,5 +1,6 @@
 #include "llama-context.h"
 
+#include "aidev-ramtier.h"
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -1844,6 +1845,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
+        // aidevgenengine: RAM tier (piece "ramtier"). Only the branch that actually rebuilds the
+        // graph needs to clear the previous build's capture list -- the graph-reuse branch above
+        // keeps the same tensors (same pointers), so its registrations from the prior build are
+        // still correct. No-op when AIDEV_RAM_TIER is unset.
+        aidev_ramtier::begin_build();
+
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
@@ -1881,6 +1888,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = status;
         return nullptr;
     }
+
+    // aidevgenengine: RAM tier (piece "ramtier"). Every tensor captured by aidev_ramtier::
+    // note_layer_build() during this build (or a reused prior build) now has final, host-visible
+    // data: reads back each MoE layer's resolved expert ids, updates residency/prefetch state,
+    // and evicts cold experts to stay within budget. No-op when AIDEV_RAM_TIER is unset.
+    aidev_ramtier::harvest();
 
     ret = GGML_STATUS_SUCCESS;
 
