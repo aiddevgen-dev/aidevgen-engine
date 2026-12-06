@@ -32,6 +32,54 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+// aidevgenengine: K5 (piece specgate). Two independently-gated additions to the plain
+// `cur_p->data[0].p < params.p_min` early-stop check used by draft-simple, draft-eagle3,
+// draft-dflash and draft-mtp (common/speculative.cpp, originally at ~:425/875/1355/2342):
+//
+//   AIDEV_SPEC_GATE / AIDEV_SPEC_GATE_C   - confidence-gated drafting depth (ours, R4): once a
+//     position-0 draft is made, drafting positions >= 1 additionally requires that position 0's
+//     own top-candidate probability was >= c* (default 0.78). Background and the measured gain
+//     (c*=0.78 -> +5.5% CPU in an exact replay of 933 logged MTP steps, synthetic-rejection
+//     counterfactual so output tokens are unaffected): runs/v4/qwen4/opt/w11/
+//     REPORT_calibration_integration.md, r4_fit.py / r4_fit.json.
+//
+//   AIDEV_ADAPTIVE_PMIN - ik_llama.cpp's adaptive p_min with hysteresis, ported from
+//     third_party/ik_llama.cpp/common/speculative.cpp:987-1091 (common_speculative_state_suffix's
+//     base_p_min/eff_p_min): a per-sequence effective threshold that rises by +0.1 (capped 0.5)
+//     after a run of low/no acceptance and decays by -0.05 back toward the configured p_min after
+//     a good one. License: ik_llama.cpp is MIT, see licenses/.
+//
+// Both are env vars per the shared brief (unset/0 = today's code path, byte-for-byte unchanged),
+// read once and cached. Both are host-side only: the target model still verifies every drafted
+// token, so neither can change output text by construction - only which drafts get *offered*.
+static bool aidev_spec_gate_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_SPEC_GATE");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static float aidev_spec_gate_c() {
+    static float c = -1.0f;
+    if (c < 0.0f) {
+        const char * e = getenv("AIDEV_SPEC_GATE_C");
+        const float parsed = e ? (float) atof(e) : 0.78f;
+        c = (parsed > 0.0f && parsed <= 1.0f) ? parsed : 0.78f;
+    }
+    return c;
+}
+
+static bool aidev_adaptive_pmin_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_ADAPTIVE_PMIN");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -217,6 +265,93 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // --- AIDEV_ADAPTIVE_PMIN (K5 goal 2): ported from ik_llama.cpp common/speculative.cpp
+    // :987-1091 (common_speculative_state_suffix's base_p_min/eff_p_min hysteresis), generalized
+    // here so every impl with a plain p_min check can share it. Off by default: with the flag
+    // unset/0, aidev_adaptive_p_min() is a pure passthrough and no state vector below is ever
+    // allocated, so the old path is byte-for-byte unchanged.
+    std::vector<float>  aidev_eff_p_min;
+    std::vector<float>  aidev_base_p_min;
+    std::vector<int>    aidev_n_low;
+    std::vector<bool>   aidev_had_feedback;
+    std::vector<size_t> aidev_n_draft_last;
+
+    // Call once per seq at the top of draft(), before using p_min in any check this round;
+    // returns the threshold to compare `cur_p->data[0].p` against.
+    float aidev_adaptive_p_min(llama_seq_id seq_id, float base_p_min) {
+        if (!aidev_adaptive_pmin_enabled()) {
+            return base_p_min;
+        }
+        if (seq_id < 0 || (size_t) seq_id >= n_seq) {
+            return base_p_min;
+        }
+        if (aidev_eff_p_min.size() != n_seq) {
+            aidev_eff_p_min.assign(n_seq, base_p_min);
+            aidev_base_p_min.assign(n_seq, base_p_min);
+            aidev_n_low.assign(n_seq, 0);
+            aidev_had_feedback.assign(n_seq, false);
+            aidev_n_draft_last.assign(n_seq, 0);
+        }
+
+        aidev_base_p_min[seq_id] = base_p_min;
+        if (aidev_eff_p_min[seq_id] < base_p_min) {
+            aidev_eff_p_min[seq_id] = base_p_min; // base rose since (e.g. a config change); track it
+        }
+
+        // ik common/speculative.cpp:1025-1030 - a draft() with no accept() feedback since the
+        // previous one (verification skipped that round) counts the same as low acceptance.
+        if (aidev_n_draft_last[seq_id] > 0 && !aidev_had_feedback[seq_id]) {
+            if (++aidev_n_low[seq_id] >= 3) {
+                aidev_eff_p_min[seq_id] = std::min(aidev_eff_p_min[seq_id] + 0.1f, 0.5f);
+                aidev_n_low[seq_id] = 0;
+            }
+        }
+        aidev_had_feedback[seq_id] = false;
+
+        SPC_DBG("adaptive_p_min seq_id=%d base=%.3f eff=%.3f n_low=%d\n",
+                (int) seq_id, (double) base_p_min, (double) aidev_eff_p_min[seq_id], aidev_n_low[seq_id]);
+
+        return aidev_eff_p_min[seq_id];
+    }
+
+    // Call once per seq at the end of draft(), with the number of tokens actually drafted this
+    // round (before any n_min-style truncation), for every seq this impl attempted this round.
+    void aidev_adaptive_p_min_draft_done(llama_seq_id seq_id, size_t n_drafted) {
+        if (aidev_n_draft_last.empty() || seq_id < 0 || (size_t) seq_id >= n_seq) {
+            return;
+        }
+        aidev_n_draft_last[seq_id] = n_drafted;
+    }
+
+    // Call from each impl's accept() override. ik common/speculative.cpp:1077-1094. `is_other`
+    // must be the same flag accept() received: a verification that used a *different*
+    // implementation this round says nothing about this impl's own calibration, so it is ignored.
+    void aidev_adaptive_p_min_accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) {
+        if (is_other || aidev_n_draft_last.empty() || seq_id < 0 || (size_t) seq_id >= n_seq) {
+            return;
+        }
+        if (aidev_n_draft_last[seq_id] == 0) {
+            return;
+        }
+
+        aidev_had_feedback[seq_id] = true;
+        const double f_acc = (double) n_accepted / (double) aidev_n_draft_last[seq_id];
+        if (f_acc < 0.5) {
+            if (++aidev_n_low[seq_id] >= 3) {
+                aidev_eff_p_min[seq_id] = std::min(aidev_eff_p_min[seq_id] + 0.1f, 0.5f);
+                aidev_n_low[seq_id] = 0;
+            }
+        } else {
+            aidev_n_low[seq_id] = 0;
+            if (aidev_eff_p_min[seq_id] > aidev_base_p_min[seq_id]) {
+                aidev_eff_p_min[seq_id] = std::max(aidev_eff_p_min[seq_id] - 0.05f, aidev_base_p_min[seq_id]);
+            }
+        }
+
+        SPC_DBG("adaptive_p_min_accept seq_id=%d n_accepted=%u n_draft_last=%zu f_acc=%.3f eff=%.3f\n",
+                (int) seq_id, (unsigned) n_accepted, aidev_n_draft_last[seq_id], f_acc, (double) aidev_eff_p_min[seq_id]);
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -359,6 +494,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> aidev_p_min_eff(n_seq, params.p_min); // AIDEV_ADAPTIVE_PMIN (passthrough when off)
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -369,6 +505,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            aidev_p_min_eff[seq_id] = aidev_adaptive_p_min(seq_id, params.p_min);
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -422,7 +559,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p->data[0].p < aidev_p_min_eff[seq_id]) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -464,10 +601,13 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             ++i;
         }
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
+
+            aidev_adaptive_p_min_draft_done(seq_id, dp.result->size());
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
@@ -475,8 +615,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        aidev_adaptive_p_min_accept(seq_id, n_accepted, is_other);
     }
 };
 
@@ -806,6 +946,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> aidev_p_min_eff(n_seq, params.p_min); // AIDEV_ADAPTIVE_PMIN (passthrough when off)
 
         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
@@ -823,6 +964,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            aidev_p_min_eff[seq_id] = aidev_adaptive_p_min(seq_id, params.p_min);
             common_sampler_reset(smpls[seq_id].get());
 
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
@@ -872,7 +1014,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p->data[0].p < aidev_p_min_eff[seq_id]) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -915,13 +1057,17 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 continue;
             }
 
+            aidev_adaptive_p_min_draft_done(seq_id, dp.result->size());
+
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        aidev_adaptive_p_min_accept(seq_id, n_accepted, is_other);
+
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -1338,6 +1484,8 @@ public:
 
             auto & result = *dp.result;
 
+            const float aidev_p_min_eff = aidev_adaptive_p_min(seq_id, params.p_min); // AIDEV_ADAPTIVE_PMIN
+
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
@@ -1352,7 +1500,7 @@ public:
 
                 const llama_token id = cur_p->data[0].id;
 
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p->data[0].p < aidev_p_min_eff) {
                     break;
                 }
 
@@ -1361,14 +1509,16 @@ public:
                 result.push_back(id);
             }
 
+            aidev_adaptive_p_min_draft_done(seq_id, result.size());
+
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        aidev_adaptive_p_min_accept(seq_id, n_accepted, is_other);
     }
 };
 
@@ -2252,6 +2402,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> aidev_p_min_eff(n_seq, params.p_min); // AIDEV_ADAPTIVE_PMIN (passthrough when off)
+        std::vector<float> aidev_gate_p0(n_seq, 0.0f);           // AIDEV_SPEC_GATE: position-0's own p, per seq
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2262,6 +2414,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            aidev_p_min_eff[seq_id] = aidev_adaptive_p_min(seq_id, params.p_min);
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2338,8 +2491,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (i == 0) {
+                    aidev_gate_p0[seq_id] = cur_p->data[0].p; // AIDEV_SPEC_GATE: remember for pos >= 1 below
+                }
+
+                // only collect very high-confidence draft tokens (today's rule, position 0 included,
+                // unaffected by AIDEV_SPEC_GATE)
+                bool aidev_stop = cur_p->data[0].p < aidev_p_min_eff[seq_id];
+
+                // AIDEV_SPEC_GATE / AIDEV_SPEC_GATE_C (K5, R4): a draft beyond position 0 is only
+                // worth attempting when position 0's own token was confident. Gated on p0 captured
+                // at i==0 above, not on this position's own probability - that is unknown before
+                // this position is drafted, so it cannot be the decision input. Additive to the
+                // p_min check above (AND), so position 0's behaviour and any explicit p_min are both
+                // preserved; only an additional reason to stop is introduced.
+                if (!aidev_stop && i >= 1 && aidev_spec_gate_enabled()) {
+                    const float c = aidev_spec_gate_c();
+                    if (aidev_gate_p0[seq_id] < c) {
+                        SPC_DBG("spec_gate seq_id=%d pos=%d p0=%.4f c*=%.4f -> stop\n",
+                                (int) seq_id, i, (double) aidev_gate_p0[seq_id], (double) c);
+                        aidev_stop = true;
+                    }
+                }
+
+                if (aidev_stop) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2404,13 +2579,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            aidev_adaptive_p_min_draft_done(seq_id, dp.result->size());
+
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        aidev_adaptive_p_min_accept(seq_id, n_accepted, is_other);
+
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
