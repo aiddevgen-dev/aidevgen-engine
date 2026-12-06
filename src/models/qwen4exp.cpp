@@ -673,7 +673,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // the full head, or only the rows of the draft vocabulary (llama_model_set_draft_vocab)
+    cur = build_output_draft(cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1243,7 +1244,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            // per layer: build_moe_ffn sums hparams.n_expert_used(il) experts (llama_model_set_moe_experts_per_layer)
+            n_expert, hparams.n_expert_used(il),
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,

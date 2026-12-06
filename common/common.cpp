@@ -1288,6 +1288,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    // before any context is created: the graphs and the MoE cache read the per-layer counts
+    if (!params.moe_experts_per_layer.empty() &&
+            llama_model_set_moe_experts_per_layer(model, params.moe_experts_per_layer.c_str()) != 0) {
+        COM_ERR("invalid --moe-experts-per-layer '%s'\n", params.moe_experts_per_layer.c_str());
+        pimpl->model.reset();
+        return;
+    }
+
     if (model_only) {
         return;
     }

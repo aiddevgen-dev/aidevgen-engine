@@ -353,6 +353,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    std::string vocab_path; // token ids the MTP draft head is restricted to (--spec-draft-vocab), empty: full vocabulary
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -619,6 +621,8 @@ struct common_params {
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+
+    std::string moe_experts_per_layer; // routed experts per token of some layers, e.g. "33-39:6" (empty: GGUF values)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

@@ -13,11 +13,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <random>
+#include <sstream>
 #include <cinttypes>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -3230,6 +3232,58 @@ struct common_speculative_init_result::impl {
     llama_context_ptr context;
 };
 
+// token ids of a draft vocabulary: raw little-endian int32 if the name ends in .bin, else text with one id per
+// line (or separated by spaces / commas), '#' starts a comment
+static bool common_speculative_load_draft_vocab(const std::string & path, std::vector<llama_token> & ids) {
+    ids.clear();
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        LOG_ERR("%s: failed to open '%s'\n", __func__, path.c_str());
+        return false;
+    }
+
+    if (string_ends_with(path, ".bin")) {
+        int32_t v = 0;
+        while (f.read(reinterpret_cast<char *>(&v), sizeof(v))) {
+            ids.push_back((llama_token) v);
+        }
+        if (f.gcount() != 0) {
+            LOG_ERR("%s: '%s' is not a whole number of int32 values\n", __func__, path.c_str());
+            return false;
+        }
+    } else {
+        std::string line;
+        size_t n_line = 0;
+        while (std::getline(f, line)) {
+            n_line++;
+            const size_t hash = line.find('#');
+            if (hash != std::string::npos) {
+                line.resize(hash);
+            }
+            std::replace(line.begin(), line.end(), ',', ' ');
+            std::istringstream ls(line);
+            std::string tok;
+            while (ls >> tok) {
+                char * end = nullptr;
+                const long v = std::strtol(tok.c_str(), &end, 10);
+                if (end == tok.c_str() || *end != '\0' || v < 0 || v > INT32_MAX) {
+                    LOG_ERR("%s: '%s' line %zu: bad token id '%s'\n", __func__, path.c_str(), n_line, tok.c_str());
+                    return false;
+                }
+                ids.push_back((llama_token) v);
+            }
+        }
+    }
+
+    if (ids.empty()) {
+        LOG_ERR("%s: '%s' has no token ids\n", __func__, path.c_str());
+        return false;
+    }
+
+    return true;
+}
+
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
@@ -3260,6 +3314,10 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
+        if (!params.speculative.draft.vocab_path.empty()) {
+            LOG_WRN("%s: --spec-draft-vocab is only used by the MTP draft of the target model, ignored\n", __func__);
+        }
+
         llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
@@ -3277,6 +3335,20 @@ common_speculative_init_result::common_speculative_init_result(
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
         model_path = params.model.path;
+
+        // before the MTP context reserves its graph: the draft head reads only the rows of these tokens
+        const std::string & vocab_path = params.speculative.draft.vocab_path;
+        if (!vocab_path.empty()) {
+            std::vector<llama_token> ids;
+            if (!common_speculative_load_draft_vocab(vocab_path, ids)) {
+                return;
+            }
+            if (llama_model_set_draft_vocab(model_tgt, ids.data(), (int32_t) ids.size()) != 0) {
+                LOG_ERR("%s: failed to set the MTP draft vocabulary from '%s'\n", __func__, vocab_path.c_str());
+                return;
+            }
+            LOG_INF("%s: MTP draft vocabulary: %zu token ids from '%s'\n", __func__, ids.size(), vocab_path.c_str());
+        }
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 

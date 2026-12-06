@@ -2782,6 +2782,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-experts-per-layer"}, "SPEC",
+        "routed experts per token of some layers, as FIRST-LAST:K or LAYER:K items separated by commas, e.g. 33-39:6\n"
+        "(qwen4exp only; changes the output unless only the MTP layer is listed; default: the GGUF values)",
+        [](common_params & params, const std::string & value) {
+            params.moe_experts_per_layer = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERTS_PER_LAYER"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
@@ -4293,6 +4301,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-vocab"}, "FNAME",
+        "restrict the MTP draft head (--spec-type draft-mtp) to the token ids in FNAME: text with one id per line\n"
+        "('#' starts a comment), or raw little-endian int32 if FNAME ends in .bin. only the draft logits change,\n"
+        "the target verifies over the full vocabulary (default: none, the full vocabulary)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.vocab_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

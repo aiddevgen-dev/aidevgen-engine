@@ -1223,6 +1223,11 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // lm head of an MTP draft graph: model.output, or only the rows of the draft vocabulary when one is set
+    // (llama_model_set_draft_vocab), scattered into -inf logits of the full vocabulary
+    ggml_tensor * build_output_draft(
+              ggml_tensor * cur) const;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(

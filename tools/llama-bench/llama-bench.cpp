@@ -2343,6 +2343,12 @@ int llama_bench(int argc, char ** argv) {
                 fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
                 return 1;
             }
+            // the same variable as --moe-experts-per-layer of the other tools
+            if (const char * spec = getenv("LLAMA_ARG_MOE_EXPERTS_PER_LAYER"); spec && *spec &&
+                    llama_model_set_moe_experts_per_layer(lmodel, spec) != 0) {
+                fprintf(stderr, "%s: error: invalid LLAMA_ARG_MOE_EXPERTS_PER_LAYER '%s'\n", __func__, spec);
+                return 1;
+            }
             prev_inst = &inst;
         }
 

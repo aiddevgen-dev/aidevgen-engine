@@ -1939,6 +1939,33 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_output_draft(
+          ggml_tensor * cur) const {
+    if (model.output_dft == nullptr) {
+        return build_lora_mm(model.output, cur);
+    }
+
+    // FR-Spec: the draft scores only the shortlisted tokens, the target still verifies over the full vocabulary
+    ggml_tensor * logits_dft = build_lora_mm(model.output_dft, cur); // [n_dft, n_outputs]
+    cb(logits_dft, "result_output_dft", -1);
+
+    const int64_t n_dft     = logits_dft->ne[0];
+    const int64_t n_outputs = logits_dft->ne[1];
+    const int64_t n_rows    = model.output->ne[1]; // the shape of the full head's logits
+
+    GGML_ASSERT(model.output_dft_ids != nullptr);
+    GGML_ASSERT(model.output_dft_ids->type == GGML_TYPE_I64);
+    GGML_ASSERT(model.output_dft_ids->ne[0] == n_dft);
+
+    // as the reduced-vocabulary EAGLE3 / DFlash drafts do with d2t
+    ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_rows, n_outputs), -INFINITY);
+    logits = ggml_set_rows(ctx0, logits,
+            ggml_reshape_3d(ctx0, logits_dft,           1,     n_dft, n_outputs),
+            ggml_reshape_3d(ctx0, model.output_dft_ids, n_dft, 1,     1));
+
+    return ggml_reshape_2d(ctx0, logits, n_rows, n_outputs);
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {

@@ -606,6 +606,19 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
+    // Restrict the lm head of the MTP draft graph to a shortlist of token ids (FR-Spec style draft vocabulary).
+    // The head rows of these ids are copied once into a new weight on the buffer type of the head; the draft
+    // logits of every other token are -inf. Only MTP draft graphs read it: the target graph and its
+    // verification keep the full vocabulary. Call before creating the MTP context; n_ids == 0 removes it.
+    // Returns 0 on success, a negative value on error (the model is left unchanged).
+    LLAMA_API int32_t llama_model_set_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n_ids);
+
+    // Override the number of routed experts per token of some layers, e.g. "33-39:6" or "0-3:6,40:4".
+    // Layers that are not listed keep the GGUF value; the router weights of the kept experts are
+    // renormalised as for the default top-k. Call before creating contexts. NULL or "" restores the GGUF values.
+    // Returns 0 on success, a negative value on error (the model is left unchanged).
+    LLAMA_API int32_t llama_model_set_moe_experts_per_layer(struct llama_model * model, const char * spec);
+
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 

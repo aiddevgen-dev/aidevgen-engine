@@ -27,7 +27,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2935,6 +2937,238 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
     return it->second;
 }
 
+int32_t llama_model::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
+    if (ids == nullptr || n_ids <= 0) {
+        // the rows stay allocated until the model is freed
+        output_dft     = nullptr;
+        output_dft_ids = nullptr;
+        draft_vocab.clear();
+        return 0;
+    }
+
+    if (output == nullptr || output->buffer == nullptr || params.no_alloc) {
+        LLAMA_LOG_ERROR("%s: the model has no allocated output head\n", __func__);
+        return -1;
+    }
+    if (ggml_n_dims(output) != 2 || !ggml_is_contiguous(output)) {
+        LLAMA_LOG_ERROR("%s: the output head is not a contiguous matrix\n", __func__);
+        return -1;
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_ROW || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        LLAMA_LOG_ERROR("%s: not supported with --split-mode row/tensor\n", __func__);
+        return -1;
+    }
+
+    const int64_t n_rows = output->ne[1];
+
+    // sorted and unique: set_rows must not write a row twice, and sorted rows read the head in order
+    std::vector<llama_token> sel(ids, ids + n_ids);
+    std::sort(sel.begin(), sel.end());
+    sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+    if (sel.front() < 0 || sel.back() >= n_rows) {
+        LLAMA_LOG_ERROR("%s: token ids must be in [0, %" PRId64 "), got %d .. %d\n", __func__, n_rows, sel.front(), sel.back());
+        return -1;
+    }
+    const int64_t n_dft = (int64_t) sel.size();
+
+    // a second MTP context of the same model asks for the same rows
+    if (output_dft != nullptr && sel == draft_vocab) {
+        return 0;
+    }
+
+    // the rows are read back from the head as they are stored: a host buffer is read in place, a GPU buffer is copied
+    // an extra CPU buffer type (e.g. CPU_REPACK) holds the weight in its own layout, which cannot be read row by row
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    const bool host = ggml_backend_buft_is_host(buft);
+    if (!host) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const auto dev_type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            LLAMA_LOG_ERROR("%s: the output head is in a %s buffer, which cannot be read back by rows (try --no-repack)\n",
+                    __func__, ggml_backend_buft_name(buft));
+            return -1;
+        }
+    }
+
+    // per-tensor transforms of the head carry over to its rows, a per-row weight scale would have to be gathered too
+    const auto it_scale = w_scales.scale.find(output);
+    if (it_scale != w_scales.scale.end() && ggml_nelements(it_scale->second) != 1) {
+        LLAMA_LOG_ERROR("%s: the output head has a per-row weight scale, which is not supported\n", __func__);
+        return -1;
+    }
+
+    const size_t row_size = ggml_row_size(output->type, output->ne[0]);
+    GGML_ASSERT(output->nb[1] == row_size);
+
+    std::vector<uint8_t> data((size_t) n_dft * row_size);
+    for (int64_t i = 0; i < n_dft; ) {
+        // one copy per run of consecutive ids
+        int64_t j = i + 1;
+        while (j < n_dft && sel[j] == sel[j - 1] + 1) {
+            ++j;
+        }
+        const size_t offs = (size_t) sel[i] * row_size;
+        const size_t size = (size_t) (j - i) * row_size;
+        if (host) {
+            memcpy(data.data() + (size_t) i * row_size, (const char *) output->data + offs, size);
+        } else {
+            ggml_backend_tensor_get(output, data.data() + (size_t) i * row_size, offs, size);
+        }
+        i = j;
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    if (!ctx) {
+        LLAMA_LOG_ERROR("%s: failed to create the draft head context\n", __func__);
+        return -1;
+    }
+
+    ggml_tensor * w   = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], n_dft);
+    ggml_tensor * idx = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_dft);
+    ggml_set_name(w,   "output_dft.weight");
+    ggml_set_name(idx, "output_dft.ids");
+
+    // the same buffer type as the head, so the draft matmul runs where the full head would
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        LLAMA_LOG_ERROR("%s: unable to allocate the %s draft head buffer\n", __func__, ggml_backend_buft_name(buft));
+        return -1;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_backend_tensor_set(w, data.data(), 0, data.size());
+
+    const std::vector<int64_t> ids64(sel.begin(), sel.end());
+    ggml_backend_tensor_set(idx, ids64.data(), 0, ids64.size()*sizeof(int64_t));
+
+    if (it_scale != w_scales.scale.end()) {
+        ggml_tensor * s = it_scale->second;
+        w_scales.scale[w] = s;
+    }
+    if (const auto it = w_scales.input_scale.find(output); it != w_scales.input_scale.end()) {
+        ggml_tensor * s = it->second;
+        w_scales.input_scale[w] = s;
+    }
+    if (const auto it = hdmd.rot.find(output); it != hdmd.rot.end()) {
+        const llama_hadamard_transform t = it->second;
+        hdmd.rot.emplace(w, t);
+    }
+    if (const auto it = prec_policy.prec_acc.find(output); it != prec_policy.prec_acc.end()) {
+        const ggml_prec p = it->second;
+        prec_policy.set_acc(w, p);
+    }
+    if (const auto it = prec_policy.prec_src1.find(output); it != prec_policy.prec_src1.end()) {
+        const ggml_prec p = it->second;
+        prec_policy.set_src1(w, p);
+    }
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+
+    output_dft     = w;
+    output_dft_ids = idx;
+    draft_vocab    = std::move(sel);
+
+    LLAMA_LOG_INFO("%s: MTP draft head restricted to %" PRId64 " of %" PRId64 " tokens: %.2f MiB of %s rows in %s (full head %.2f MiB)\n",
+            __func__, n_dft, n_rows, ggml_nbytes(w)/1024.0/1024.0, ggml_type_name(w->type), ggml_backend_buft_name(buft),
+            ggml_nbytes(output)/1024.0/1024.0);
+    if (arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_WARN("%s: only the qwen4exp MTP graph reads the draft vocabulary, %s drafts keep the full head\n",
+                __func__, arch_name().c_str());
+    }
+
+    return 0;
+}
+
+int32_t llama_model::set_moe_experts_per_layer(const char * spec) {
+    // only these graphs pass the per-layer count to build_moe_ffn, which sums hparams.n_expert_used(il) experts
+    if (arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_ERROR("%s: per-layer expert counts are only supported for qwen4exp, not %s\n", __func__, arch_name().c_str());
+        return -1;
+    }
+    if (hparams.n_expert == 0) {
+        LLAMA_LOG_ERROR("%s: the model has no routed experts\n", __func__);
+        return -1;
+    }
+
+    const uint32_t n_layer_all = hparams.n_layer_all;
+    if (n_expert_used_gguf.empty()) {
+        n_expert_used_gguf.assign(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.begin() + n_layer_all);
+    }
+
+    std::vector<uint32_t> k = n_expert_used_gguf;
+
+    const uint32_t k_max = std::min<uint32_t>(hparams.n_expert, LLAMA_MAX_EXPERTS);
+
+    auto parse_u32 = [](const std::string & s, uint32_t & out) {
+        if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos || s.size() > 9) {
+            return false;
+        }
+        out = (uint32_t) std::stoul(s);
+        return true;
+    };
+
+    std::stringstream ss(spec ? spec : "");
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c); }), item.end());
+        if (item.empty()) {
+            continue;
+        }
+
+        // "A-B:K" or "A:K"
+        const size_t colon = item.find(':');
+        const std::string range = colon == std::string::npos ? "" : item.substr(0, colon);
+        const size_t dash  = range.find('-');
+
+        uint32_t il0 = 0;
+        uint32_t il1 = 0;
+        uint32_t n   = 0;
+        bool ok = colon != std::string::npos && parse_u32(item.substr(colon + 1), n);
+        if (ok && dash == std::string::npos) {
+            ok  = parse_u32(range, il0);
+            il1 = il0;
+        } else if (ok) {
+            ok = parse_u32(range.substr(0, dash), il0) && parse_u32(range.substr(dash + 1), il1);
+        }
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: bad item '%s', expected FIRST-LAST:K or LAYER:K\n", __func__, item.c_str());
+            return -1;
+        }
+        if (il0 > il1 || il1 >= n_layer_all) {
+            LLAMA_LOG_ERROR("%s: bad layer range '%s', the model has layers 0-%u\n", __func__, item.c_str(), n_layer_all - 1);
+            return -1;
+        }
+        if (n < 1 || n > k_max) {
+            LLAMA_LOG_ERROR("%s: bad expert count in '%s', expected 1-%u\n", __func__, item.c_str(), k_max);
+            return -1;
+        }
+        for (uint32_t il = il0; il <= il1; ++il) {
+            if (n_expert_used_gguf[il] == 0) {
+                LLAMA_LOG_ERROR("%s: layer %u has no routed experts\n", __func__, il);
+                return -1;
+            }
+            k[il] = n;
+        }
+    }
+
+    for (uint32_t il = 0; il < n_layer_all; ++il) {
+        if (k[il] != hparams.n_expert_used_arr[il]) {
+            LLAMA_LOG_INFO("%s: layer %u: n_expert_used %u -> %u (GGUF: %u)\n", __func__, il,
+                    hparams.n_expert_used_arr[il], k[il], n_expert_used_gguf[il]);
+        }
+        hparams.n_expert_used_arr[il] = k[il];
+    }
+
+    return 0;
+}
+
 llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, int il) const {
     llama_rope_params res;
 
@@ -4170,6 +4404,24 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
 
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {
     model->attn_rot = value;
+}
+
+int32_t llama_model_set_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n_ids) {
+    try {
+        return model->set_draft_vocab(ids, n_ids);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+int32_t llama_model_set_moe_experts_per_layer(struct llama_model * model, const char * spec) {
+    try {
+        return model->set_moe_experts_per_layer(spec);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
 }
 
 //

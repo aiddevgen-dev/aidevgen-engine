@@ -833,6 +833,9 @@ struct llama_model {
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
+    // the GGUF n_expert_used of each layer, saved by the first llama_model_set_moe_experts_per_layer
+    std::vector<uint32_t> n_expert_used_gguf;
+
     // for classifier models
     std::vector<std::string> classifier_labels;
     std::vector<std::string> decision_labels;
@@ -855,6 +858,11 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
+
+    // lm head of the MTP draft graph restricted to a token shortlist, see llama_model_set_draft_vocab
+    struct ggml_tensor * output_dft     = nullptr; // [n_embd, n_dft], the shortlisted rows of output
+    struct ggml_tensor * output_dft_ids = nullptr; // I64 [n_dft], the token id of each row
+    std::vector<llama_token> draft_vocab;          // the sorted ids of output_dft_ids, on the host
 
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
@@ -1043,6 +1051,10 @@ struct llama_model {
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
+
+    // see llama_model_set_draft_vocab and llama_model_set_moe_experts_per_layer
+    int32_t set_draft_vocab(const llama_token * ids, int32_t n_ids);
+    int32_t set_moe_experts_per_layer(const char * spec);
 
     // the RoPE of a layer, used by both the model graph and the K-shift
     virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;
