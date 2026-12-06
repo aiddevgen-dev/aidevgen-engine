@@ -69,10 +69,21 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    // aidevgenengine K4 (AIDEV_MERGE_UP_GATE): compute create_tensor()'s buft/context decision for this
+    // tensor but do not create it (no ggml_dup_tensor, no n_created/size_data bookkeeping) - the result is
+    // left in probed_buft/probed_ctx/probed_is_lazy below. Lets a caller build one bigger tensor (the
+    // merged ffn_gate_up_exps) by hand and place it exactly where create_tensor() would have placed the
+    // probed one, without creating (and then having to discard) the probed tensor itself.
+    static const int TENSOR_PROBE_BUFT      = 1 << 7;
 
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;
+
+    // aidevgenengine K4: set by create_tensor() when called with TENSOR_PROBE_BUFT; see the flag above.
+    ggml_backend_buffer_type_t probed_buft    = nullptr;
+    ggml_context *             probed_ctx     = nullptr;
+    bool                       probed_is_lazy = false;
 
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;

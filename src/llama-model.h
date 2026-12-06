@@ -1133,6 +1133,30 @@ struct llama_model_base : public llama_model {
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags);
 
+    // aidevgenengine K4 (AIDEV_MERGE_UP_GATE, env var, off by default): merge ffn_up_exps/ffn_gate_exps at
+    // load time into one ffn_gate_up_exps tensor, so llm_graph_context::build_moe_ffn's gate_up_exps branch
+    // (llama-graph.cpp) runs one routed matmul instead of two. Declines (keeps the separate tensors, exact
+    // byte-for-byte unchanged behaviour) when the gguf lacks a matching pair, they differ in type or shape,
+    // either has a bias or needs a weight-scale tensor, or they would be placed in different buffer
+    // types/contexts. See try_merge_gate_up_exps()'s definition in llama-model.cpp for the full comment and
+    // the ik_llama.cpp source reference.
+    bool try_merge_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags);
+
+    // AIDEV_MERGE_UP_GATE: one pending load per merged layer, filled in by try_merge_gate_up_exps() and
+    // consumed by apply_merged_gate_up_exps() once load_all_data() has loaded every other tensor.
+    struct aidev_merged_gate_up_t {
+        ggml_tensor * merged;
+        std::string   gate_name;
+        std::string   up_name;
+        int64_t       n_ff;
+        int64_t       n_expert;
+    };
+    std::vector<aidev_merged_gate_up_t> aidev_merged_gate_up;
+
+    // AIDEV_MERGE_UP_GATE: scatter-loads the gate/up halves of each pending merge directly into its
+    // ffn_gate_up_exps buffer (see try_merge_gate_up_exps()); called once from load_tensors().
+    void apply_merged_gate_up_exps(llama_model_loader & ml);
+
     // helper: try to load merged qkv first, fall back to separate q, k, v
     void create_tensor_qkv(llama_layer & layer, int bid,
                 int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,

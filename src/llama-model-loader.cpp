@@ -1498,6 +1498,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
         ggml_context * ctx = ctx_for_buft(buft);
+        // aidevgenengine K4 (AIDEV_MERGE_UP_GATE): see TENSOR_PROBE_BUFT in llama-model-loader.h
+        if (flags & TENSOR_PROBE_BUFT) {
+            probed_buft    = buft;
+            probed_ctx     = ctx;
+            probed_is_lazy = is_lazy;
+            return nullptr;
+        }
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
@@ -1536,6 +1543,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_context * ctx = ctx_for_buft(buft);
+
+    // aidevgenengine K4 (AIDEV_MERGE_UP_GATE): see TENSOR_PROBE_BUFT in llama-model-loader.h
+    if (flags & TENSOR_PROBE_BUFT) {
+        probed_buft    = buft;
+        probed_ctx     = ctx;
+        probed_is_lazy = is_lazy;
+        return nullptr;
+    }
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
