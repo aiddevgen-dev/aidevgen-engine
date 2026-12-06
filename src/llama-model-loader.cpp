@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -18,6 +19,17 @@
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
+
+// aidevgenengine piece O3 (pagedrop), env AIDEV_DROP_PAGES. Off by default: unset or 0 keeps today's
+// behaviour byte-for-byte. See llama_model_loader::load_all_data() for where this is read and used.
+static bool aidev_drop_pages_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_DROP_PAGES");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
 
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
@@ -1848,6 +1860,33 @@ bool llama_model_loader::load_all_data(
         tensors.push_back(cur);
     }
 
+    // AIDEV_DROP_PAGES=1: once this ctx's tensors have been copied from the mapping into a CPU repack/extra
+    // buffer (ggml-cpu/repack.cpp etc. -- see the drop site below), their source mmap pages are never read
+    // again and can be released. Applies only when use_mmap is true: with --load-mode none there is no
+    // mapping at all (tensors are read straight from the file into their destination), so there is nothing
+    // to drop and this stays a no-op; with --lazy-mode a mapping exists, but lazy tensors are always placed
+    // in a host buffer (lazy_read::buft()), so the is_host check in the drop site below already excludes
+    // them (lazy rows are read on demand from that same mapping for the rest of the run and must stay live).
+    //
+    // get_mapping_ranges(idx, ctx) returns this ctx's own byte ranges in file 'idx' MINUS any range also
+    // owned by a tensor in a *different* context (see its use a few lines above this function's caller, in
+    // llama-model.cpp, for the same "don't pin a byte another context needs" rule). The one case that
+    // matters here: a tied token_embd/output pair where TENSOR_DUPLICATED resolved to a genuinely separate
+    // ggml_tensor in a different buffer-type context (e.g. output ends up in a repack context while
+    // token_embd stays a plain host view directly over the mapping) -- intersecting against this ctx's
+    // exclusive ranges means that shared range is simply never offered to discard(), so the still-live host
+    // view is never touched. Computed once per file index actually used by this ctx (at most files.size()
+    // calls, same cost as the identical call already made once per (idx, ctx) in llama-model.cpp to size
+    // the mmap-backed host buffers), not once per tensor.
+    const bool aidev_drop_pages = aidev_drop_pages_enabled() && use_mmap;
+    std::vector<mapping_ranges> aidev_drop_owned; // indexed by file idx, only filled when aidev_drop_pages
+    if (aidev_drop_pages) {
+        aidev_drop_owned.resize(mappings.size());
+        for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+            aidev_drop_owned[idx] = get_mapping_ranges(idx, ctx);
+        }
+    }
+
     // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
     // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
     if (!use_mmap) {
@@ -1916,6 +1955,32 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+
+                // AIDEV_DROP_PAGES: `data` (bytes from the mapping) was just copied into cur's own
+                // pre-allocated buffer, because it did not alias any of `bufs` -- the mmap source bytes for
+                // *this* tensor are done. Scope it to CPU extra buffers specifically (repack.cpp, and the
+                // same category AMX/KleidiAI buffers fall into if compiled -- all three only ever hold a
+                // private re-laid-out copy of their weight, by the same test the loader already uses a few
+                // hundred lines up: CPU device + !is_host). A GPU destination also reaches this branch when
+                // mmap is on (no async-upload path is used while use_mmap is true, see upload_backend
+                // above), but we have no equivalent proof the GPU copy is the *last* read of these bytes
+                // (e.g. a CUDA split buffer may keep reading the host side), so GPU buffers are left alone.
+                if (aidev_drop_pages && cur->buffer) {
+                    ggml_backend_buffer_type_t cur_buft = ggml_backend_buffer_get_type(cur->buffer);
+                    ggml_backend_dev_t cur_dev = ggml_backend_buft_get_device(cur_buft);
+                    if (cur_dev && ggml_backend_dev_type(cur_dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            !ggml_backend_buft_is_host(cur_buft)) {
+                        const size_t beg = weight->offs;
+                        const size_t end = weight->offs + n_size;
+                        for (const auto & r : aidev_drop_owned.at(weight->idx)) {
+                            const size_t lo = std::max(r.first, beg);
+                            const size_t hi = std::min(r.last,  end);
+                            if (lo < hi) {
+                                mapping->discard(lo, hi);
+                            }
+                        }
+                    }
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
