@@ -2642,6 +2642,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         up_exps_b == nullptr && gate_exps_b == nullptr &&
         up_exps->type == gate_exps->type &&
         ggml_are_same_shape(up_exps, gate_exps) &&
+        // aidevgenengine (coordinator, merge of K3 with the repack pieces): only plain host (CPU) buffers.
+        // A repacked extra buffer (ggml-cpu/repack.cpp) is not host and its supports_op knows only
+        // MUL_MAT/MUL_MAT_ID, so the scheduler would find no backend for the fused node and abort.
+        // Weights not yet allocated (no buffer) keep today's path too.
+        up_exps->buffer != nullptr && gate_exps->buffer != nullptr &&
+        ggml_backend_buffer_is_host(up_exps->buffer) && ggml_backend_buffer_is_host(gate_exps->buffer) &&
         !ggml_needs_scale(up_exps->type) &&
         get_weight_scale(up_exps) == nullptr && get_input_scale(up_exps) == nullptr &&
         get_weight_scale(gate_exps) == nullptr && get_input_scale(gate_exps) == nullptr &&
