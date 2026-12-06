@@ -802,6 +802,25 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    // aidevgenengine: ported from openset-llm kernels/ptq1-drop.h (MIT) ptq1d_drop(), changed: no longer
+    // gated to PTQ1_0 or to anon_ok private mappings (our caller only ever targets this read-only shared
+    // file-backed mapping), range comes in already identified as this tensor's own bytes, kind-of-mapping
+    // check dropped (this is always llama_mmap's own MAP_SHARED|PROT_READ region, not /proc/self/maps
+    // probing); reuses this file's own align_range() for the inward page rounding instead of hand rolling it.
+    void discard(size_t first, size_t last) {
+        int page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        if (last <= first) {
+            return;
+        }
+        // MADV_DONTNEED on a clean, read-only, shared, file-backed mapping only unmaps the PTEs for these
+        // pages; the file's page-cache pages are not written back (nothing here is ever dirty) and a later
+        // read simply re-faults the same bytes, so this can never change what any reader sees.
+        if (madvise((char *) addr + first, last - first, MADV_DONTNEED)) {
+            LLAMA_LOG_WARN("warning: madvise(MADV_DONTNEED) failed: %s\n", strerror(errno));
+        }
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
@@ -866,6 +885,41 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    // aidevgenengine: new (no Windows code in openset-llm's kernels/ptq1-drop.h, which is POSIX-only).
+    // There is no partial-unmap for a MapViewOfFile view (UnmapViewOfFile only takes the whole view, which
+    // is why unmap_fragment() above is a no-op on Windows), and OfferVirtualMemory/DiscardVirtualMemory are
+    // documented as valid only for MEM_RESERVE/VirtualAlloc private memory, not for a file mapping view
+    // (confirmed against the current MS Learn docs for both APIs before writing this). The documented,
+    // mapped-view-safe primitive is VirtualUnlock: calling it on a range that was never VirtualLock'd still
+    // removes those pages from the process's working set (it just also returns FALSE / ERROR_NOT_LOCKED,
+    // which is the expected, successful-for-our-purposes outcome, not a real failure). This was verified
+    // with a standalone test program (not a model): mapped a temp file the same way llama_mmap does,
+    // touched a target range and a separate control range, called VirtualUnlock on the page-aligned target
+    // range only, and confirmed via K32QueryWorkingSetEx that only the target pages lost residency (the
+    // control range stayed resident), that re-reading the target range after that returned byte-identical
+    // content (refault from the still-valid file mapping), and that calling it twice is harmless.
+    void discard(size_t first, size_t last) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page_size = (size_t) si.dwPageSize;
+
+        size_t off = first % page_size;
+        if (off != 0) {
+            first += page_size - off;
+        }
+        last -= last % page_size;
+        if (last <= first) {
+            return;
+        }
+
+        if (!VirtualUnlock((char *) addr + first, last - first)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_NOT_LOCKED) {
+                LLAMA_LOG_WARN("warning: VirtualUnlock (discard) failed: %s\n", llama_format_win_err(err).c_str());
+            }
+        }
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -896,6 +950,13 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void discard(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+
+        throw std::runtime_error("mmap not supported");
+    }
 #endif
 
     void * addr;
@@ -910,6 +971,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::discard(size_t first, size_t last) { pimpl->discard(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
