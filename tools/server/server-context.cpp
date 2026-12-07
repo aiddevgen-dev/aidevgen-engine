@@ -44,6 +44,8 @@
 #   define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h> // getpid(), used by aidev_resume's unique temp file names (review fix, see below)
 #endif
 
 // aidevgenengine: ported from openset-llm patches/0007-resume.patch, patches/0010-multi-resume.patch (MIT),
@@ -69,6 +71,15 @@
 //      (the system/tool prefix end, and user-turn starts) - no learning phase, same idea.
 // Env: AIDEV_RESUME_DIR=<dir> turns the feature on (unset/empty = off, byte-identical to before this piece).
 //      AIDEV_RESUME_MAX_GB=<float> overrides the default 8 GiB disk budget.
+// Review-fix round (2026-12-07): (1) .spec now gets the same seal()/sealed() crash-safety as .dft/.tgt - it is
+// always written and sealed, even when empty, so a missing/unsealed file always means "crashed/incomplete",
+// never "no speculative state"; any file for a hash missing/unsealed now fails the whole entry, not just its
+// own load, and the partial set is deleted; (2) all three files are written to unique temp names (pid + slot
+// id + a counter) and committed into place (aidev_resume::commit(), MoveFileExW on Windows) instead of two of
+// them writing straight to their final name, so two slots/processes saving the same hash never race on one
+// filename; (3) the two update_slots() call sites of aidev_resume_try_load() no longer both run a full
+// seq_rm()+load_file() for the same hash - the first call's result is kept and reused by the second site's
+// fallback instead of loading from disk again.
 namespace aidev_resume {
 
 // a resumed prefix is one of these kinds for the cost model below; the disk tier only ever produces KIND_PREFIX,
@@ -190,14 +201,38 @@ inline std::string path_for(uint64_t h, const char * part) {
     return g().dir + b;
 }
 
+// review fix (concurrency): two slots, or two server processes sharing AIDEV_RESUME_DIR, can both decide
+// to save the same (content, environment) hash at the same time. path_for() above names only the FINAL
+// file - every writer must instead write to its own unique temp name first (see tmp_path_for()/commit()
+// below) so concurrent writers never touch the same file on disk.
+inline unsigned long pid() {
+#if defined(_WIN32)
+    return (unsigned long) GetCurrentProcessId();
+#else
+    return (unsigned long) getpid();
+#endif
+}
+
+inline std::string tmp_path_for(uint64_t h, const char * part, int32_t slot_id) {
+    static std::atomic<uint64_t> counter{0};
+    char b[128];
+    snprintf(b, sizeof(b), "/prefix-%016llx.%s.tmp.%lu.%d.%llu", (unsigned long long) h, part,
+             pid(), slot_id, (unsigned long long) counter.fetch_add(1));
+    return g().dir + b;
+}
+
 // 0010: a state file is sealed with a 16-byte trailer (8-byte magic + 8-byte payload length) once it is complete
 // on disk. A file without a matching trailer (cut short by a crash, a full disk, a copy that broke off) is never
 // handed to the state loader.
 constexpr char SEAL[8] = { 'A', 'I', 'D', 'E', 'V', 'R', 'S', '1' };
 
-inline bool seal(const std::string & path, uint64_t n) {
+// review fix (bug): allow_empty lets the .spec file be sealed at 0 payload bytes (just the trailer), which
+// means "this entry has no speculative state to restore" - a definite, sealed answer, distinguishable from
+// a missing/unsealed file (which means "crashed or never finished writing"). .tgt/.dft keep the original
+// behaviour (n == 0 is always a save failure for them, never a legitimate state).
+inline bool seal(const std::string & path, uint64_t n, bool allow_empty = false) {
     std::error_code ec;
-    if (n == 0 || std::filesystem::file_size(path, ec) != n || ec) {
+    if ((n == 0 && !allow_empty) || std::filesystem::file_size(path, ec) != n || ec) {
         return false;
     }
     std::ofstream f(path, std::ios::binary | std::ios::app);
@@ -220,6 +255,36 @@ inline bool sealed(const std::string & path) {
     f.read(m, sizeof(m));
     f.read((char *) &n, sizeof(n));
     return (bool) f && std::equal(m, m + sizeof(m), SEAL) && n == sz - 16;
+}
+
+// review fix (concurrency): commits a sealed temp file to its final name. On Windows,
+// std::filesystem::rename() does not replace an existing destination at all, so MoveFileExW with
+// MOVEFILE_REPLACE_EXISTING is used instead (a single OS call, no remove()-then-rename() gap); elsewhere
+// std::filesystem::rename() already replaces the destination atomically. If another writer's commit for
+// the same (content, environment) hash already landed first - same idea, different process/slot - the
+// final file is already sealed, so this drops the redundant temp instead of racing a rename over a file
+// that is already good.
+#if defined(_WIN32)
+inline bool rename_into_place(const std::string & tmp, const std::string & fin) {
+    const std::filesystem::path tmp_p(tmp);
+    const std::filesystem::path fin_p(fin);
+    return MoveFileExW(tmp_p.c_str(), fin_p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+#else
+inline bool rename_into_place(const std::string & tmp, const std::string & fin) {
+    std::error_code ec;
+    std::filesystem::rename(tmp, fin, ec);
+    return !ec;
+}
+#endif
+
+inline bool commit(const std::string & tmp, const std::string & fin) {
+    if (sealed(fin)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return true;
+    }
+    return rename_into_place(tmp, fin);
 }
 
 } // namespace aidev_resume
@@ -3287,6 +3352,8 @@ private:
         const uint64_t env_hash = aidev_resume::env_hash_get(params_base, ctx_dft != nullptr);
         const uint64_t h        = aidev_resume::hash_tokens(pre, env_hash);
         const std::string ft    = aidev_resume::path_for(h, "tgt");
+        const std::string fd    = aidev_resume::path_for(h, "dft");
+        const std::string fsp   = aidev_resume::path_for(h, "spec");
 
         std::error_code ec;
         const bool have_file = std::filesystem::exists(ft, ec) && !ec;
@@ -3305,32 +3372,58 @@ private:
             return false;
         }
 
+        // review fix (bug): a complete save seals .tgt, .spec (always - an empty-but-sealed .spec means
+        // "no speculative state to restore", not "crashed before writing it", see aidev_resume_try_save())
+        // and .dft (iff a draft context exists), the same way .dft alone used to be checked. Any file for
+        // this hash that is missing or unsealed - a crash mid-write, or (before the save-side fix) two
+        // writers racing the same final name - means the whole entry is a miss, not just whichever file
+        // was bad; the partial set is deleted so it is never retried half-written and a fresh save is
+        // scheduled instead. No memory has been touched yet at this point, so n_past is left untouched.
+        if (!aidev_resume::sealed(ft) || !aidev_resume::sealed(fsp) ||
+            (ctx_dft != nullptr && !aidev_resume::sealed(fd))) {
+            SLT_WRN(slot, "resume: found a partial prefix state for '%s' (removing it; a save will be retried)\n", ft.c_str());
+            for (const char * ext : { "tgt", "dft", "spec" }) {
+                std::filesystem::remove(aidev_resume::path_for(h, ext), ec);
+            }
+            slot.aidev_resume_save_at = p;
+            return false;
+        }
+
         const int64_t t0 = ggml_time_us();
 
         slot.mem.seq_rm(slot.id, -1, -1);
 
         llama_tokens got(p);
         size_t n_got = 0;
-        bool ok = aidev_resume::sealed(ft) &&
-                  (ctx_dft == nullptr || aidev_resume::sealed(aidev_resume::path_for(h, "dft")));
-        ok = ok && llama_state_seq_load_file(ctx_tgt, ft.c_str(), slot.id, got.data(), got.size(), &n_got) > 0 &&
-             n_got == (size_t) p && got == pre;
+        bool ok = llama_state_seq_load_file(ctx_tgt, ft.c_str(), slot.id, got.data(), got.size(), &n_got) > 0 &&
+                  n_got == (size_t) p && got == pre;
         if (ok && ctx_dft != nullptr) {
             size_t n_d = 0;
-            ok = llama_state_seq_load_file(ctx_dft, aidev_resume::path_for(h, "dft").c_str(), slot.id, got.data(), got.size(), &n_d) > 0 &&
+            ok = llama_state_seq_load_file(ctx_dft, fd.c_str(), slot.id, got.data(), got.size(), &n_d) > 0 &&
                  n_d == (size_t) p;
         }
 
         if (ok) {
+            // the .spec payload sits before the 16-byte seal trailer (already confirmed present above); a
+            // payload of exactly 0 bytes (file size == 16, just the trailer) means this entry legitimately
+            // has no speculative state to restore (see aidev_resume_try_save()).
             std::vector<uint8_t> sp_data;
-            std::ifstream f(aidev_resume::path_for(h, "spec"), std::ios::binary);
-            if (f) {
-                sp_data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            std::error_code ec2;
+            const uint64_t sp_sz = std::filesystem::file_size(fsp, ec2);
+            if (ec2) {
+                ok = false; // the file we just confirmed sealed() vanished underneath us - treat as a failed load
+            } else if (sp_sz > 16) {
+                std::ifstream f(fsp, std::ios::binary);
+                sp_data.resize((size_t) (sp_sz - 16));
+                f.read((char *) sp_data.data(), (std::streamsize) sp_data.size());
+                ok = (bool) f;
             }
-            if (!sp_data.empty()) {
+            if (ok && !sp_data.empty()) {
                 common_speculative_set_state(spec.get(), slot.id, sp_data);
             }
+        }
 
+        if (ok) {
             aidev_resume::g().hits [aidev_resume::KIND_PREFIX] += 1;
             aidev_resume::g().tries[aidev_resume::KIND_PREFIX] += 1;
 
@@ -3377,49 +3470,87 @@ private:
         const uint64_t env_hash = aidev_resume::env_hash_get(params_base, ctx_dft != nullptr);
         const uint64_t h        = aidev_resume::hash_tokens(pre, env_hash);
 
+        const std::string ft  = aidev_resume::path_for(h, "tgt");
+        const std::string fd  = aidev_resume::path_for(h, "dft");
+        const std::string fsp = aidev_resume::path_for(h, "spec");
+
+        // review fix (concurrency): every file is written to its own unique temp name (pid + slot id + a
+        // per-process counter), sealed there, then committed into place (aidev_resume::commit()) - never
+        // written straight to a name another slot or another server process sharing AIDEV_RESUME_DIR
+        // could also be writing for the same (content, environment) hash at the same time.
+        const std::string ft_tmp  = aidev_resume::tmp_path_for(h, "tgt",  slot.id);
+        const std::string fd_tmp  = aidev_resume::tmp_path_for(h, "dft",  slot.id);
+        const std::string fsp_tmp = aidev_resume::tmp_path_for(h, "spec", slot.id);
+
         const int64_t t0 = ggml_time_us();
         size_t bytes = 0;
         bool ok = true;
         std::error_code ec;
 
         if (ctx_dft != nullptr) {
-            const std::string fd = aidev_resume::path_for(h, "dft");
-            const size_t n_d = llama_state_seq_save_file(ctx_dft, fd.c_str(), slot.id, pre.data(), pre.size());
+            const size_t n_d = llama_state_seq_save_file(ctx_dft, fd_tmp.c_str(), slot.id, pre.data(), pre.size());
             bytes += n_d;
-            ok = aidev_resume::seal(fd, n_d);
+            ok = aidev_resume::seal(fd_tmp, n_d);
             if (!ok) {
-                std::filesystem::remove(fd, ec);
+                std::filesystem::remove(fd_tmp, ec);
             }
         }
 
-        std::vector<uint8_t> sp_data;
-        if (ok && common_speculative_get_state(spec.get(), slot.id, sp_data) && !sp_data.empty()) {
-            std::ofstream f(aidev_resume::path_for(h, "spec"), std::ios::binary);
-            f.write((const char *) sp_data.data(), (std::streamsize) sp_data.size());
-            ok = ok && (bool) f;
+        // review fix (bug): .spec is now always written and sealed, even when there is no speculative
+        // state to save (an empty-but-sealed file) - that is what lets a later load tell "no spec data"
+        // (sealed, 0-byte payload) apart from "crashed/partial" (missing or unsealed), see
+        // aidev_resume_try_load(). seal()'s allow_empty=true is needed because 0 payload bytes is the
+        // normal case here, unlike for .dft/.tgt where 0 always means the save failed.
+        if (ok) {
+            std::vector<uint8_t> sp_data;
+            common_speculative_get_state(spec.get(), slot.id, sp_data);
+            {
+                std::ofstream f(fsp_tmp, std::ios::binary);
+                if (!sp_data.empty()) {
+                    f.write((const char *) sp_data.data(), (std::streamsize) sp_data.size());
+                }
+                ok = (bool) f;
+            }
             bytes += sp_data.size();
-        } else {
-            std::filesystem::remove(aidev_resume::path_for(h, "spec"), ec);
+            ok = ok && aidev_resume::seal(fsp_tmp, sp_data.size(), /*allow_empty=*/true);
+            if (!ok) {
+                std::filesystem::remove(fsp_tmp, ec);
+            }
         }
 
         if (ok) {
-            const std::string ft     = aidev_resume::path_for(h, "tgt");
-            const std::string ft_tmp = ft + ".tmp";
-
             const size_t n_t = llama_state_seq_save_file(ctx_tgt, ft_tmp.c_str(), slot.id, pre.data(), pre.size());
             bytes += n_t;
             ok = aidev_resume::seal(ft_tmp, n_t);
-            if (ok) {
-                // the .tgt file at its final name appears last, and only via a rename, so a reader never sees a
-                // partially written file there; std::filesystem::rename does not replace an existing destination
-                // on Windows, so a previous entry for the same (content, environment) hash is removed first
-                std::filesystem::remove(ft, ec);
-                std::filesystem::rename(ft_tmp, ft, ec);
-                ok = !ec;
-            }
             if (!ok) {
                 std::filesystem::remove(ft_tmp, ec);
             }
+        }
+
+        if (ok) {
+            // commit .dft and .spec before .tgt - a reader's fast "have_file" existence check only looks
+            // at .tgt, so .tgt landing (sealed) at its final name last is still the signal that the whole
+            // entry is complete (aidev_resume_try_load() also independently re-checks .dft/.spec are
+            // sealed before trusting them, so this ordering is belt-and-suspenders, not load-bearing).
+            bool committed_dft = true;
+            if (ctx_dft != nullptr) {
+                committed_dft = aidev_resume::commit(fd_tmp, fd);
+            }
+            const bool committed_spec = aidev_resume::commit(fsp_tmp, fsp);
+
+            ok = committed_dft && committed_spec && aidev_resume::commit(ft_tmp, ft);
+
+            if (!ok) {
+                // one of the commits failed (very rare - e.g. a rename error); clean up whichever of our
+                // temps are still sitting around uncommitted so nothing half-written lingers to be retried
+                std::filesystem::remove(fd_tmp,  ec);
+                std::filesystem::remove(fsp_tmp, ec);
+                std::filesystem::remove(ft_tmp,  ec);
+            }
+        } else {
+            std::filesystem::remove(fd_tmp,  ec);
+            std::filesystem::remove(fsp_tmp, ec);
+            std::filesystem::remove(ft_tmp,  ec);
         }
 
         SLT_INF(slot, "resume: %s the %d-token prefix state (%.1f MiB) to disk in %.2f s\n",
@@ -4689,7 +4820,15 @@ private:
                             // this slot's own cache does not cover it yet (a new conversation, another slot's
                             // conversation, or a server restart). Loading it here, before the in-memory
                             // checkpoint search below, lets that search see n_past already at the prefix end.
-                            aidev_resume_try_load(slot, n_past);
+                            // review fix (double reload): the result and the n_past it produced are kept in
+                            // aidev_resume_loaded/aidev_resume_n_past and reused by the get_reuse() fallback
+                            // below instead of calling aidev_resume_try_load() a second time for the same
+                            // hash - get_reuse() can still decide n_past = 0 for this model's hybrid/recurrent
+                            // memory (pos_min reflects the recurrent state, which "holds one position only")
+                            // even right after a successful disk load, and that fallback used to mean every
+                            // disk hit for qwen4exp paid for two full seq_rm()+load_file() round trips.
+                            const bool    aidev_resume_loaded  = aidev_resume_try_load(slot, n_past);
+                            const int32_t aidev_resume_n_past  = aidev_resume_loaded ? n_past : 0;
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
@@ -4779,10 +4918,19 @@ private:
                                     // checkpoints could not continue the prompt at all (typical for this
                                     // model's recurrent memory, which holds one position only) - try the
                                     // disk-saved prefix state before falling back to a full reprocess from 0.
-                                    int32_t n_past_disk = 0;
-                                    if (aidev_resume_try_load(slot, n_past_disk)) {
-                                        reuse.n_past   = n_past_disk;
-                                        reuse.pos_next = slot.prompt.tokens.pos_next(n_past_disk);
+                                    // review fix (double reload): if the call above already loaded it (the
+                                    // common case for this model, since get_reuse() lands here right after
+                                    // that load - see the comment there), reuse that result instead of
+                                    // issuing a second full seq_rm()+load_file() for the identical hash.
+                                    if (aidev_resume_loaded) {
+                                        reuse.n_past   = aidev_resume_n_past;
+                                        reuse.pos_next = slot.prompt.tokens.pos_next(aidev_resume_n_past);
+                                    } else {
+                                        int32_t n_past_disk = 0;
+                                        if (aidev_resume_try_load(slot, n_past_disk)) {
+                                            reuse.n_past   = n_past_disk;
+                                            reuse.pos_next = slot.prompt.tokens.pos_next(n_past_disk);
+                                        }
                                     }
                                 }
 
