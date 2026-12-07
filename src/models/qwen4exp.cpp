@@ -395,12 +395,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
-        // sigmoid gate and mean over the streams in one op
+    if (cparams.fused_dsv4_hc_pre) {
+        // sigmoid gate and mean over the streams in one op. The math here does not depend on
+        // having a real layer id: `il` is only otherwise used to register this node for
+        // resolve_fused_ops()'s per-layer device-mismatch probe (model.dev_layer(il)), which does
+        // not apply to the head (its hc_head_* weights are trunk/output tensors on
+        // model.dev_output(), not on any dev_layer(il)) -- so that registration is skipped for
+        // il < 0 (the main-graph head call), same as before this call site was routed here.
+        // aidevgenengine graphcuts: previously this branch required `il >= 0`, which routed the
+        // head's call (il == -1) into the unfused branch below for no numerical reason -- see
+        // D:\newmodeltesting\engine\wt-logs\graphcuts_notes.md for the derivation.
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
