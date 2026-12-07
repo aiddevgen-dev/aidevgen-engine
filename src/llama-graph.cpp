@@ -4426,7 +4426,11 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // the snapshot mode is fixed per context, so the graph shape is stable
     const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
-    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
+    // the states are read from the cache (no gather), so this view keeps the cache's own dtype;
+    // every reader of it must handle that dtype. Today that is GGML_TYPE_F32 everywhere except the
+    // qwen4exp Gated DeltaNet state under AIDEV_DELTANET_F16 (aidevgenengine R5), whose consumer
+    // (ggml_compute_forward_gated_delta_net_one_chunk) does convert GGML_TYPE_F16 on load.
+    GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16);
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch

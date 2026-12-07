@@ -11544,8 +11544,19 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
     GGML_ASSERT(K >= 1);
-    // per-seq stride in floats (seq s starts at state + s * seq_stride)
-    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+
+    // aidevgenengine (R5, AIDEV_DELTANET_F16): the persisted recurrent state (src_state, the
+    // cache tensor backing s_l[il]) may be GGML_TYPE_F16 instead of F32 (qwen4exp only, see
+    // llama-model.cpp create_memory / the relaxed state->type assert in ggml_gated_delta_net_impl).
+    // The op always computes and writes its output (dst, including the new-state portion written
+    // below) in F32 regardless -- only this read of the *input* state needs a conversion, done once
+    // on load into the existing F32 scratch buffer s_out via ggml_fp16_to_fp32_row (the same bulk
+    // row-conversion helper used elsewhere in this file, e.g. ggml_compute_forward_out_prod above).
+    const bool state_is_f16 = src_state->type == GGML_TYPE_F16;
+    GGML_ASSERT(src_state->type == GGML_TYPE_F32 || state_is_f16);
+    const size_t state_type_size = ggml_type_size(src_state->type);
+    // per-seq stride in elements of src_state's own type (seq s starts at state + s * seq_stride)
+    const int64_t state_seq_stride = src_state->nb[3] / state_type_size;
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11582,7 +11593,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
-    const float * state_in_base = (const float *)src_state->data;
+    const char * state_in_base = (const char *)src_state->data;
 
   //const int64_t rq1 = nev1 / neq1;
   //const int64_t rk1 = nev1 / nek1;
@@ -11609,8 +11620,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        const char * s_in = state_in_base + (iv3 * state_seq_stride + iv1 * S_v * S_v) * state_type_size;
+        if (state_is_f16) {
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+        } else {
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
