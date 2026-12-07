@@ -1,5 +1,6 @@
 #include "llama-model.h"
 
+#include "aidev-ramtier.h"
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -1558,6 +1559,16 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    // aidevgenengine: RAM tier (piece "ramtier", review fix). This model's mmap(s) (owned by
+    // pimpl->mappings) are destroyed as this object's members unwind right after this destructor
+    // body returns -- join the prefetch pool first: shutdown() drains any still-queued prefetch
+    // job to completion (the mmap is still valid right now) and joins both worker threads, so
+    // none can later touch memory that is about to be unmapped (see aidev-ramtier.cpp's header
+    // comment for the full race this closes). aidev_ramtier::shutdown() checks AIDEV_RAM_TIER
+    // before doing anything, so this costs nothing when the feature is unset (rule 1 in
+    // BRIEF.md).
+    aidev_ramtier::shutdown();
+
     for (auto * lora : loras) {
         delete lora;
     }
