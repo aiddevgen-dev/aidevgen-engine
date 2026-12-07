@@ -9187,7 +9187,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // bit; the prescan only ever *adds* skips it can prove are no-ops, it never changes a key that
         // would otherwise have been processed (a finite mp[ic] always falls through to the normal
         // per-key loop, unchanged).
-        const bool mask_skip = mp != nullptr && ggml_mask_skip_enabled();
+        // coordinator (review): only without a bias row and with slope > 0, so the "-inf stays -inf"
+        // proof above holds for every arch (an inf bias or slope 0 would give NaN, not -inf).
+        const bool mask_skip = mp != nullptr && bias_row == nullptr && slope > 0.0f && ggml_mask_skip_enabled();
 
         for (int64_t cs = ic_start; cs < ic_end; cs += GGML_FATTN_MASK_SKIP_CHUNK) {
             const int64_t ce = std::min(cs + GGML_FATTN_MASK_SKIP_CHUNK, ic_end);
