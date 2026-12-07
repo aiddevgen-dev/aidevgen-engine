@@ -5304,13 +5304,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 // select the new block_iq4_xsx8 / block_iq3_sx4 repack kernels where the ISA and tensor
 // shape allow it. x86-only for now (see note above the IQ4_XS/IQ3_S specializations).
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-static bool aidev_repack_iq_enabled() {
+// Coordinator change at merge: returns the level. 1 = IQ4_XS only (AVX2 GEMV kernel);
+// 2 = also IQ3_S, whose kernels are still the portable scalar version in this first pass and
+// can be slower than today's AVX2 vec_dot, so it stays experimental.
+static int aidev_repack_iq_enabled() {
     static int v = -1;
     if (v < 0) {
         const char * e = getenv("AIDEV_REPACK_IQ");
-        v = e && atoi(e) ? 1 : 0;
+        v = e ? atoi(e) : 0;
+        if (v < 0) v = 0;
     }
-    return v != 0;
+    return v;
 }
 #endif
 
@@ -5562,7 +5566,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_IQ3_S) {
-        if (aidev_repack_iq_enabled() && ggml_cpu_has_avx2()) {
+        if (aidev_repack_iq_enabled() >= 2 && ggml_cpu_has_avx2()) {
             if (cur->ne[1] % 4 == 0) {
                 return &iq3_s_4x4_q8_K;
             }
