@@ -2644,8 +2644,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // to "unsupported" for GGML_OP_MOE_FUSED_UP_GATE), and llama_context::resolve_fused_ops() additionally
     // disables cparams.fused_moe_up_gate for the whole context if any MoE layer's expert weights end up
     // assigned to a non-CPU backend (e.g. full GPU offload without the expert cache).
+    // aidevgenengine K3 (review fix): the CPU-only tiled K-quant GEMM (ggml/src/ggml-cpu/tiled/tiled.*,
+    // pre-existing in this tree) takes over ggml_compute_forward_mul_mat_id's per-expert matmul whenever
+    // that expert's row count is >= 8 (ggml_tiled_min_batch(), tiled.cpp:1202-1205); it is a different
+    // microkernel (block-unpack + its own accumulation order), not type_traits_cpu[type].vec_dot, so it is
+    // numerically close but NOT bit-identical to the plain vec_dot loop. ggml_compute_forward_moe_fused_up_gate
+    // (this piece) never calls it (documented as a follow-up, not a correctness gap, in the original K3
+    // notes) and always uses the plain per-row vec_dot loop, so whenever an expert would have hit the tiled
+    // path in the unfused baseline, the fused path's output differs from the unfused one by a few ULPs -
+    // this is the actual root cause of the measured AIDEV_FUSED_MOE output divergence (verified with
+    // wt-logs/k3_test/test-aidev-fused-moe.cpp: bit-identical up to n_tokens==7 concentrated on one expert,
+    // mismatched from n_tokens==8 on, for Q4_K/Q5_K/Q6_K/IQ4_XS; matches again with GGML_CPU_TILED_MM=0).
+    // Since a given expert's row count can never exceed n_tokens (each token contributes at most one row
+    // per expert slot), n_tokens < 8 guarantees no expert in this call can reach the tiled threshold, so
+    // the unfused baseline would also have used plain vec_dot here - restoring the bit-identical property.
+    // This covers the piece's actual target (MTP's 1-2 token decode batches); larger batches (prompt
+    // prefill) fall back to today's path, which is unaffected by this change (gate_up_exps/LoRA/etc. below
+    // are also unaffected). Residual gap: GGML_CPU_TILED_MM_FORCE=1 (explicitly a test/bench-only override,
+    // tiled.cpp:584-591) forces tiled even below 8 rows and is not detectable from here; not reachable in
+    // normal operation.
     const bool fused_moe_up_gate_eligible =
         cparams.fused_moe_up_gate &&
+        n_tokens < 8 &&
         cache.slots == nullptr &&
         gate_up_exps == nullptr &&
         gate_exps != nullptr &&

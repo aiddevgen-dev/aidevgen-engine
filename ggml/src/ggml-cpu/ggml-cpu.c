@@ -1896,17 +1896,25 @@ static void ggml_compute_forward_mul_mat_id(
 // instead mirrors ggml_compute_forward_mul_mat_id()/ggml_compute_forward_mul_mat_id_one_chunk() directly
 // above, reusing their mmid_row_mapping/MMID_MATRIX_ROW/incr_ptr_aligned helpers), dropped the LoRA-bias,
 // SITU activation and expert-chunking parameters ik's op also carries (qwen4exp needs plain SiLU and no
-// LoRA), and does not call the "tiled" fast path (see tiled/tiled.h) that ggml_compute_forward_mul_mat_id
-// uses -- a possible follow-up, noted in wt-logs/fusedmoe_notes.md.
+// LoRA), and -- unlike ggml_compute_forward_mul_mat_id() -- NEVER calls the "tiled" fast path (see
+// tiled/tiled.h): plain per-row vec_dot only, always. This is a real exactness constraint, not just a
+// missing speedup (see the review fix in wt-logs/fusedmoe_notes.md, 2026-12-07): tiled.cpp's microkernel
+// is numerically close but not bit-identical to vec_dot, and ggml_compute_forward_mul_mat_id() switches to
+// it per-expert whenever that expert's row count is >= 8 (ggml_tiled_min_batch(), tiled.cpp). The caller
+// (llm_graph_context::build_moe_ffn(), llama-graph.cpp) MUST only route to this op when it can guarantee no
+// expert's row count can reach that threshold (today: gated on n_tokens < 8, since one call's per-expert
+// row count can never exceed n_tokens) -- if that guarantee is ever loosened, this kernel would need its
+// own tiled dispatch to stay exact, which it does not have.
 //
 // the point of the fusion: today's path runs ggml_compute_forward_mul_mat_id() twice (once for up_exps,
 // once for gate_exps), each of which quantizes the same activation row into vec_dot_type from scratch, then
 // a separate ggml_swiglu_split() pass reads both result tensors back to combine them. Here the activation
 // row is quantized once and both dot products are done back to back while it is already in registers/cache,
 // and SiLU(gate)*up is combined immediately with ggml_vec_swiglu_f32() -- the same routine
-// ggml_compute_forward_swiglu_f32() (ops.cpp) uses for today's path -- so the result is bit-identical:
-// quantizing the same F32 row twice with a deterministic from_float produces the same bytes both times, the
-// vec_dot summation order per output element is unchanged, and the SiLU(gate)*up formula is the same call.
+// ggml_compute_forward_swiglu_f32() (ops.cpp) uses for today's path -- so the result is bit-identical
+// PROVIDED the caller never needed the tiled path above: quantizing the same F32 row twice with a
+// deterministic from_float produces the same bytes both times, the vec_dot summation order per output
+// element is unchanged, and the SiLU(gate)*up formula is the same call.
 static void ggml_compute_forward_moe_fused_up_gate_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0_up, // src0_gate shares its type/shape (asserted by the caller)
