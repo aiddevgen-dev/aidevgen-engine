@@ -5318,8 +5318,7 @@ static int aidev_repack_iq_enabled() {
         // AIDEV_REPACK_IQ_UNSAFE=1 still enables it for debugging.
         const char * u = getenv("AIDEV_REPACK_IQ_UNSAFE");
         if (v > 0 && !(u && atoi(u))) {
-            fprintf(stderr, "aidevgenengine: AIDEV_REPACK_IQ is disabled (known wrong output, see engine notes); ignoring
-");
+            fprintf(stderr, "aidevgenengine: AIDEV_REPACK_IQ is disabled (known wrong output, see engine notes); ignoring\n");
             v = 0;
         }
     }
