@@ -1,11 +1,15 @@
 // aidevgenengine: standalone unit test for the "ramtier" piece's policy + ledger logic (no
 // model, no ggml, no mmap -- see BRIEF.md's "write a standalone unit test ... if feasible").
-// Both headers under test are pure, dependency-free C ported from colibri (Apache-2.0); this
-// test only exercises their math, not any of src/aidev-ramtier.cpp's tensor/thread wiring.
+// The policy/ledger headers under test are pure, dependency-free C ported from colibri
+// (Apache-2.0); aidev-ramtier-residency.h is new (not ported) but was deliberately factored out
+// of src/aidev-ramtier.cpp's tensor/thread wiring so its (layer, expert) byte accounting and
+// eviction/prefetch-planning decisions -- the exact logic the review-fix round's bug was in --
+// are exercised here too, for real, without needing ggml/mmap/platform headers.
 #include "testing.h"
 
 #include "../src/aidev-ramtier-ledger.h"
 #include "../src/aidev-ramtier-policy.h"
+#include "../src/aidev-ramtier-residency.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -160,6 +164,132 @@ static void test_ledger_rejects_bad_init(testing & t) {
     t.assert_true("zero topk is refused", el_init(&el2, 4, 0, 8, 0.1f) == 0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// residency_tracker (aidev-ramtier-residency.h): review-fix regression coverage. Before the fix,
+// every key started "hot" without resident_bytes_ seeded to match, so evict_if_over_budget()'s
+// resident_bytes_ > budget_bytes_ guard was always false (eviction never ran) and plan_prefetch's
+// residency callback always reported every expert resident (C2 prefetch always planned nothing).
+// Starting cold (this file's init()) keeps the two in sync from the first touch, so both of
+// these now fire for real -- the three cases below are exactly what a reviewer asked this suite
+// to cover.
+// ---------------------------------------------------------------------------------------------
+
+static void test_residency_fresh_layer_starts_cold(testing & t) {
+    aidev_ramtier::residency_tracker rt;
+    t.assert_true("init succeeds", rt.init(/*n_layer=*/1, /*n_expert=*/4, /*topk=*/2));
+    rt.register_layer(0, /*bytes_per_expert=*/1000);
+
+    t.assert_true("a never-touched expert is not hot", !rt.is_hot(0, 0));
+    const size_t expect_zero = 0;
+    t.assert_equal("resident bytes start at zero, matching the cold default", expect_zero, rt.resident_bytes());
+
+    const int ids[] = { 0 };
+    const auto promoted = rt.touch(0, ids, 1);
+    t.assert_equal("the first touch of an expert promotes it", (size_t) 1, promoted.size());
+    t.assert_true("a touched expert becomes hot", rt.is_hot(0, 0));
+    const size_t expect_bytes = 1000;
+    t.assert_equal("promoting one expert grows resident bytes by its byte cost", expect_bytes, rt.resident_bytes());
+}
+
+static void test_residency_budget_smaller_than_total_evicts(testing & t) {
+    aidev_ramtier::residency_tracker rt;
+    t.assert_true("init succeeds", rt.init(/*n_layer=*/2, /*n_expert=*/4, /*topk=*/2));
+
+    const size_t bytes_per_expert = 1000;
+    rt.register_layer(0, bytes_per_expert);
+    rt.register_layer(1, bytes_per_expert);
+
+    // A budget well under "every expert at both layers resident" (2 * 4 * 1000 = 8000 bytes).
+    rt.set_budget_bytes(2500);
+
+    const int ids_l0a[] = { 0, 1 };
+    const int ids_l1a[] = { 2, 3 };
+    const int ids_l0b[] = { 2, 3 };
+    rt.touch(0, ids_l0a, 2);
+    rt.touch(1, ids_l1a, 2);
+    rt.touch(0, ids_l0b, 2); // now 6 distinct (layer, expert) keys are hot = 6000 bytes
+
+    t.assert_true("resident bytes exceed the budget before eviction runs",
+                  rt.resident_bytes() > rt.budget_bytes());
+
+    const auto evicted = rt.evict_if_over_budget();
+    t.assert_true("a budget smaller than the total causes evictions", !evicted.empty());
+    t.assert_true("resident bytes fall back to at most budget + one expert",
+                  rt.resident_bytes() <= rt.budget_bytes() + bytes_per_expert);
+    for (const auto & ev : evicted) {
+        t.assert_true("an evicted key is no longer reported hot", !rt.is_hot(ev.il, ev.e));
+    }
+}
+
+static void test_residency_resident_bytes_bounded_over_many_rounds(testing & t) {
+    aidev_ramtier::residency_tracker rt;
+    const int64_t n_expert = 16;
+    t.assert_true("init succeeds", rt.init(/*n_layer=*/1, n_expert, /*topk=*/4));
+
+    const size_t bytes_per_expert = 500;
+    rt.register_layer(0, bytes_per_expert);
+    rt.set_budget_bytes(2000); // room for about 4 experts at once
+
+    for (int round = 0; round < 50; ++round) {
+        const int e0 = round % (int) n_expert;
+        const int e1 = (round * 7 + 3) % (int) n_expert;
+        const int ids[] = { e0, e1 };
+        rt.touch(0, ids, 2);
+        rt.evict_if_over_budget();
+        t.assert_true("resident bytes never exceed budget + one expert, any round",
+                       rt.resident_bytes() <= rt.budget_bytes() + bytes_per_expert);
+    }
+}
+
+static void test_residency_prefetch_plan_nonempty_when_cold(testing & t) {
+    aidev_ramtier::residency_tracker rt;
+    t.assert_true("init succeeds", rt.init(/*n_layer=*/2, /*n_expert=*/8, /*topk=*/4));
+    rt.register_layer(0, 1000);
+    rt.register_layer(1, 1000);
+
+    // Layer 1 "chose" experts {2, 5} last token; nothing has actually been touched/prefetched
+    // yet, so both are still cold -- matches a freshly loaded model under the review fix.
+    const int chosen[] = { 2, 5 };
+    rt.resolve(1, chosen, 2);
+
+    int out[EL_CAND];
+    const int n = rt.plan_prefetch(1, out, EL_CAND);
+    t.assert_true("prefetch plan is non-empty when the predicted experts are cold", n > 0);
+
+    bool has2 = false, has5 = false;
+    for (int i = 0; i < n; ++i) { has2 |= out[i] == 2; has5 |= out[i] == 5; }
+    t.assert_true("plan includes the cold predicted expert 2", has2);
+    t.assert_true("plan includes the cold predicted expert 5", has5);
+
+    // Mark one candidate resident (as if a prior prefetch/touch already brought it in): the plan
+    // must narrow to only the expert still actually cold.
+    rt.mark_prefetched(1, 2);
+    const int n2 = rt.plan_prefetch(1, out, EL_CAND);
+    t.assert_equal("once one candidate is hot, only the still-cold one remains", 1, n2);
+    t.assert_equal("the remaining candidate is the still-cold expert", 5, out[0]);
+}
+
+static void test_residency_reset_allows_reinit_for_new_model(testing & t) {
+    aidev_ramtier::residency_tracker rt;
+    t.assert_true("first init succeeds", rt.init(2, 4, 2));
+    t.assert_true("a second init without reset is refused (first call wins)", !rt.init(2, 4, 2));
+
+    rt.register_layer(0, 1000);
+    const int ids[] = { 0, 1 };
+    rt.touch(0, ids, 2);
+    t.assert_true("some bytes are resident before reset", rt.resident_bytes() > 0);
+
+    rt.reset();
+    t.assert_true("reset drops initialization", !rt.initialized());
+    const size_t expect_zero = 0;
+    t.assert_equal("reset clears resident bytes", expect_zero, rt.resident_bytes());
+
+    // Simulates the model-identity guard in aidev-ramtier.cpp: after a detected model swap, the
+    // tracker must be able to start completely clean for the new model's shape.
+    t.assert_true("init succeeds again after reset, as for a newly loaded model", rt.init(3, 8, 2));
+    t.assert_true("a freshly re-initialized layer starts cold", !rt.is_hot(0, 0));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -179,6 +309,12 @@ int main(int argc, char ** argv) {
     t.test("ledger_resident_filter",       test_ledger_resident_filter);
     t.test("ledger_precision_converges",   test_ledger_precision_converges);
     t.test("ledger_rejects_bad_init",      test_ledger_rejects_bad_init);
+
+    t.test("residency_fresh_layer_starts_cold",            test_residency_fresh_layer_starts_cold);
+    t.test("residency_budget_smaller_than_total_evicts",   test_residency_budget_smaller_than_total_evicts);
+    t.test("residency_resident_bytes_bounded_over_rounds", test_residency_resident_bytes_bounded_over_many_rounds);
+    t.test("residency_prefetch_plan_nonempty_when_cold",   test_residency_prefetch_plan_nonempty_when_cold);
+    t.test("residency_reset_allows_reinit_for_new_model",  test_residency_reset_allows_reinit_for_new_model);
 
     return t.summary();
 }

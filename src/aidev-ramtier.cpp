@@ -15,10 +15,43 @@
 //                a best-effort VirtualLock when a cold expert is promoted back to hot, since
 //                VirtualUnlock on a range this process never locked is a documented no-op) and
 //                MADV_DONTNEED on POSIX (no paired lock needed there).
+//
+// Both release primitives are correct for a *file-backed, read-only* mapping specifically: a page
+// released this way (VirtualUnlock, or MADV_DONTNEED on a shared/file mapping per Linux's madvise
+// manpage) is only unmapped from the process's resident set, not from the file association, so a
+// later access re-faults and re-reads the unchanged bytes from the backing file -- never stale
+// (nothing here ever writes through this mapping) and never zero-filled (that would be
+// MADV_FREE/DiscardVirtualMemory's anonymous-memory semantics, not file-backed-mmap semantics;
+// neither is used here).
+//
+// Review-fix note (fix round, see the "ramtier" piece's commit log for the full report): two
+// bugs from the first version are fixed in this revision.
+//   1. resident_bytes_ accounting never matched hot_'s assumed-resident default, so eviction and
+//      C2 prefetch were both dead code whenever AIDEV_RAM_TIER was on. Fixed by moving all
+//      residency accounting into aidev-ramtier-residency.h's residency_tracker, which starts
+//      every key cold (hot_ = 0, resident_bytes_ = 0) and only promotes (and grows
+//      resident_bytes_) on an actual touch or completed prefetch -- see that header's own
+//      comment for the full before/after. Factoring the accounting out also makes it unit-
+//      testable without ggml/mmap (tests/test-aidev-ramtier.cpp).
+//   2. Minor risk: ram_tier is a process-wide singleton sized once ("first call wins"), with no
+//      model-identity check -- a process that reloads a different model into the same context
+//      (e.g. the server swapping models) would keep the old model's stale tensor pointers and a
+//      still-queued prefetch job could later touch memory that model's mmap no longer owns.
+//      Fixed two ways: (a) register_layer() now notices when an already-registered layer's
+//      tensor base pointer changes (cheap: 4 pointer comparisons) and resets every tracked
+//      pointer and the residency_tracker before trusting the new registration; (b)
+//      llama_model::~llama_model() (src/llama-model.cpp) now calls aidev_ramtier::shutdown()
+//      before its mmap-owning pimpl is torn down, draining any still-queued prefetch job to
+//      completion (the mmap is still valid at that point) and joining both worker threads, so
+//      none can run after the unmap. (a) alone cannot close the gap because by the time a new
+//      model's tensors are registered, a prefetch job queued against the *old* model's freed
+//      mmap could already have run; (b) is the actual safety fix, (a) keeps the accounting
+//      correct across a swap that does go through a clean teardown.
 
 #include "aidev-ramtier.h"
 #include "aidev-ramtier-ledger.h"
 #include "aidev-ramtier-policy.h"
+#include "aidev-ramtier-residency.h"
 
 #include "llama-mmap.h"
 
@@ -222,7 +255,8 @@ struct captured_layer {
 };
 
 // ---------------------------------------------------------------------------------------------
-// RamTier: ties the ported LFRU policy + expert ledger to real tensors and real pages.
+// RamTier: ties the ported LFRU policy + expert ledger (via residency_tracker) to real tensors
+// and real pages.
 // ---------------------------------------------------------------------------------------------
 
 class ram_tier {
@@ -234,8 +268,33 @@ public:
 
     void register_layer(int il, int64_t n_expert, int n_expert_used_max, int n_layer_total,
                          ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down, ggml_tensor * gate_up) {
+        const expert_range new_up      = tensor_range(up);
+        const expert_range new_gate    = tensor_range(gate);
+        const expert_range new_down    = tensor_range(down);
+        const expert_range new_gate_up = tensor_range(gate_up);
+
+        // Review-fix: model-identity guard. Detect a different model landing on an
+        // already-registered layer (new base pointers) before trusting it -- see this file's
+        // header comment and reset_for_new_model() below.
+        bool need_reset = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (tracker_.initialized() && il >= 0 && (size_t) il < layers_.size() && layers_[il].registered) {
+                const layer_experts & l = layers_[il];
+                need_reset = l.up.base != new_up.base || l.gate.base != new_gate.base ||
+                             l.down.base != new_down.base || l.gate_up.base != new_gate_up.base;
+            }
+        }
+        if (need_reset) {
+            // Must run with mu_ NOT held: it joins the prefetch pool, and worker_loop() itself
+            // takes mu_ twice per job, so holding it here would deadlock the join.
+            reset_for_new_model();
+        }
+
         std::lock_guard<std::mutex> lk(mu_);
-        ensure_capacity(n_layer_total, n_expert, n_expert_used_max);
+        if (!tracker_.initialized()) {
+            ensure_capacity(n_layer_total, n_expert, n_expert_used_max);
+        }
         if (il < 0 || (size_t) il >= layers_.size()) {
             return;
         }
@@ -244,12 +303,12 @@ public:
         }
         layer_experts & l = layers_[il];
         l.n_expert = n_expert;
-        l.up      = tensor_range(up);
-        l.gate    = tensor_range(gate);
-        l.down    = tensor_range(down);
-        l.gate_up = tensor_range(gate_up);
+        l.up      = new_up;
+        l.gate    = new_gate;
+        l.down    = new_down;
+        l.gate_up = new_gate_up;
         l.registered = true;
-        layer_bytes_per_expert_[il] = l.up.stride + l.gate.stride + l.down.stride + l.gate_up.stride;
+        tracker_.register_layer(il, l.up.stride + l.gate.stride + l.down.stride + l.gate_up.stride);
     }
 
     void note_layer_build(int il, ggml_tensor * selected_experts, int n_expert_used) {
@@ -277,8 +336,8 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        if (budget_bytes_ == 0) {
-            budget_bytes_ = compute_budget_bytes();
+        if (tracker_.budget_bytes() == 0) {
+            tracker_.set_budget_bytes(compute_budget_bytes());
         }
         int ids[EL_RANKS];
         for (const auto & c : batch) {
@@ -289,13 +348,19 @@ public:
             const int64_t n_tokens = c.selected_experts->ne[1];
             for (int64_t t = 0; t < n_tokens; ++t) {
                 read_row(c.selected_experts, t, k, ids);
-                touch(c.il, ids, k);
+                const std::vector<int> promoted = tracker_.touch(c.il, ids, k);
+                for (int e : promoted) {
+                    lock_newly_promoted(c.il, e);
+                }
                 if (t == n_tokens - 1) {
-                    el_resolve(&ledger_, c.il, ids, k);
+                    tracker_.resolve(c.il, ids, k);
                 }
             }
         }
-        evict_if_over_budget();
+        const std::vector<evicted_key> evicted = tracker_.evict_if_over_budget();
+        for (const auto & ev : evicted) {
+            release_tensor_ranges(ev.il, ev.e);
+        }
     }
 
     void ensure_resident_raw(const void * ptr, size_t len) {
@@ -325,10 +390,6 @@ private:
     ram_tier() = default;
     ~ram_tier() {
         shutdown();
-        if (ledger_.on) {
-            el_free(&ledger_);
-        }
-        aidev_qcp_free(&policy_);
     }
     ram_tier(const ram_tier &) = delete;
     ram_tier & operator=(const ram_tier &) = delete;
@@ -348,35 +409,33 @@ private:
         return r;
     }
 
-    // First call wins: the model's shape (layers, experts/layer, max top-k) never changes while
-    // a context runs. n_expert_used_max sizes the ledger's "last" table (el_init's topk).
+    // n_layer_total/n_expert/n_expert_used_max never change while a model stays loaded (first
+    // call after init/reset wins). Called with mu_ already held.
     void ensure_capacity(int n_layer_total, int64_t n_expert, int n_expert_used_max) {
-        if (n_layer_ > 0) {
-            return;
-        }
         if (n_layer_total < 1) n_layer_total = 1;
         if (n_expert < 1) n_expert = 1;
-        if (n_expert_used_max < 1) n_expert_used_max = 1;
 
         n_layer_  = n_layer_total;
         n_expert_ = n_expert;
+        layers_.assign((size_t) n_layer_, layer_experts{});
 
-        layers_.assign(n_layer_, layer_experts{});
-        layer_bytes_per_expert_.assign((size_t) n_layer_, 0);
-
-        const size_t n_keys = (size_t) n_layer_ * (size_t) n_expert_;
-        hot_.assign(n_keys, 1); // assume resident until proven otherwise (today's plain-mmap state)
-        last_used_.assign(n_keys, 0);
-
-        aidev_qcp_init(&policy_, n_keys, /*age_interval=*/64);
-        el_init(&ledger_, n_layer_, n_expert_used_max, /*window=*/64, /*floor=*/0.15f);
-
-        budget_bytes_ = compute_budget_bytes();
+        tracker_.init(n_layer_total, n_expert, n_expert_used_max);
+        tracker_.set_budget_bytes(compute_budget_bytes());
         start_pool();
     }
 
-    size_t key(int il, int e) const {
-        return (size_t) il * (size_t) n_expert_ + (size_t) e;
+    // Review-fix: a different model's tensors landed on an already-registered layer. Join the
+    // prefetch pool (draining any job still queued against the *old* tensors) before dropping
+    // every tracked pointer and resetting the tracker, so the next ensure_capacity() call starts
+    // completely clean for the new model. Must be called with mu_ NOT held (see register_layer).
+    void reset_for_new_model() {
+        shutdown(); // stops the pool, drains the queue to completion, joins both workers
+
+        std::lock_guard<std::mutex> lk(mu_);
+        layers_.clear();
+        n_layer_ = 0;
+        n_expert_ = 0;
+        tracker_.reset();
     }
 
     void read_row(ggml_tensor * t, int64_t token, int k, int * out) const {
@@ -398,81 +457,34 @@ private:
         }
     }
 
-    void touch(int il, const int * ids, int k) {
-        for (int i = 0; i < k; ++i) {
-            const int e = ids[i];
-            if (e < 0 || e >= layers_[il].n_expert) {
-                continue;
-            }
-            const size_t ky = key(il, e);
-            aidev_qcp_touch(&policy_, ky, 1);
-            ++clock_;
-            last_used_[ky] = clock_;
-            if (!hot_[ky]) {
-                promote(il, e);
-            }
-        }
-    }
-
     static void * expert_ptr(const expert_range & r, int e) {
         return r.base ? (void *) ((uint8_t *) r.base + (size_t) e * r.stride) : nullptr;
     }
 
-    void promote(int il, int e) {
-        hot_[key(il, e)] = 1;
+    // Called (under mu_, from harvest()) for every expert residency_tracker::touch() reports as
+    // a fresh cold -> hot transition this harvest.
+    void lock_newly_promoted(int il, int e) {
+        if (il < 0 || (size_t) il >= layers_.size()) {
+            return;
+        }
         const layer_experts & l = layers_[il];
-        resident_bytes_ += layer_bytes_per_expert_[il];
         lock_range_best_effort(expert_ptr(l.up, e), l.up.stride);
         lock_range_best_effort(expert_ptr(l.gate, e), l.gate.stride);
         lock_range_best_effort(expert_ptr(l.down, e), l.down.stride);
         lock_range_best_effort(expert_ptr(l.gate_up, e), l.gate_up.stride);
     }
 
-    void demote(int il, int e) {
-        hot_[key(il, e)] = 0;
+    // Called (under mu_, from harvest()) for every (layer, expert) residency_tracker::
+    // evict_if_over_budget() decided to demote this harvest.
+    void release_tensor_ranges(int il, int e) {
+        if (il < 0 || (size_t) il >= layers_.size()) {
+            return;
+        }
         const layer_experts & l = layers_[il];
-        resident_bytes_ -= std::min(resident_bytes_, layer_bytes_per_expert_[il]);
         release_range(expert_ptr(l.up, e), l.up.stride);
         release_range(expert_ptr(l.gate, e), l.gate.stride);
         release_range(expert_ptr(l.down, e), l.down.stride);
         release_range(expert_ptr(l.gate_up, e), l.gate_up.stride);
-    }
-
-    // LFRU + hysteresis eviction (qcp_score/qcp_admit), like colibri's qll_victim_locked /
-    // qgc_retained_slot: repeatedly evict the globally coldest hot key not touched this
-    // harvest, until back under budget or nothing eligible remains. mu_ is held by the caller.
-    void evict_if_over_budget() {
-        if (budget_bytes_ == SIZE_MAX) {
-            return;
-        }
-        int guard = 0;
-        while (resident_bytes_ > budget_bytes_ && guard++ < (1 << 16)) {
-            int victim_il = -1, victim_e = -1;
-            uint32_t victim_score = 0;
-            uint64_t victim_used = 0;
-            bool have = false;
-            for (int il = 0; il < n_layer_; ++il) {
-                if (!layers_[il].registered) {
-                    continue;
-                }
-                for (int64_t e = 0; e < layers_[il].n_expert; ++e) {
-                    const size_t ky = key(il, (int) e);
-                    if (!hot_[ky] || last_used_[ky] == clock_) {
-                        continue; // not resident, or just used this harvest: never the victim
-                    }
-                    const uint32_t score = aidev_qcp_score(&policy_, ky);
-                    const uint64_t used = last_used_[ky];
-                    if (!have || score < victim_score || (score == victim_score && used < victim_used)) {
-                        have = true;
-                        victim_il = il; victim_e = (int) e; victim_score = score; victim_used = used;
-                    }
-                }
-            }
-            if (!have) {
-                break;
-            }
-            demote(victim_il, victim_e);
-        }
     }
 
     // C2: EL_REPEAT-only prefetch for layer il (see aidev-ramtier-ledger.h's header comment for
@@ -487,15 +499,7 @@ private:
             if (il < 0 || (size_t) il >= layers_.size() || !layers_[il].registered) {
                 return;
             }
-            struct resident_ctx {
-                ram_tier * rt;
-                int il;
-            } ctx{ this, il };
-            auto resident_cb = [](void * c, int eid) -> int {
-                auto * cc = (resident_ctx *) c;
-                return cc->rt->hot_[cc->rt->key(cc->il, eid)] ? 1 : 0;
-            };
-            n = el_plan(&ledger_, il, nullptr, 0, resident_cb, &ctx, out, EL_CAND);
+            n = tracker_.plan_prefetch(il, out, EL_CAND);
         }
         if (n > 0) {
             enqueue_prefetch(il, out, n);
@@ -555,13 +559,7 @@ private:
             prefetch_range(expert_ptr(gate_up, j.e), gate_up.stride);
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (j.il >= 0 && (size_t) j.il < layers_.size() && j.e >= 0 && j.e < layers_[j.il].n_expert) {
-                    const size_t ky = key(j.il, j.e);
-                    if (!hot_[ky]) {
-                        hot_[ky] = 1;
-                        resident_bytes_ += layer_bytes_per_expert_[j.il];
-                    }
-                }
+                tracker_.mark_prefetched(j.il, j.e);
             }
         }
     }
@@ -570,14 +568,7 @@ private:
     int     n_layer_  = 0;
     int64_t n_expert_ = 0;
     std::vector<layer_experts> layers_;
-    std::vector<size_t>   layer_bytes_per_expert_;
-    std::vector<uint8_t>  hot_;
-    std::vector<uint64_t> last_used_;
-    uint64_t clock_ = 0;
-    AidevQcpPolicy policy_{};
-    ExpertLedger   ledger_{};
-    size_t budget_bytes_   = 0;
-    size_t resident_bytes_ = 0;
+    residency_tracker tracker_;
     std::vector<captured_layer> captured_;
 
     std::mutex pool_mu_;
