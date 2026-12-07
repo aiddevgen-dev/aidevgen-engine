@@ -6405,3 +6405,128 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #endif
 }
+
+//
+// ============================ aidevgenengine: IQ4_XS / IQ3_S repack (x86/AVX2) ============================
+//
+// AVX2 kernels for the IQ4_XS / IQ3_S repack types declared in repack.h and defined (generic math,
+// block_iq4_xsx8 / block_iq3_sx4 layout) in ../../repack.cpp. Gated at runtime by AIDEV_REPACK_IQ=1
+// AND ggml_cpu_has_avx2() (see ggml_repack_get_optimal_repack_type in repack.cpp); unset/0 or no AVX2
+// never selects these, so the non-repacked path (today's behaviour) runs unchanged.
+//
+// First version scope (see D:\newmodeltesting\engine\wt-logs\repack_notes.md for follow-up):
+//   - ggml_gemv_iq4_xs_8x8_q8_K: real AVX2 (below). GEMV (nr=1) is the dominant kernel for
+//     single-token decode (tok/s), i.e. the case this piece exists for (IQ4_XS routed experts,
+//     layers 0-7, MUL_MAT_ID).
+//   - ggml_gemm_iq4_xs_8x8_q8_K, ggml_gemv_iq3_s_4x4_q8_K, ggml_gemm_iq3_s_4x4_q8_K: delegate to
+//     the portable _generic implementation for this first version (correct, compiling, just not
+//     yet vectorized) -- GEMM mainly matters for prompt-batch prefill, and IQ3_S's grid-gather
+//     decode (iq3s_grid, 512-entry table) needs a gather-based kernel that didn't fit this pass's
+//     time budget safely.
+//
+// Exactness: the AVX2 path below computes the same 32-element integer dot product as
+// ggml_gemv_iq4_xs_8x8_q8_K_generic, just with the inner 16-lane multiply-accumulate done as two
+// 8-lane int32 widen+mul+add sequences instead of a scalar loop; both orders are exact 32-bit
+// integer arithmetic (no rounding, and the running sums never exceed +-32*127*127, far inside
+// int32 range), so the *integer* sums are bit-identical regardless of order. Only the final
+// float combine (sumi * scale * row_d * act_d) can differ in its last bit from the non-repacked
+// path's accumulation order -- see the report for where this is spelled out.
+
+#if defined(__AVX2__)
+// Computes sum_{idx=0..15} ( kvalues_iq4nl[qs16[idx]&0xf] * q8lo[idx] + kvalues_iq4nl[qs16[idx]>>4] * q8hi[idx] ),
+// i.e. the integer dot product for one 32-element IQ4_XS sub-block, exactly matching the scalar
+// loop in ggml_gemv_iq4_xs_8x8_q8_K_generic (repack.cpp). qs16/q8lo/q8hi each point at 16 bytes.
+static inline int32_t ggml_aidev_iq4_xs_subblock_dot_avx2(const uint8_t * GGML_RESTRICT qs16,
+                                                           const int8_t  * GGML_RESTRICT q8lo,
+                                                           const int8_t  * GGML_RESTRICT q8hi,
+                                                           const __m128i lut128, const __m128i m4b128) {
+    const __m128i raw    = _mm_loadu_si128((const __m128i *) qs16);
+    const __m128i lo_idx = _mm_and_si128(raw, m4b128);
+    const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(raw, 4), m4b128);
+    const __m128i v_lo   = _mm_shuffle_epi8(lut128, lo_idx); // LUT-decoded signed values, 16 lanes
+    const __m128i v_hi   = _mm_shuffle_epi8(lut128, hi_idx);
+
+    const __m128i q8lo_v = _mm_loadu_si128((const __m128i *) q8lo);
+    const __m128i q8hi_v = _mm_loadu_si128((const __m128i *) q8hi);
+
+    // widen the low 8 lanes of each 16-lane register to int32 and multiply-accumulate
+    __m256i acc = _mm256_setzero_si256();
+    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(_mm256_cvtepi8_epi32(v_lo),   _mm256_cvtepi8_epi32(q8lo_v)));
+    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(_mm256_cvtepi8_epi32(v_hi),   _mm256_cvtepi8_epi32(q8hi_v)));
+
+    // same for the high 8 lanes (shift them down into the low 8 lanes first)
+    const __m128i v_lo_hi8   = _mm_srli_si128(v_lo,   8);
+    const __m128i v_hi_hi8   = _mm_srli_si128(v_hi,   8);
+    const __m128i q8lo_v_hi8 = _mm_srli_si128(q8lo_v, 8);
+    const __m128i q8hi_v_hi8 = _mm_srli_si128(q8hi_v, 8);
+    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(_mm256_cvtepi8_epi32(v_lo_hi8),   _mm256_cvtepi8_epi32(q8lo_v_hi8)));
+    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(_mm256_cvtepi8_epi32(v_hi_hi8),   _mm256_cvtepi8_epi32(q8hi_v_hi8)));
+
+    // horizontal-sum the 8 int32 lanes to a scalar (exact, integer-only)
+    const __m128i lo128 = _mm256_castsi256_si128(acc);
+    const __m128i hi128 = _mm256_extracti128_si256(acc, 1);
+    __m128i sum128 = _mm_add_epi32(lo128, hi128);
+    sum128 = _mm_hadd_epi32(sum128, sum128);
+    sum128 = _mm_hadd_epi32(sum128, sum128);
+    return _mm_cvtsi128_si32(sum128);
+}
+#endif // __AVX2__
+
+void ggml_gemv_iq4_xs_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    const int nb = n / QK_K;
+    const int ncols_interleaved = 8;
+
+    assert(nr == 1);
+    assert(n % QK_K == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i m4b128 = _mm_set1_epi8(0x0F);
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_iq4_xsx8 * b_ptr = (const block_iq4_xsx8 *) vx + (x * nb);
+
+        float sumf[8];
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0f;
+
+        for (int l = 0; l < nb; l++) {
+            const int8_t * GGML_RESTRICT q8 = a_ptr[l].qs;
+            const float ad = a_ptr[l].d;
+
+            for (int j = 0; j < ncols_interleaved; j++) {
+                const uint8_t * GGML_RESTRICT qrow = b_ptr[l].qs + (size_t) j * (QK_K / 2);
+                const int8_t  * GGML_RESTRICT scal = b_ptr[l].scales + j * (QK_K / 32);
+
+                float rowsum = 0.0f;
+                for (int sb = 0; sb < QK_K / 32; sb++) {
+                    const int32_t sumi = ggml_aidev_iq4_xs_subblock_dot_avx2(
+                        qrow + sb * 16, q8 + sb * 32, q8 + sb * 32 + 16, lut128, m4b128);
+                    rowsum += (float) sumi * (float) scal[sb];
+                }
+                sumf[j] += rowsum * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * ad;
+            }
+        }
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+#else
+    ggml_gemv_iq4_xs_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_iq4_xs_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    // aidevgenengine: first version -- see file header note above (GEMV is vectorized, GEMM is not yet).
+    ggml_gemm_iq4_xs_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemv_iq3_s_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    // aidevgenengine: first version -- see file header note above (IQ3_S grid gather not yet vectorized).
+    ggml_gemv_iq3_s_4x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_iq3_s_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemm_iq3_s_4x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}

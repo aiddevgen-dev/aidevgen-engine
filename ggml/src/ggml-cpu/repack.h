@@ -138,6 +138,36 @@ struct block_mxfp4x8 {
 };
 static_assert(sizeof(block_mxfp4x8) == 8 + QK_MXFP4 * 4, "wrong mxfp4x8 block size/padding");
 
+// aidevgenengine: new interleaved repack block types for IQ4_XS and IQ3_S, gated by
+// AIDEV_REPACK_IQ. Ported math (not byte layout) from ik_llama.cpp
+// ggml/src/iqk/iqk_quantize.cpp:6661-6724 (IQ4_XS scale formula + kvalues_iq4nl LUT) and
+// :9225-9303 (IQ3_S grid + sign + scale formula), MIT license. Unlike ik's own
+// IQ4_XS_R8/IQ3_S_R4 bit-packed layouts, this port groups NB_COLS original rows'
+// super-blocks contiguously and precomputes the hierarchical scale once per super-block
+// (ls-32 for IQ4_XS, 2*n+1 for IQ3_S) instead of re-deriving it on every dot product;
+// the per-row quant bytes (qs/qh/signs) are copied verbatim (not nibble/byte
+// interleaved across rows), to keep the first version simple to verify. See
+// D:\newmodeltesting\engine\wt-logs\repack_notes.md for the layout and follow-up work
+// (e.g. cross-column byte interleave, IQ3_S AVX2 grid gather) left for a later pass.
+struct block_iq4_xsx8 {
+    ggml_half d[8];                    // per-row super-block delta
+    int8_t    scales[8 * (QK_K / 32)]; // [row * 8 + sub_block], precomputed (ls - 32)
+    uint8_t   qs[8 * (QK_K / 2)];      // [row * (QK_K/2) + original_offset], verbatim per-row nibbles
+};
+static_assert(sizeof(block_iq4_xsx8) == 8 * sizeof(ggml_half) + 8 * (QK_K / 32) + 8 * (QK_K / 2),
+              "wrong iq4_xsx8 block size/padding");
+
+struct block_iq3_sx4 {
+    ggml_half d[4];                    // per-row super-block delta
+    uint8_t   scales[4 * (QK_K / 32)]; // [row * 8 + sub_block], precomputed ls = 2*n+1
+    uint8_t   qs[4 * (QK_K / 4)];      // [row * (QK_K/4) + original_offset], verbatim grid low-index bytes
+    uint8_t   qh[4 * (QK_K / 32)];     // [row * (QK_K/32) + original_offset], verbatim grid high-bit bytes
+    uint8_t   signs[4 * (QK_K / 8)];   // [row * (QK_K/8) + original_offset], verbatim sign bytes
+};
+static_assert(sizeof(block_iq3_sx4) == 4 * sizeof(ggml_half) + 4 * (QK_K / 32) + 4 * (QK_K / 4) +
+                                            4 * (QK_K / 32) + 4 * (QK_K / 8),
+              "wrong iq3_sx4 block size/padding");
+
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -182,6 +212,13 @@ void ggml_gemm_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 void ggml_gemm_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+
+// aidevgenengine: IQ4_XS / IQ3_S repack kernels, gated by AIDEV_REPACK_IQ (see repack.cpp).
+void ggml_gemv_iq4_xs_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq4_xs_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemv_iq3_s_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq3_s_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+
 #if defined __riscv_zvfh
 void ggml_quantize_mat_q8_0_4x1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_quantize_mat_q8_K_4x1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
@@ -238,6 +275,13 @@ void ggml_gemm_mxfp4_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_gemm_mxfp4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+
+// aidevgenengine: portable fallback kernels for IQ4_XS / IQ3_S repack.
+void ggml_gemv_iq4_xs_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq4_xs_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemv_iq3_s_4x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq3_s_4x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+
 #if defined __riscv_zvfh
 void ggml_quantize_mat_q8_0_4x1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_quantize_mat_q8_K_4x1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
