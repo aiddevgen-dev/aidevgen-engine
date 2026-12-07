@@ -5313,6 +5313,15 @@ static int aidev_repack_iq_enabled() {
         const char * e = getenv("AIDEV_REPACK_IQ");
         v = e ? atoi(e) : 0;
         if (v < 0) v = 0;
+        // Coordinator (wave 3d, 2026-12-07): on the real model (dense_mixB, IQ4_XS experts) this repack gave
+        // garbage text (MTP acceptance 0.02), although the standalone kernel test passed. Disabled until fixed;
+        // AIDEV_REPACK_IQ_UNSAFE=1 still enables it for debugging.
+        const char * u = getenv("AIDEV_REPACK_IQ_UNSAFE");
+        if (v > 0 && !(u && atoi(u))) {
+            fprintf(stderr, "aidevgenengine: AIDEV_REPACK_IQ is disabled (known wrong output, see engine notes); ignoring
+");
+            v = 0;
+        }
     }
     return v;
 }
