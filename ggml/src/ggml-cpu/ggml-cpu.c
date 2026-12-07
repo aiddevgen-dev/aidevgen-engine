@@ -3560,6 +3560,166 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// aidevgenengine: AIDEV_OP_TIME -- flag-gated per-(op,type) CPU timer (piece optime). Diagnostic-only: it
+// never changes a tensor value or control flow (the ggml_barrier() calls below run unconditionally either
+// way; this only adds ggml_time_us() reads and bookkeeping around them) and only ever writes to stderr.
+// Off by default/unset (rule 1): the whole block is gated behind one cached bool checked once per thread per
+// graph-compute call (ggml_aidev_op_time_enabled()), so the off path costs a single untaken `&&` per node --
+// no extra clock reads, no table writes.
+//
+// Purpose: measure, on the real model, whether Q5_K/Q6_K matmuls (no AVX2 kernel in this engine, scalar C
+// fallback) take a disproportionate share of decode time relative to their byte share. Buckets wall-clock
+// time by (op type, weight quant type) for the matmul family so those quant types can be compared directly;
+// every other op is bucketed by op type alone (quant type is meaningless for e.g. ADD or SOFT_MAX).
+//
+// Only thread ith==0 times and accumulates (see the loop below): the ggml_barrier() that bounds each node's
+// work guarantees every thread has finished that node once thread 0's own barrier call returns, so timing
+// from thread 0 around "compute + barrier" approximates the node's real wall-clock cost without needing
+// per-thread aggregation. Since only ith==0 ever writes g_aidev_op_time_table, the plain (non-atomic)
+// increments are safe only under that single-writer invariant -- if that ever changes, these must become
+// atomic or per-thread.
+struct ggml_aidev_op_time_bucket {
+    uint64_t count;
+    int64_t  total_us;
+};
+
+// one extra column past GGML_TYPE_COUNT is the "N/A" bucket for every op outside the matmul family below
+#define GGML_AIDEV_OP_TIME_NA_TYPE GGML_TYPE_COUNT
+
+static struct ggml_aidev_op_time_bucket g_aidev_op_time_table[GGML_OP_COUNT][GGML_TYPE_COUNT + 1];
+static int64_t  g_aidev_op_time_grand_total_us  = 0;
+static uint64_t g_aidev_op_time_graph_computes  = 0;
+
+static int ggml_aidev_op_time_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_OP_TIME");
+        v = (e && atoi(e)) ? 1 : 0;
+    }
+    return v;
+}
+
+// Optional periodic printout: AIDEV_OP_TIME_EVERY_N=<n> prints a running summary every n graph computes, in
+// addition to the single atexit() flush below. Useful for a long-lived process (e.g. llama-server) that is
+// stopped by signal rather than a normal exit(), so the atexit hook never fires. 0/unset = periodic printing
+// disabled (the atexit flush still happens).
+static int ggml_aidev_op_time_every_n(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_OP_TIME_EVERY_N");
+        const int n = e ? atoi(e) : 0;
+        v = n > 0 ? n : 0;
+    }
+    return v;
+}
+
+// Weight operand for the matmul-family ops is src[0] in this codebase for all three:
+//   GGML_OP_MUL_MAT             -- ggml_compute_forward_mul_mat: src[0]=weight, src[1]=activations
+//   GGML_OP_MUL_MAT_ID          -- ggml_compute_forward_mul_mat_id (above): src[0]=experts weight,
+//                                  src[1]=activations, src[2]=ids
+//   GGML_OP_MOE_FUSED_UP_GATE   -- ggml_compute_forward_moe_fused_up_gate (above, AIDEV_FUSED_MOE):
+//                                  src[0]=up_exps, src[1]=gate_exps, src[2]=activations, src[3]=ids
+static inline int ggml_aidev_op_time_type_idx(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MOE_FUSED_UP_GATE:
+            return node->src[0] ? (int) node->src[0]->type : GGML_AIDEV_OP_TIME_NA_TYPE;
+        default:
+            return GGML_AIDEV_OP_TIME_NA_TYPE;
+    }
+}
+
+// single-writer (ith==0 only, enforced by the caller); plain increments are intentional, see note above
+static inline void ggml_aidev_op_time_add(const struct ggml_tensor * node, int64_t elapsed_us) {
+    if (elapsed_us < 0) {
+        elapsed_us = 0; // guard against a backwards clock; never let it corrupt the grand total
+    }
+    const int op       = (int) node->op;
+    const int type_idx  = ggml_aidev_op_time_type_idx(node);
+
+    g_aidev_op_time_table[op][type_idx].count    += 1;
+    g_aidev_op_time_table[op][type_idx].total_us += elapsed_us;
+    g_aidev_op_time_grand_total_us               += elapsed_us;
+}
+
+struct ggml_aidev_op_time_row {
+    int      op;
+    int      type_idx;
+    uint64_t count;
+    int64_t  total_us;
+};
+
+static int ggml_aidev_op_time_cmp_desc(const void * a, const void * b) {
+    const struct ggml_aidev_op_time_row * ra = (const struct ggml_aidev_op_time_row *) a;
+    const struct ggml_aidev_op_time_row * rb = (const struct ggml_aidev_op_time_row *) b;
+    if (ra->total_us == rb->total_us) {
+        return 0;
+    }
+    return ra->total_us > rb->total_us ? -1 : 1;
+}
+
+// Prints the cumulative (never reset) per-(op,type) breakdown to stderr, sorted descending by total time.
+// Called from the atexit() hook below (guaranteed single flush at normal process exit) and, if
+// AIDEV_OP_TIME_EVERY_N is set, every n graph computes as well.
+static void ggml_aidev_op_time_print(const char * reason) {
+    static struct ggml_aidev_op_time_row rows[GGML_OP_COUNT * (GGML_TYPE_COUNT + 1)];
+    int n_rows = 0;
+
+    for (int op = 0; op < GGML_OP_COUNT; op++) {
+        for (int t = 0; t <= GGML_TYPE_COUNT; t++) {
+            if (g_aidev_op_time_table[op][t].count == 0) {
+                continue;
+            }
+            rows[n_rows].op       = op;
+            rows[n_rows].type_idx = t;
+            rows[n_rows].count    = g_aidev_op_time_table[op][t].count;
+            rows[n_rows].total_us = g_aidev_op_time_table[op][t].total_us;
+            n_rows++;
+        }
+    }
+
+    qsort(rows, n_rows, sizeof(rows[0]), ggml_aidev_op_time_cmp_desc);
+
+    const double grand_total_ms = g_aidev_op_time_grand_total_us / 1000.0;
+    fprintf(stderr, "[optime] ===== AIDEV_OP_TIME summary (%s): graph_computes=%" PRIu64 " total=%.1fms =====\n",
+            reason, (uint64_t) g_aidev_op_time_graph_computes, grand_total_ms);
+
+    for (int i = 0; i < n_rows; i++) {
+        const double total_ms = rows[i].total_us / 1000.0;
+        const double pct      = grand_total_ms > 0.0 ? (100.0 * total_ms / grand_total_ms) : 0.0;
+        if (rows[i].type_idx == GGML_AIDEV_OP_TIME_NA_TYPE) {
+            fprintf(stderr, "[optime] %s: n=%" PRIu64 " total=%.1fms (%.1f%%)\n",
+                    ggml_op_name((enum ggml_op) rows[i].op), rows[i].count, total_ms, pct);
+        } else {
+            fprintf(stderr, "[optime] %s/%s: n=%" PRIu64 " total=%.1fms (%.1f%%)\n",
+                    ggml_op_name((enum ggml_op) rows[i].op), ggml_type_name((enum ggml_type) rows[i].type_idx),
+                    rows[i].count, total_ms, pct);
+        }
+    }
+    fflush(stderr);
+}
+
+static void ggml_aidev_op_time_atexit(void) {
+    if (g_aidev_op_time_graph_computes == 0) {
+        return;
+    }
+    ggml_aidev_op_time_print("atexit");
+}
+
+// Registering ggml_threadpool_free() as the print hook was considered (it is the natural "backend freed"
+// point) but rejected: in the common "disposable threadpool" path (ggml_graph_compute(), see below) a fresh
+// threadpool is created and freed around a *single* graph compute, so that hook would fire every decode
+// step rather than once at shutdown. atexit() gives a genuine single flush at normal process exit instead,
+// with AIDEV_OP_TIME_EVERY_N above as the opt-in periodic alternative for processes that stop via signal.
+static void ggml_aidev_op_time_ensure_atexit(void) {
+    static int registered = 0;
+    if (!registered) {
+        registered = 1;
+        atexit(ggml_aidev_op_time_atexit);
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3588,6 +3748,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    // aidevgenengine: AIDEV_OP_TIME -- cached once per thread per graph compute (not per node); see the
+    // block of helpers above ggml_graph_compute_thread() for the full design rationale.
+    const int aidev_op_time = ggml_aidev_op_time_enabled();
+    int64_t               aidev_node_t0          = 0;
+    bool                   aidev_last_node_timing = false;
+    struct ggml_tensor *   aidev_last_node        = NULL;
+
+    if (aidev_op_time && state->ith == 0) {
+        ggml_aidev_op_time_ensure_atexit();
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3598,6 +3769,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        if (aidev_op_time && state->ith == 0) {
+            aidev_node_t0 = ggml_time_us();
         }
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
@@ -3617,6 +3792,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+
+            // aidevgenengine: AIDEV_OP_TIME -- the barrier above guarantees every thread has finished
+            // `node`'s compute, so timing thread 0's own compute+barrier approximates this node's real
+            // wall-clock cost (see ggml_aidev_op_time_add() above).
+            if (aidev_op_time && state->ith == 0) {
+                ggml_aidev_op_time_add(node, ggml_time_us() - aidev_node_t0);
+            }
+        } else if (aidev_op_time && state->ith == 0) {
+            // Last node in the graph: its bounding barrier is the unconditional one after this loop
+            // (below), not the one above -- defer the add() until that barrier returns.
+            aidev_last_node_timing = true;
+            aidev_last_node        = node;
         }
     }
 
@@ -3627,6 +3814,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+    if (aidev_op_time && state->ith == 0) {
+        if (aidev_last_node_timing) {
+            ggml_aidev_op_time_add(aidev_last_node, ggml_time_us() - aidev_node_t0);
+        }
+        g_aidev_op_time_graph_computes++;
+        const int every_n = ggml_aidev_op_time_every_n();
+        if (every_n > 0 && (g_aidev_op_time_graph_computes % every_n) == 0) {
+            ggml_aidev_op_time_print("periodic");
+        }
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
