@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstdlib> // for getenv (AIDEV_REPACK_IQ)
 
 #include "repack.h"
 
@@ -3017,6 +3018,245 @@ void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
 }
 #endif
 
+//
+// ============================ aidevgenengine: IQ4_XS / IQ3_S repack (generic) ============================
+//
+// Portable (ISA-independent) gemv/gemm for the repacked IQ4_XS and IQ3_S block types declared in
+// repack.h. The per-row math is ported from ik_llama.cpp ggml/src/iqk/iqk_quantize.cpp (MIT):
+//   - IQ4_XS scale formula + kvalues_iq4nl LUT: :6661-6724 (quantize_iq4_xs_r8 / dequantize_row_iq4_xs_r8)
+//   - IQ3_S grid + sign + scale formula:        :9225-9303 (quantize_iq3_s_r4 / dequantize_row_iq3_s_r4)
+// and cross-checked against this file's own non-repacked reference dot products
+// (ggml_vec_dot_iq4_xs_q8_K_generic / ggml_vec_dot_iq3_s_q8_K_generic in quants.c), which this kernel
+// must reproduce exactly (same integer dot products; see notes on float combine order in
+// D:\newmodeltesting\engine\wt-logs\repack_notes.md).
+//
+// IQ4_XS: block_iq4_xsx8 groups 8 original rows' super-blocks together, qs bytes copied verbatim per
+// row (no cross-row interleave in this first version), scales precomputed as (ls - 32) per sub-block.
+// IQ3_S: block_iq3_sx4 groups 4 rows the same way; scales precomputed as 2*n + 1 per sub-block.
+
+void ggml_gemv_iq4_xs_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const int ncols_interleaved = 8;
+
+    assert(nr == 1);
+    assert(n % QK_K == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_iq4_xsx8 * b_ptr = (const block_iq4_xsx8 *) vx + (x * nb);
+
+        float sumf[8];
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0f;
+
+        for (int l = 0; l < nb; l++) {
+            const int8_t * GGML_RESTRICT q8 = a_ptr[l].qs;
+            const float ad = a_ptr[l].d;
+
+            for (int j = 0; j < ncols_interleaved; j++) {
+                const uint8_t * GGML_RESTRICT qrow = b_ptr[l].qs + (size_t) j * (QK_K / 2);
+                const int8_t  * GGML_RESTRICT scal = b_ptr[l].scales + j * (QK_K / 32);
+
+                float rowsum = 0.0f;
+                for (int sb = 0; sb < QK_K / 32; sb++) {
+                    const uint8_t * GGML_RESTRICT qs16 = qrow + sb * 16;
+                    const int8_t  * GGML_RESTRICT q8lo = q8 + sb * 32;
+                    const int8_t  * GGML_RESTRICT q8hi = q8 + sb * 32 + 16;
+
+                    int32_t sumi = 0;
+                    for (int idx = 0; idx < 16; idx++) {
+                        const uint8_t byte = qs16[idx];
+                        sumi += kvalues_iq4nl[byte & 0x0F] * q8lo[idx];
+                        sumi += kvalues_iq4nl[byte >>   4] * q8hi[idx];
+                    }
+                    rowsum += (float) sumi * (float) scal[sb];
+                }
+                sumf[j] += rowsum * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * ad;
+            }
+        }
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+}
+
+void ggml_gemm_iq4_xs_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const int ncols_interleaved = 8;
+
+    assert(n % QK_K == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + (y * nb);
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_iq4_xsx8 * b_ptr = (const block_iq4_xsx8 *) vx + (x * nb);
+
+            float sumf[4][8];
+            for (int m = 0; m < 4; m++)
+                for (int j = 0; j < 8; j++) sumf[m][j] = 0.0f;
+
+            for (int l = 0; l < nb; l++) {
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    const uint8_t * GGML_RESTRICT qrow = b_ptr[l].qs + (size_t) j * (QK_K / 2);
+                    const int8_t  * GGML_RESTRICT scal = b_ptr[l].scales + j * (QK_K / 32);
+
+                    for (int sb = 0; sb < QK_K / 32; sb++) {
+                        const uint8_t * GGML_RESTRICT qs16 = qrow + sb * 16;
+                        int32_t sumi[4] = { 0, 0, 0, 0 };
+
+                        for (int idx = 0; idx < 16; idx++) {
+                            const uint8_t byte = qs16[idx];
+                            const int v0 = kvalues_iq4nl[byte & 0x0F];
+                            const int v1 = kvalues_iq4nl[byte >>   4];
+                            // activation element positions: lo = sb*32+idx, hi = sb*32+idx+16;
+                            // block_q8_Kx4 stores element p at qs[32*(p/8) + m*8 + (p%8)] (see
+                            // ggml_quantize_mat_q8_K_4x8 / _generic in this file).
+                            const int quarter = idx >> 3;
+                            const int i       = idx & 7;
+                            const int lo_base = 32 * (sb * 4 + quarter)     + i;
+                            const int hi_base = 32 * (sb * 4 + quarter + 2) + i;
+                            for (int m = 0; m < 4; m++) {
+                                sumi[m] += v0 * a_ptr[l].qs[lo_base + m * 8]
+                                         + v1 * a_ptr[l].qs[hi_base + m * 8];
+                            }
+                        }
+                        for (int m = 0; m < 4; m++) {
+                            sumf[m][j] += (float) sumi[m] * (float) scal[sb]
+                                        * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * a_ptr[l].d[m];
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < 4; m++)
+                for (int j = 0; j < ncols_interleaved; j++)
+                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] = sumf[m][j];
+        }
+    }
+}
+
+void ggml_gemv_iq3_s_4x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const int ncols_interleaved = 4;
+
+    assert(nr == 1);
+    assert(n % QK_K == 0);
+    assert(nc % ncols_interleaved == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_iq3_sx4 * b_ptr = (const block_iq3_sx4 *) vx + (x * nb);
+
+        float sumf[4];
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0f;
+
+        for (int l = 0; l < nb; l++) {
+            const int8_t * GGML_RESTRICT q8 = a_ptr[l].qs;
+            const float ad = a_ptr[l].d;
+
+            for (int j = 0; j < ncols_interleaved; j++) {
+                const uint8_t * GGML_RESTRICT qs    = b_ptr[l].qs    + (size_t) j * (QK_K / 4);
+                const uint8_t * GGML_RESTRICT qh    = b_ptr[l].qh    + (size_t) j * (QK_K / 32);
+                const uint8_t * GGML_RESTRICT signs = b_ptr[l].signs + (size_t) j * (QK_K / 8);
+                const uint8_t * GGML_RESTRICT scal  = b_ptr[l].scales + j * (QK_K / 32);
+                const int8_t  * GGML_RESTRICT q8row = q8;
+
+                float rowsum = 0.0f;
+                for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                    // qs/signs advance 8/4 bytes per sub-block (not per pair): block_iq3_s.qs is
+                    // QK_K/4 = 64 bytes = 8 sub-blocks * 8 bytes, signs is QK_K/8 = 32 = 8 * 4.
+                    const uint8_t * qs_sb    = qs    + ib32 * 8;
+                    const uint8_t   qh_sb    = qh[ib32];
+                    const uint8_t * signs_sb = signs + ib32 * 4;
+                    const int8_t  * q8_sb    = q8row + ib32 * 32;
+
+                    int32_t sumi = 0;
+                    for (int l4 = 0; l4 < 4; l4++) {
+                        const uint8_t * grid1 = (const uint8_t *) (iq3s_grid + (qs_sb[2 * l4 + 0] | ((qh_sb << (8 - 2 * l4)) & 256)));
+                        const uint8_t * grid2 = (const uint8_t *) (iq3s_grid + (qs_sb[2 * l4 + 1] | ((qh_sb << (7 - 2 * l4)) & 256)));
+                        for (int j4 = 0; j4 < 4; j4++) {
+                            sumi += grid1[j4] * q8_sb[j4 + 0] * (signs_sb[l4] & kmask_iq2xs[j4 + 0] ? -1 : 1);
+                            sumi += grid2[j4] * q8_sb[j4 + 4] * (signs_sb[l4] & kmask_iq2xs[j4 + 4] ? -1 : 1);
+                        }
+                        q8_sb += 8;
+                    }
+                    rowsum += (float) sumi * (float) scal[ib32];
+                }
+                sumf[j] += rowsum * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * ad;
+            }
+        }
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+}
+
+void ggml_gemm_iq3_s_4x4_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const int ncols_interleaved = 4;
+
+    assert(n % QK_K == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + (y * nb);
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_iq3_sx4 * b_ptr = (const block_iq3_sx4 *) vx + (x * nb);
+
+            float sumf[4][4];
+            for (int m = 0; m < 4; m++)
+                for (int j = 0; j < 4; j++) sumf[m][j] = 0.0f;
+
+            for (int l = 0; l < nb; l++) {
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    const uint8_t * GGML_RESTRICT qs    = b_ptr[l].qs    + (size_t) j * (QK_K / 4);
+                    const uint8_t * GGML_RESTRICT qh    = b_ptr[l].qh    + (size_t) j * (QK_K / 32);
+                    const uint8_t * GGML_RESTRICT signs = b_ptr[l].signs + (size_t) j * (QK_K / 8);
+                    const uint8_t * GGML_RESTRICT scal  = b_ptr[l].scales + j * (QK_K / 32);
+
+                    for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                        const uint8_t * qs_sb    = qs    + ib32 * 8;
+                        const uint8_t   qh_sb    = qh[ib32];
+                        const uint8_t * signs_sb = signs + ib32 * 4;
+
+                        int32_t sumi[4] = { 0, 0, 0, 0 };
+                        for (int l4 = 0; l4 < 4; l4++) {
+                            const uint8_t * grid1 = (const uint8_t *) (iq3s_grid + (qs_sb[2 * l4 + 0] | ((qh_sb << (8 - 2 * l4)) & 256)));
+                            const uint8_t * grid2 = (const uint8_t *) (iq3s_grid + (qs_sb[2 * l4 + 1] | ((qh_sb << (7 - 2 * l4)) & 256)));
+                            const int sign1 = signs_sb[l4];
+                            // activation element position within this sub-block: ib32*32 + l4*8 + j4 (+4 for grid2).
+                            const int base = ib32 * 32 + l4 * 8;
+                            for (int j4 = 0; j4 < 4; j4++) {
+                                const int pos0 = base + j4;
+                                const int pos1 = base + 4 + j4;
+                                const int p0q  = 32 * (pos0 / 8);
+                                const int p1q  = 32 * (pos1 / 8);
+                                const int i0   = pos0 & 7;
+                                const int i1   = pos1 & 7;
+                                const int g1 = grid1[j4] * (sign1 & kmask_iq2xs[j4 + 0] ? -1 : 1);
+                                const int g2 = grid2[j4] * (sign1 & kmask_iq2xs[j4 + 4] ? -1 : 1);
+                                for (int m = 0; m < 4; m++) {
+                                    sumi[m] += g1 * a_ptr[l].qs[p0q + m * 8 + i0]
+                                             + g2 * a_ptr[l].qs[p1q + m * 8 + i1];
+                                }
+                            }
+                        }
+                        for (int m = 0; m < 4; m++) {
+                            sumf[m][j] += (float) sumi[m] * (float) scal[ib32]
+                                        * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * a_ptr[l].d[m];
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < 4; m++)
+                for (int j = 0; j < ncols_interleaved; j++)
+                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] = sumf[m][j];
+        }
+    }
+}
+
 } // extern "C"
 
 static block_q8_0x4 make_block_q8_0x4(block_q8_0 * in, unsigned int blck_size_interleave) {
@@ -4232,6 +4472,100 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
     GGML_UNUSED(data_size);
 }
 
+// aidevgenengine: repack IQ4_XS -> block_iq4_xsx8 (8 rows) and IQ3_S -> block_iq3_sx4 (4 rows).
+// Scale formula ported from ik_llama.cpp ggml/src/iqk/iqk_quantize.cpp:6669-6699
+// (repack_iq4_xs) and :9233-9269 (repack_iq3_s), MIT license; the hierarchical
+// scales_h/scales_l (IQ4_XS) and nibble scale (IQ3_S) are decoded once here instead of
+// per dot product. qs/qh/signs bytes are copied verbatim per row (see repack.h for why).
+// NOTE: `scales` is stored [row * (QK_K/32) + sub_block] (row-major) to match how
+// ggml_gemv_iq4_xs_8x8_q8_K_generic / ggml_gemv_iq3_s_4x4_q8_K_generic index it.
+static int repack_iq4_xs_to_iq4_xsx8(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_IQ4_XS);
+
+    const block_iq4_xs * GGML_RESTRICT src = (const block_iq4_xs *) data;
+          block_iq4_xsx8 * GGML_RESTRICT dst = (block_iq4_xsx8 *) t->data;
+
+    const int64_t nrow     = ggml_nrows(t);
+    const int64_t nrows_interleaved = 8;
+    const int64_t nblocks  = t->ne[0] / QK_K;
+
+    GGML_ASSERT(data_size == (size_t) nrow * nblocks * sizeof(block_iq4_xs));
+
+    if (t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    for (int64_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            const block_iq4_xs * rows[8];
+            for (int r = 0; r < 8; r++) rows[r] = src + x + r * nblocks;
+
+            block_iq4_xsx8 & y = dst[x];
+            for (int r = 0; r < 8; r++) {
+                y.d[r] = rows[r]->d;
+
+                const uint16_t hsrc = rows[r]->scales_h;
+                for (int p = 0; p < QK_K / 64; p++) {
+                    const uint8_t bits01 = (uint8_t) ((hsrc >> (4 * p))     & 0x3);
+                    const uint8_t bits23 = (uint8_t) ((hsrc >> (4 * p + 2)) & 0x3);
+                    const uint8_t ls1 = (uint8_t) ((rows[r]->scales_l[p] & 0x0F) | (bits01 << 4));
+                    const uint8_t ls2 = (uint8_t) ((rows[r]->scales_l[p] >>   4) | (bits23 << 4));
+                    y.scales[r * (QK_K / 32) + (2 * p + 0)] = (int8_t) ((int) ls1 - 32);
+                    y.scales[r * (QK_K / 32) + (2 * p + 1)] = (int8_t) ((int) ls2 - 32);
+                }
+
+                memcpy(y.qs + (size_t) r * (QK_K / 2), rows[r]->qs, QK_K / 2);
+            }
+        }
+        src += nrows_interleaved * nblocks;
+        dst += nblocks;
+    }
+    return 0;
+}
+
+static int repack_iq3_s_to_iq3_sx4(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_IQ3_S);
+
+    const block_iq3_s  * GGML_RESTRICT src = (const block_iq3_s *) data;
+          block_iq3_sx4 * GGML_RESTRICT dst = (block_iq3_sx4 *) t->data;
+
+    const int64_t nrow     = ggml_nrows(t);
+    const int64_t nrows_interleaved = 4;
+    const int64_t nblocks  = t->ne[0] / QK_K;
+
+    GGML_ASSERT(data_size == (size_t) nrow * nblocks * sizeof(block_iq3_s));
+
+    if (t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    for (int64_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            const block_iq3_s * rows[4];
+            for (int r = 0; r < 4; r++) rows[r] = src + x + r * nblocks;
+
+            block_iq3_sx4 & y = dst[x];
+            for (int r = 0; r < 4; r++) {
+                y.d[r] = rows[r]->d;
+
+                for (int p = 0; p < QK_K / 64; p++) {
+                    const uint8_t ls1 = (uint8_t) (2 * (rows[r]->scales[p] & 0x0F) + 1);
+                    const uint8_t ls2 = (uint8_t) (2 * (rows[r]->scales[p] >>   4) + 1);
+                    y.scales[r * (QK_K / 32) + (2 * p + 0)] = ls1;
+                    y.scales[r * (QK_K / 32) + (2 * p + 1)] = ls2;
+                }
+
+                memcpy(y.qs    + (size_t) r * (QK_K / 4),  rows[r]->qs,    QK_K / 4);
+                memcpy(y.qh    + (size_t) r * (QK_K / 32), rows[r]->qh,    QK_K / 32);
+                memcpy(y.signs + (size_t) r * (QK_K / 8),  rows[r]->signs, QK_K / 8);
+            }
+        }
+        src += nrows_interleaved * nblocks;
+        dst += nblocks;
+    }
+    return 0;
+}
+
 namespace ggml::cpu::repack {
 // repack
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
@@ -4314,6 +4648,21 @@ template <> int repack<block_q8_0, 4, 4>(struct ggml_tensor * t, const void * da
 template <> int repack<block_q8_0, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q8_0_to_q8_0_4_bl(t, 8, data, data_size);
 }
+
+// aidevgenengine: IQ4_XS / IQ3_S repack, gated by AIDEV_REPACK_IQ (see ggml_repack_get_optimal_repack_type).
+// x86-only for now: the gemv/gemm bodies these specializations call (ggml_gemv_iq4_xs_8x8_q8_K etc.)
+// are only defined in arch/x86/repack.cpp; guarding the specializations (and the tensor_traits
+// instances / dispatcher branches further below) keeps non-x86 architectures' builds from needing
+// those symbols, so e.g. arch/arm/repack.cpp does not need touching for this piece.
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+template <> int repack<block_iq4_xs, 8, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_iq4_xs_to_iq4_xsx8(t, data, data_size);
+}
+
+template <> int repack<block_iq3_s, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_iq3_s_to_iq3_sx4(t, data, data_size);
+}
+#endif // aidevgenengine x86-only
 
 #if defined __riscv_zvfh
 template <> int repack<block_q4_0, 1, 16>(struct ggml_tensor * t, const void * data, size_t data_size) {
@@ -4420,6 +4769,17 @@ template <> void gemv<block_q8_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
     ggml_gemv_q8_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
+// aidevgenengine: IQ4_XS / IQ3_S repack gemv, gated by AIDEV_REPACK_IQ. x86-only (see note above).
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+template <> void gemv<block_iq4_xs, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_iq4_xs_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<block_iq3_s, 4, 4, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_iq3_s_4x4_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+#endif // aidevgenengine x86-only
+
 #if defined __riscv_zvfh
 template <> void gemv<block_q4_0, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q4_0_16x1_q8_0(n, s, bs, vx, vy, nr, nc);
@@ -4524,6 +4884,17 @@ template <> void gemm<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
 template <> void gemm<block_q8_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q8_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
+
+// aidevgenengine: IQ4_XS / IQ3_S repack gemm, gated by AIDEV_REPACK_IQ. x86-only (see note above).
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+template <> void gemm<block_iq4_xs, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_iq4_xs_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_iq3_s, 4, 4, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_iq3_s_4x4_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+#endif // aidevgenengine x86-only
 
 #if defined __riscv_zvfh
 template <> void gemm<block_q4_0, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4927,6 +5298,26 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 }  // namespace ggml::cpu::repack
 
+// aidevgenengine: K2, env var AIDEV_REPACK_IQ, read once and cached (rule 1 of the porting
+// brief). Unset or 0 = today's repack selection, byte-for-byte unchanged (the IQ4_XS/IQ3_S
+// branches below are simply never taken, exactly as if they did not exist). Set to 1 =
+// select the new block_iq4_xsx8 / block_iq3_sx4 repack kernels where the ISA and tensor
+// shape allow it. x86-only for now (see note above the IQ4_XS/IQ3_S specializations).
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+// Coordinator change at merge: returns the level. 1 = IQ4_XS only (AVX2 GEMV kernel);
+// 2 = also IQ3_S, whose kernels are still the portable scalar version in this first pass and
+// can be slower than today's AVX2 vec_dot, so it stays experimental.
+static int aidev_repack_iq_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_REPACK_IQ");
+        v = e ? atoi(e) : 0;
+        if (v < 0) v = 0;
+    }
+    return v;
+}
+#endif
+
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
@@ -4963,6 +5354,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for Q8_0
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 8, 4, GGML_TYPE_Q8_0> q8_0_4x8_q8_0;
+
+    // aidevgenengine: instances for IQ4_XS / IQ3_S, selected only when AIDEV_REPACK_IQ=1 (below).
+    // x86-only (see note on the gemv/gemm specializations above).
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    static const ggml::cpu::repack::tensor_traits<block_iq4_xs, 8, 8, GGML_TYPE_Q8_K> iq4_xs_8x8_q8_K;
+    static const ggml::cpu::repack::tensor_traits<block_iq3_s,  4, 4, GGML_TYPE_Q8_K> iq3_s_4x4_q8_K;
+#endif
 
     // instances for RISC-V
     //
@@ -5158,6 +5556,22 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q1_0_4x4_q8_0;
             }
         }
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    } else if (cur->type == GGML_TYPE_IQ4_XS) {
+        // aidevgenengine: AVX2-only in this first version (no ISA kernel => do not select,
+        // same as every other branch above when its ISA check fails).
+        if (aidev_repack_iq_enabled() && ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &iq4_xs_8x8_q8_K;
+            }
+        }
+    } else if (cur->type == GGML_TYPE_IQ3_S) {
+        if (aidev_repack_iq_enabled() >= 2 && ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 4 == 0) {
+                return &iq3_s_4x4_q8_K;
+            }
+        }
+#endif
     }
 
     return nullptr;
