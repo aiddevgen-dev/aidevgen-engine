@@ -5468,6 +5468,16 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_Q5_K) {
+        // aidevgenengine: q5q6kernels piece. Same gap/fix as Q6_K below: ggml_gemv_q5_K_8x8_q8_K
+        // now has a real AVX2 body (arch/x86/repack.cpp); GEMM for this type is still the
+        // generic scalar fallback, so this only accelerates the nrows<=3 (gemv) path of
+        // forward_mul_mat_one_chunk -- in particular single-token decoding (nrows==1), which is
+        // the dominant case for interactive CPU inference / tok/s.
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q5_K_8x8_q8_K;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q5_K_8x8_q8_K;
@@ -5479,6 +5489,22 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
+        // aidevgenengine: q5q6kernels piece. This type's AVX2 GEMV/GEMM slot existed
+        // (ggml::cpu::repack::tensor_traits<block_q6_K, 8, 8, GGML_TYPE_Q8_K> below) but was
+        // never reachable on x86 because this dispatcher had no ggml_cpu_has_avx2() branch for
+        // Q6_K (unlike GGML_TYPE_Q4_K just above, which does). ggml_gemv_q6_K_8x8_q8_K now has
+        // a real AVX2 body (see arch/x86/repack.cpp); ggml_gemm_q6_K_8x8_q8_K is still the
+        // generic scalar fallback (aliased in arch-fallback.h) -- GEMM for Q6_K is not done yet,
+        // see wt-logs/q5q6kernels_notes.md. Selecting this trait still runs correctly without
+        // GEMM AVX2: ggml::cpu::repack::tensor_traits::compute_forward falls back to per-row
+        // gemv when the backend doesn't call gemm directly, and the gemm<> specialization below
+        // calls ggml_gemm_q6_K_8x8_q8_K, which itself still dispatches to the generic scalar
+        // path on x86 at the moment.
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q6_K_8x8_q8_K;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;

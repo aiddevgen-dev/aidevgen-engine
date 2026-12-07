@@ -1684,6 +1684,272 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
+#if defined(__AVX2__)
+// aidevgenengine: q5q6kernels piece. Horizontal sum of 4 int32 lanes to a scalar; used by the
+// new Q5_K/Q6_K AVX2 kernels below to finish reducing a per-column partial dot product.
+static inline int32_t hsum_i32x4_sse(__m128i v) {
+    __m128i t = _mm_hadd_epi32(v, v);
+    t = _mm_hadd_epi32(t, t);
+    return _mm_cvtsi128_si32(t);
+}
+#endif
+
+// aidevgenengine: q5q6kernels piece. AVX2 GEMV for Q5_K, closing a scalar-fallback gap (same
+// situation as Q6_K below): the block_q5_Kx8 layout and tensor_traits slot already existed, but
+// the AVX2 body was aliased to the generic scalar fallback and the x86 dispatcher in repack.cpp
+// never selected it for this type either. Index arithmetic (scales_0/scales_1 offsets,
+// qh_shift, the utmp 6-bit scale/min unpack) is identical to, and was checked line-by-line
+// against, ggml_gemv_q5_K_NxM_q8_K_generic_impl<8,8> in ../../repack.cpp:552-645. Unlike Q6_K,
+// Q5_K values are NOT symmetric (no "-32" offset): each 5-bit value v = (nibble | (bit<<4)) is
+// used directly (0..31, unsigned), with a separate min subtracted via dmin/bsums after scaling,
+// mirroring Q4_K's min-handling exactly (that part is left scalar, as in the generic, since it
+// runs once per sub-block (8x per super-block) rather than once per element).
+//
+// IMPORTANT, independently re-derived and verified against the generic (not assumed from any
+// external reference): for a given k, the qh chunk used is q5_K_chunk(k) = k % 4 (constant
+// across i, since the qh_pos term in the generic's index arithmetic always equals i exactly),
+// and the two bits consumed from that chunk's byte are adjacent single bits at qh_shift and
+// qh_shift+1 (qh_shift cycles through {0, 2, 4, 6} as k/4 increases) -- a different bit-packing
+// from Q6_K's 2-bit field extraction, re-derived here rather than copied from either the Q6_K
+// code above or any external source.
+void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int qk = QK_K;
+    const int nb = n / qk;
+    const int ncols_interleaved = 8;
+    const int blocklen = 8;
+    static const uint32_t kmask1 = 0x3f3f3f3f;
+    static const uint32_t kmask2 = 0x0f0f0f0f;
+    static const uint32_t kmask3 = 0x03030303;
+
+    assert (n % qk == 0);
+    assert (nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+#if defined(__AVX2__)
+    const __m128i mask0F_128 = _mm_set1_epi8(0x0F);
+    const __m128i mask01_128 = _mm_set1_epi8(0x01);
+    const __m256i ones16     = _mm256_set1_epi16(1);
+
+    uint32_t utmp[32];
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q5_Kx8 * b_ptr = (const block_q5_Kx8 *) vx + (x * nb);
+
+        float sumf[8]     = {0,0,0,0,0,0,0,0};
+        float sum_minf[8] = {0,0,0,0,0,0,0,0};
+
+        for (int l = 0; l < nb; l++) {
+            for (int sb = 0; sb < 8; sb++) {
+                memcpy(utmp + sb * 4, b_ptr[l].scales + sb * K_SCALE_SIZE, K_SCALE_SIZE);
+                utmp[sb * 4 + 3]      = ((utmp[sb * 4 + 2] >> 4) & kmask2) | (((utmp[sb * 4 + 1] >> 6) & kmask3) << 4);
+                const uint32_t uaux_0 = utmp[sb * 4 + 1] & kmask1;
+                utmp[sb * 4 + 1]      = (utmp[sb * 4 + 2] & kmask2) | (((utmp[sb * 4 + 0] >> 6) & kmask3) << 4);
+                utmp[sb * 4 + 2]      = uaux_0;
+                utmp[sb * 4 + 0] &= kmask1;
+            }
+
+            for (int k = 0; k < (qk / (2 * blocklen)); k++) {
+                uint8_t *     scales_0 = (uint8_t *) utmp + (k / 4) * 32;
+                uint8_t *     scales_1 = scales_0 + 16;
+                const int     qh_shift = (k / 4) * 2;
+                const int     qh_chunk = k % 4;
+
+                const uint8_t * qs_base = b_ptr[l].qs + (size_t) k * ncols_interleaved * blocklen;
+                const uint8_t * qh_base = b_ptr[l].qh + (size_t) qh_chunk * ncols_interleaved * blocklen;
+                const int8_t  * a0      = a_ptr[l].qs + (k / 4) * 64 + (k % 4) * blocklen;
+                const int8_t  * a1      = a0 + 32;
+
+                for (int g = 0; g < 4; g++) {
+                    const int colA = 2 * g, colB = 2 * g + 1;
+
+                    __m128i qs16 = _mm_loadu_si128((const __m128i *)(qs_base + g * 16));
+                    __m128i qh16 = _mm_loadu_si128((const __m128i *)(qh_base + g * 16));
+
+                    __m128i low4_16 = _mm_and_si128(qs16, mask0F_128);
+                    __m128i hi4_16  = _mm_and_si128(_mm_srli_epi16(qs16, 4), mask0F_128);
+
+                    __m128i h0_16 = _mm_and_si128(_mm_srli_epi16(qh16, qh_shift), mask01_128);
+                    __m128i h1_16 = _mm_and_si128(_mm_srli_epi16(qh16, qh_shift + 1), mask01_128);
+
+                    __m128i v0_u8 = _mm_or_si128(low4_16, _mm_slli_epi16(h0_16, 4));
+                    __m128i v1_u8 = _mm_or_si128(hi4_16,  _mm_slli_epi16(h1_16, 4));
+
+                    __m256i v0_s16 = _mm256_cvtepu8_epi16(v0_u8);
+                    __m256i v1_s16 = _mm256_cvtepu8_epi16(v1_u8);
+
+                    __m128i a0_8 = _mm_loadl_epi64((const __m128i *)a0);
+                    __m128i a1_8 = _mm_loadl_epi64((const __m128i *)a1);
+                    __m256i a0_s16 = _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(a0_8));
+                    __m256i a1_s16 = _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(a1_8));
+
+                    __m256i prod0 = _mm256_mullo_epi16(v0_s16, a0_s16);
+                    __m256i prod1 = _mm256_mullo_epi16(v1_s16, a1_s16);
+
+                    __m256i red0 = _mm256_madd_epi16(prod0, ones16);
+                    __m256i red1 = _mm256_madd_epi16(prod1, ones16);
+
+                    int sumi1_a = hsum_i32x4_sse(_mm256_castsi256_si128(red0));
+                    int sumi1_b = hsum_i32x4_sse(_mm256_extracti128_si256(red0, 1));
+                    int sumi2_a = hsum_i32x4_sse(_mm256_castsi256_si128(red1));
+                    int sumi2_b = hsum_i32x4_sse(_mm256_extracti128_si256(red1, 1));
+
+                    int sumi_a = sumi1_a * scales_0[colA] + sumi2_a * scales_1[colA];
+                    int sumi_b = sumi1_b * scales_0[colB] + sumi2_b * scales_1[colB];
+
+                    sumf[colA] += sumi_a * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[colA]) * a_ptr[l].d;
+                    sumf[colB] += sumi_b * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[colB]) * a_ptr[l].d;
+                }
+            }
+
+            for (int sb = 0; sb < 8; sb++) {
+                uint8_t * mins = (uint8_t *) utmp + 8 + sb * 16;
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    sum_minf[j] += mins[j] * (a_ptr[l].bsums[sb * 2] + a_ptr[l].bsums[sb * 2 + 1]) *
+                                   GGML_CPU_FP16_TO_FP32(b_ptr[l].dmin[j]) * a_ptr[l].d;
+                }
+            }
+        }
+
+        for (int j = 0; j < ncols_interleaved; j++) {
+            s[x * ncols_interleaved + j] = sumf[j] - sum_minf[j];
+        }
+    }
+#else
+    ggml_gemv_q5_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+// aidevgenengine: q5q6kernels piece. AVX2 GEMV for Q6_K, closing a scalar-fallback gap: this
+// type's interleaved block_q6_Kx8 layout and tensor_traits slot already existed (see repack.cpp
+// get_tensor_traits()/gemv<>/repack<> specializations), but the AVX2 function body was aliased
+// to the generic scalar fallback in arch-fallback.h and the x86 dispatcher in repack.cpp never
+// selected it. Both are fixed by this piece. Algorithm/index-arithmetic (base_l/base_h,
+// scale_idx_l/h, qh_shift_l/h, qh_half_l/h) is identical to, and was checked line-by-line
+// against, ggml_gemv_q6_K_NxM_q8_K_generic_impl<8,8> in ../../repack.cpp:358-445 (same file
+// that already ships in this engine, not external) -- only the innermost blocklen=8 dot
+// product (over i) is vectorized, processing two interleaved columns (2g, 2g+1) per iteration
+// since the Kx8 byte layout places 8 contiguous bytes per column (j*8+i addressing) and
+// cvtepi8/epu8_epi16 + madd_epi16 naturally operate on 16-byte (2-column) chunks. All integer
+// dot-product arithmetic (the only part reordered vs. the generic) is exact (no FP rounding),
+// and the float accumulation into sumf[] follows the exact same (l, k) loop order as the
+// generic, so results are bit-identical to it on random data (verified standalone, see commit
+// message / wt-logs/q5q6kernels_notes.md for the test and its numeric results).
+//
+// IMPORTANT, independently re-derived and verified against the generic (not assumed from any
+// external reference): for a given k, the qh high-bit chunk used by the "low" half (shift 0 or
+// 2) and the "high" half (shift 4 or 6) is the SAME 64-byte qh chunk -- only the shift amount
+// differs. The four shift values that occur across k are exactly {0, 2, 4, 6} (two per half),
+// matching upstream Q6_K's well-known "four shift amounts" quirk, re-derived here for this
+// interleaved Kx8 layout rather than copied.
+void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int qk = QK_K;
+    const int nb = n / qk;
+    const int ncols_interleaved = 8;
+    const int blocklen = 8;
+    const int blocks_per_half = 64 / blocklen;
+
+    assert (n % qk == 0);
+    assert (nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+#if defined(__AVX2__)
+    const __m128i mask0F_128 = _mm_set1_epi8(0x0F);
+    const __m128i mask03_128 = _mm_set1_epi8(0x03);
+    const __m256i ones16     = _mm256_set1_epi16(1);
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q6_Kx8 * b_ptr = (const block_q6_Kx8 *) vx + (x * nb);
+
+        float sumf[8] = {0,0,0,0,0,0,0,0};
+
+        for (int l = 0; l < nb; l++) {
+            for (int k = 0; k < (qk / (2 * blocklen)); k++) {
+                const int base_l = (k / blocks_per_half) * 128 + (k % blocks_per_half) * blocklen;
+                const int base_h = base_l + 64;
+
+                const int scale_idx_l = base_l / 16;
+                const int scale_idx_h = base_h / 16;
+
+                const int qh_shift_l = ((base_l % 128) / 32) * 2;
+                const int qh_shift_h = ((base_h % 128) / 32) * 2;
+
+                // qh chunk index is identical for the "l" and "h" halves at a given k (the
+                // generic's qh_pos_l/qh_pos_h both equal i, so the chunk index cannot depend on
+                // i); compute it once with i=0 as representative, same formula the generic uses.
+                const int qh_half_l = (base_l / 128) * 32;
+                const int qh_idx0_l = qh_half_l + (base_l % 32);
+                const int qh_chunk  = qh_idx0_l / blocklen;
+
+                const uint8_t * ql_base = b_ptr[l].ql + (size_t) k * ncols_interleaved * blocklen;
+                const uint8_t * qh_base = b_ptr[l].qh + (size_t) qh_chunk * ncols_interleaved * blocklen;
+                const int8_t  * a_l     = a_ptr[l].qs + base_l;
+                const int8_t  * a_h     = a_ptr[l].qs + base_h;
+
+                for (int g = 0; g < 4; g++) {
+                    const int colA = 2 * g, colB = 2 * g + 1;
+
+                    __m128i ql16 = _mm_loadu_si128((const __m128i *)(ql_base + g * 16));
+                    __m128i qh16 = _mm_loadu_si128((const __m128i *)(qh_base + g * 16));
+
+                    __m128i low4_16 = _mm_and_si128(ql16, mask0F_128);
+                    __m128i hi4_16  = _mm_and_si128(_mm_srli_epi16(ql16, 4), mask0F_128);
+
+                    __m128i hi2_l_16 = _mm_and_si128(_mm_srli_epi16(qh16, qh_shift_l), mask03_128);
+                    __m128i hi2_h_16 = _mm_and_si128(_mm_srli_epi16(qh16, qh_shift_h), mask03_128);
+
+                    __m128i comb_l_u8 = _mm_or_si128(low4_16, _mm_slli_epi16(hi2_l_16, 4));
+                    __m128i comb_h_u8 = _mm_or_si128(hi4_16,  _mm_slli_epi16(hi2_h_16, 4));
+
+                    __m256i q_l_s16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(comb_l_u8), _mm256_set1_epi16(32));
+                    __m256i q_h_s16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(comb_h_u8), _mm256_set1_epi16(32));
+
+                    __m128i a_l8 = _mm_loadl_epi64((const __m128i *)(a_l));
+                    __m128i a_h8 = _mm_loadl_epi64((const __m128i *)(a_h));
+                    __m256i a_l_s16 = _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(a_l8));
+                    __m256i a_h_s16 = _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(a_h8));
+
+                    __m256i prod_l = _mm256_mullo_epi16(q_l_s16, a_l_s16);
+                    __m256i prod_h = _mm256_mullo_epi16(q_h_s16, a_h_s16);
+
+                    __m256i red_l = _mm256_madd_epi16(prod_l, ones16);
+                    __m256i red_h = _mm256_madd_epi16(prod_h, ones16);
+
+                    __m128i redl_lo = _mm256_castsi256_si128(red_l);
+                    __m128i redl_hi = _mm256_extracti128_si256(red_l, 1);
+                    __m128i redh_lo = _mm256_castsi256_si128(red_h);
+                    __m128i redh_hi = _mm256_extracti128_si256(red_h, 1);
+
+                    int sumi_l_a = hsum_i32x4_sse(redl_lo);
+                    int sumi_l_b = hsum_i32x4_sse(redl_hi);
+                    int sumi_h_a = hsum_i32x4_sse(redh_lo);
+                    int sumi_h_b = hsum_i32x4_sse(redh_hi);
+
+                    const int8_t scale_l_a = b_ptr[l].scales[scale_idx_l * ncols_interleaved + colA];
+                    const int8_t scale_h_a = b_ptr[l].scales[scale_idx_h * ncols_interleaved + colA];
+                    const int8_t scale_l_b = b_ptr[l].scales[scale_idx_l * ncols_interleaved + colB];
+                    const int8_t scale_h_b = b_ptr[l].scales[scale_idx_h * ncols_interleaved + colB];
+
+                    sumf[colA] += (sumi_l_a * scale_l_a + sumi_h_a * scale_h_a) * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[colA]) * a_ptr[l].d;
+                    sumf[colB] += (sumi_l_b * scale_l_b + sumi_h_b * scale_h_b) * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[colB]) * a_ptr[l].d;
+                }
+            }
+        }
+
+        for (int j = 0; j < ncols_interleaved; j++) {
+            s[x * ncols_interleaved + j] = sumf[j];
+        }
+    }
+#else
+    ggml_gemv_q6_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
 void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__)
     __m256i signextendlut = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
