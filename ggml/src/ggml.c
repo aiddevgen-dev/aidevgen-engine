@@ -6560,7 +6560,11 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(v->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32);
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state->type == GGML_TYPE_F32);
+    // aidevgenengine (R5, AIDEV_DELTANET_F16): the persisted recurrent state tensor (src[5], the
+    // cache's s_l[il]) may be GGML_TYPE_F16 instead of F32 when that flag is on (qwen4exp only; see
+    // llama-model.cpp create_memory). The op's own output (result, below) is always F32 either way,
+    // and ggml_compute_forward_gated_delta_net_one_chunk converts F16 state to F32 on load.
+    GGML_ASSERT(state->type == GGML_TYPE_F32 || state->type == GGML_TYPE_F16);
 
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];

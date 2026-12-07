@@ -3279,6 +3279,25 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
+// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached (BRIEF.md rule 1). Unset or 0:
+// today's code path, byte-for-byte unchanged (the qwen4exp Gated DeltaNet recurrent state, s_l[il],
+// stays GGML_TYPE_F32). Set to 1: that same state tensor (and its rs_replay pending-input snapshots
+// spk_l/spv_l/spgb_l, which share type_s) are allocated GGML_TYPE_F16 instead, roughly halving the
+// per-token memory traffic of reading/writing the recurrent state (the GATED_DELTA_NET op always
+// computes and writes its output in F32 regardless, see ggml_gated_delta_net_impl in ggml.c; only
+// the persisted state tensor's own dtype changes). NOT exact: the state loses precision every token
+// instead of only at rest, so results are a lossy approximation of the F32 path (see the drift-check
+// numbers in this commit's message). Scoped to LLM_ARCH_QWEN4EXP only: LLM_ARCH_KIMI_K31 shares the
+// same llama_memory_hybrid_idx construction below but is left untouched.
+static bool aidev_deltanet_f16_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_DELTANET_F16");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
@@ -3750,6 +3769,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+
+                        // aidevgenengine (R5, AIDEV_DELTANET_F16): the qwen4exp Gated DeltaNet
+                        // recurrent state (type_s, below) is this memory's s_l[il]/spk_l/spv_l/
+                        // spgb_l tensors (see llama_memory_recurrent's constructor). Default (flag
+                        // off, or arch != QWEN4EXP e.g. KIMI_K31): GGML_TYPE_F32, unchanged.
+                        const ggml_type gdn_state_type =
+                            (arch == LLM_ARCH_QWEN4EXP && aidev_deltanet_f16_enabled())
+                                ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
@@ -3759,8 +3787,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_kv_size      */ cparams.n_ctx_seq,
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
-                            /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ GGML_TYPE_F32,
+                            /* recurrent_type_r  */ GGML_TYPE_F32,
+                            /* recurrent_type_s  */ gdn_state_type,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,

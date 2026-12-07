@@ -4650,7 +4650,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return ggml_are_same_stride(op->src[0], op->src[1]);
+            // aidevgenengine (R5, AIDEV_DELTANET_F16): this CUDA kernel only implements an F32
+            // recurrent state (src[5]); report unsupported for F16 state (qwen4exp CPU-only flag,
+            // off by default) so the scheduler falls back to CPU instead of reading F16 state
+            // bytes as F32.
+            return ggml_are_same_stride(op->src[0], op->src[1]) && op->src[5]->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
