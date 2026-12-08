@@ -12980,7 +12980,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_GATED_DELTA_NET:
             {
                 // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
-                if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                // aidevgenengine (gpuaudit, AIDEV_DELTANET_F16): this comment claimed to match
+                // Vulkan's supports_op, but Vulkan checks every src[0..5] (including src[5], the
+                // persisted state) while this only checked src[0]/op->type; kernel_gated_delta_net_f32
+                // in this file hardcodes an F32 state the same way the CUDA kernel did before its
+                // dtype guard (ggml-cuda.cu supports_op). Added the src[5] check so a qwen4exp layer
+                // with AIDEV_DELTANET_F16's F16 state actually falls back to CPU here too.
+                if (op->src[0]->type != GGML_TYPE_F32 || op->src[5]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                     return false;
                 }
                 const int64_t S_v = op->src[2]->ne[0];

@@ -7830,7 +7830,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_GATED_DELTA_NET:
             // replay of pending tokens (src[6..9]) always has a single state slot
-            return op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1;
+            // aidevgenengine (gpuaudit, AIDEV_DELTANET_F16): gated_delta_net.cpp casts the
+            // persisted state (src[5]) straight to `const float *` with no dtype branch, the same
+            // way the CUDA kernel did before its dtype guard (ggml-cuda.cu supports_op). Require
+            // F32 here too so a qwen4exp layer with the flag's F16 state falls back to CPU instead
+            // of this kernel reading F16 bytes as F32.
+            return op->src[5]->type == GGML_TYPE_F32 &&
+                (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&
