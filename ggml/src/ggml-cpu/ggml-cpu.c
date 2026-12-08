@@ -1891,12 +1891,17 @@ static void ggml_compute_forward_mul_mat_id(
     // would double the work). tiled()'s true/false decision is a deterministic function of
     // (cne1, src0/src1 type, params->use_ref), so every thread computes the same values here
     // independently; no extra barrier or shared storage is needed for it.
-    const int aidev_expert_chunk = ggml_aidev_expert_chunk_enabled();
-    bool tiled_done[n_as];
+    // MSVC has no variable-length arrays (cl.exe rejected `bool tiled_done[n_as]`), so the flags live in
+    // a fixed array; a model with more experts than this simply keeps today's per-expert path.
+    enum { AIDEV_EXPERT_CHUNK_MAX_AS = 1024 };
+    const int aidev_expert_chunk = ggml_aidev_expert_chunk_enabled() && n_as <= AIDEV_EXPERT_CHUNK_MAX_AS;
+    bool tiled_done[AIDEV_EXPERT_CHUNK_MAX_AS];
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
-        tiled_done[cur_a] = false;
+        if (aidev_expert_chunk) {
+            tiled_done[cur_a] = false;
+        }
 
         if (cne1 == 0) {
             continue;
@@ -1904,7 +1909,9 @@ static void ggml_compute_forward_mul_mat_id(
 
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
-            tiled_done[cur_a] = true;
+            if (aidev_expert_chunk) {
+                tiled_done[cur_a] = true;
+            }
             continue;
         }
 
