@@ -2898,8 +2898,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_build_forward_expand(gf, experts);
 
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-
     assert(n_expert_used > 0);
 
     // order the views before the adds
@@ -2907,24 +2905,47 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
     const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
+    ggml_tensor * moe_out;
 
-    // aggregate experts
-    ggml_tensor * moe_out = cur_experts[0];
+    // aidevgenengine (piece moemultiadd): follows the ggml_multi_add call-site pattern used for the K-pool
+    // mean in src/models/qwen4exp.cpp (llama_model_qwen4exp::graph::build_qsa_sel, piece multiadd); changed:
+    // applied here to the per-expert down-projection sum instead. `experts` is contiguous [n_embd,
+    // n_expert_used, n_tokens] (build_lora_mm_id's result, or that plus ggml_add_id/ggml_mul/ggml_rms_norm,
+    // each of which allocates a fresh contiguous tensor; on the MoE-cache path, llama_moe_cache::build_experts
+    // returns the same build_lora_mm_id-rooted tensor, or ggml_add of two such tensors on a cache-miss merge,
+    // both contiguous too), so each token's n_expert_used_il expert outputs of n_embd floats lie back to back
+    // and ggml_multi_add sums them in one op instead of n_expert_used_il-1 ggml_add nodes - bit-identical to
+    // the loop below (block 0 copied, not summed with itself, matching cur_experts[0]'s old role; see
+    // ggml-cpu.c ggml_compute_forward_multi_add_f32). ggml_multi_add is CPU-only (no GPU kernel and no
+    // supports_op entry on any other backend), so this only applies when down_exps - and therefore `experts`,
+    // which the scheduler places on whichever backend owns the down-projection weights - is host-resident;
+    // a GPU-offloaded MoE layer keeps the original per-expert ggml_add loop unchanged.
+    if (down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer)) {
+        ggml_tensor * rows = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0);
+        moe_out = ggml_multi_add(ctx0, rows, (int) n_expert_used_il);
+    } else {
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-        ggml_build_forward_expand(gf, moe_out);
-    }
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
 
-    if (n_expert_used_il == 1) {
-        // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
+        // aggregate experts
+        moe_out = cur_experts[0];
+
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+
+            ggml_build_forward_expand(gf, moe_out);
+        }
+
+        if (n_expert_used_il == 1) {
+            // avoid returning a non-contiguous tensor
+            moe_out = ggml_cont(ctx0, moe_out);
+        }
     }
 
     cb(moe_out, "ffn_moe_out", il);
