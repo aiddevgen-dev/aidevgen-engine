@@ -9,8 +9,10 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <atomic> // aidevgenengine: std::atomic<int> one-time "path ran" stderr guards (round 7 pathlogs)
 #include <cfloat>
 #include <cmath>
+#include <cstdio>  // aidevgenengine: fprintf(stderr, ...) for the AIDEV_* one-time "path ran" lines (round 7)
 #include <cstdlib> // aidevgenengine: getenv/atoi for the AIDEV_* flags (O1, O2, K1)
 
 #if defined(__AVX2__)
@@ -11424,6 +11426,22 @@ static int aidev_fused_gdn_enabled() {
     return v;
 }
 
+// aidevgenengine: proof-of-execution logging (round 7). One-time stderr line, fired the first time
+// the fused AVX2 kernel (ggml_compute_forward_gated_delta_net_fast_token below) actually runs for a
+// token, i.e. use_fast_gdn was true at the call site. replay_inputs_present reports whether this call
+// had rs_replay pending-token inputs (src_pk != NULL) -- in production MTP decode always sets
+// rs_replay, so src_pk is non-NULL on every GATED_DELTA_NET call; this line is the proof of that.
+// Guarded by a static std::atomic<int> with a relaxed exchange: one predictable branch per token
+// after the first hit.
+static std::atomic<int> g_aidev_fused_gdn_logged{0};
+
+static void aidev_fused_gdn_log_once(bool replay_inputs_present) {
+    if (g_aidev_fused_gdn_logged.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_FUSED_GDN path ran (replay_inputs_present=%s)\n",
+                replay_inputs_present ? "yes" : "no");
+    }
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 // aidevgenengine: ported from third_party/ik_llama.cpp ggml/src/iqk/iqk_mul_mat.cpp:2081-2267
 // (iqk_fused_delta_net_impl / the AVX2 branch of it, called from ggml.c:26252-26257; MIT license,
@@ -11508,6 +11526,30 @@ static void ggml_compute_forward_gated_delta_net_fast_token(
     }
 }
 #endif // __AVX2__ && __FMA__
+
+// aidevgenengine: proof-of-execution logging (round 7) for AIDEV_GDN_STATE_DIRECT. Two independent
+// one-time stderr lines -- the matcher in ggml-cpu.c (ggml_aidev_gdn_find_state_cpy) only proves the
+// *graph shape* allows the fusion; these prove the *kernel* (below) actually took one of the two
+// sub-cases the comment above aidev_state_direct describes:
+//  - keep == false (covers both non-replay and replay-without-keep): the whole call runs directly in
+//    the cache cell (direct_in_place below).
+//  - keep == true (rs_replay commits a mid-stream snapshot): only that commit is redirected into the
+//    cache cell.
+// Each guarded by its own static std::atomic<int>, relaxed exchange.
+static std::atomic<int> g_aidev_gdn_state_direct_nokeep_logged{0};
+static std::atomic<int> g_aidev_gdn_state_direct_keep_logged{0};
+
+static void aidev_gdn_state_direct_log_nokeep_once() {
+    if (g_aidev_gdn_state_direct_nokeep_logged.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=false, direct in-place)\n");
+    }
+}
+
+static void aidev_gdn_state_direct_log_keep_once() {
+    if (g_aidev_gdn_state_direct_keep_logged.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=true, replay commit redirected)\n");
+    }
+}
 
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
@@ -11658,6 +11700,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * s_out;
         if (direct_in_place) {
             s_out = (float *) (void *) s_in;
+            aidev_gdn_state_direct_log_nokeep_once();
         } else if (K > 1 || keep) {
             s_out = state_work;
         } else {
@@ -11718,9 +11761,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // same bytes, same destination address the cpy would have copied them to, just written
             // directly instead of deferred.
             if (keep) {
-                float * commit_dst = aidev_state_direct
-                    ? (float *) (void *) s_in
-                    : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+                float * commit_dst;
+                if (aidev_state_direct) {
+                    commit_dst = (float *) (void *) s_in;
+                    aidev_gdn_state_direct_log_keep_once();
+                } else {
+                    commit_dst = state_out_base + (iv3 * H + iv1) * S_v * S_v;
+                }
                 memcpy(commit_dst, s_out, S_v * S_v * sizeof(float));
             }
         }
@@ -11744,6 +11791,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 // aidevgenengine (K1): fused AVX2 path, see ggml_compute_forward_gated_delta_net_
                 // fast_token above for the derivation (same delta[j]/attn_data[j] formulas as the
                 // scalar branch below, computed from one read of the old state instead of two).
+                aidev_fused_gdn_log_once(src_pk != nullptr);
                 const float decay = expf(g_d[0]);
                 ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
             } else

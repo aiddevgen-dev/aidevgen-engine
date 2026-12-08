@@ -148,6 +148,12 @@ static LONG atomic_fetch_add_explicit(atomic_int * ptr, LONG inc, memory_order m
     // TODO: add support for explicit memory order
     return InterlockedExchangeAdd(ptr, inc);
 }
+// aidevgenengine: added for the AIDEV_* one-time stderr "path ran" guards (relaxed exchange,
+// see ggml_aidev_rangekern_log_once() and friends below) -- not used anywhere else in this file.
+static LONG atomic_exchange_explicit(atomic_int * ptr, LONG val, memory_order mo) {
+    // TODO: add support for explicit memory order
+    return InterlockedExchange(ptr, val);
+}
 static atomic_bool atomic_flag_test_and_set(atomic_flag * ptr) {
     return InterlockedExchange(ptr, 1);
 }
@@ -1303,18 +1309,22 @@ static int ggml_aidev_rangekern_enabled(void) {
     return v;
 }
 
-// first use is logged once (debug level) so a run can confirm the path is taken; the plain flag keeps the hot path
-// free of atomic read-modify-writes after the first call
-static volatile int ggml_aidev_rangekern_logged = 0;
-static atomic_flag  ggml_aidev_rangekern_log_flag = ATOMIC_FLAG_INIT;
+// aidevgenengine: proof-of-execution logging (round 7). Two independent one-time stderr lines, each
+// guarded by its own static atomic_int with a relaxed exchange (test-and-set), so after the first hit
+// the steady-state cost is one predictable untaken branch per call -- no GGML_LOG_DEBUG (hidden in
+// server logs by default) and no extra atomic traffic beyond the single relaxed exchange itself.
+//  - the first line fires on the very first rangekern call, any nc.
+//  - the second, independent, fires on the first call that covers >=2 columns -- the speed gain only
+//    exists at 2-4 columns (MTP verify batches), so this is the one that proves that case occurred.
+static atomic_int ggml_aidev_rangekern_logged       = 0;
+static atomic_int ggml_aidev_rangekern_multi_logged = 0;
 
 static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
-    if (!ggml_aidev_rangekern_logged) {
-        ggml_aidev_rangekern_logged = 1;
-        if (!atomic_flag_test_and_set(&ggml_aidev_rangekern_log_flag)) {
-            GGML_LOG_DEBUG("%s: AIDEV_RANGEKERN per-range kernel in use (first call: type %s, %d column(s))\n",
-                           __func__, ggml_type_name(type), nc);
-        }
+    if (atomic_exchange_explicit(&ggml_aidev_rangekern_logged, 1, memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_RANGEKERN path ran (type %s, nc=%d)\n", ggml_type_name(type), nc);
+    }
+    if (nc >= 2 && atomic_exchange_explicit(&ggml_aidev_rangekern_multi_logged, 1, memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_RANGEKERN multi-column call ran (nc=%d, type %s)\n", nc, ggml_type_name(type));
     }
 }
 #endif
@@ -1924,6 +1934,18 @@ static int ggml_aidev_expert_chunk_enabled(void) {
     return v != 0;
 }
 
+// aidevgenengine: proof-of-execution logging (round 7). One-time stderr line, fired the first time
+// the phase-2 global queue (below) actually dispatches a chunk to a thread -- i.e. total_chunks > 0
+// and some thread drew a valid chunk_id from the shared counter. Guarded by a static atomic_int with
+// a relaxed exchange (test-and-set): one predictable branch per dispatch after the first.
+static atomic_int ggml_aidev_expert_chunk_logged = 0;
+
+static void ggml_aidev_expert_chunk_log_once(int64_t total_chunks) {
+    if (atomic_exchange_explicit(&ggml_aidev_expert_chunk_logged, 1, memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_EXPERT_CHUNK path ran (total_chunks=%" PRId64 ")\n", total_chunks);
+    }
+}
+
 // Factored out of ggml_compute_forward_mul_mat_id()'s per-expert fallback below so the
 // global queue (which needs the same formula twice: once to size the queue, once to
 // re-derive a drawn chunk's bounds) can't drift from it. nr0 is ne01 (the same for every
@@ -2254,6 +2276,8 @@ static void ggml_compute_forward_mul_mat_id(
                 // total_chunks accounting above guarantees a match; defensive only.
                 break;
             }
+
+            ggml_aidev_expert_chunk_log_once(total_chunks);
 
             const int64_t nr1 = matrix_row_counts[cur_a];
 
