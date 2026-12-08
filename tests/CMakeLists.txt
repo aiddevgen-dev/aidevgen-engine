@@ -411,6 +411,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-aidev-gdncpy.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-aidev-gdncpy-pos.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-aidev-skipempty.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-aidev-smallfolds.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # libmtmd

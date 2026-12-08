@@ -2549,6 +2549,30 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
+    // aidevgenengine (piece folds, round 9 item 4.4b, AIDEV_SMALLFOLDS): identical to
+    // ggml_gated_delta_net_ext above, except `beta_raw` holds the PRE-sigmoid value -- the CPU
+    // kernel (ggml_compute_forward_gated_delta_net_one_chunk, ggml-cpu/ops.cpp) applies op_sigmoid's
+    // own formula (unary-ops.cpp: 1.0f/(1.0f+expf(-x))) to it internally, in the same
+    // per-(head,token) sweep that already reads this value, instead of requiring the caller to have
+    // materialized a separate sigmoid(beta) tensor + node. Bit-identical to building sigmoid(beta)
+    // as a separate node and calling ggml_gated_delta_net_ext with it: same formula, same
+    // per-element float32 rounding, same evaluation order. Only the CPU backend implements this
+    // (op_params[4] != 0); other backends do not check it, so this must only be used on a graph that
+    // will run entirely on the CPU backend.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext_raw_beta(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta_raw,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.

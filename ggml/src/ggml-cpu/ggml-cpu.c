@@ -4192,6 +4192,19 @@ static int aidev_gdn_state_direct_enabled(void) {
     return v;
 }
 
+// aidevgenengine (piece folds, round 9 item 4.4, AIDEV_SMALLFOLDS): gates the RMS_NORM + SCALE
+// fusion added to ggml_cpu_try_fuse_ops() below (build_gdn_l2_norm's trailing ggml_scale, models.h).
+// Read once and cached; unset/0 = today's path (RMS_NORM and SCALE dispatched as two separate nodes,
+// each with its own barrier), byte-for-byte unchanged.
+static int ggml_aidev_smallfolds_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_SMALLFOLDS");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
 // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): detect a GATED_DELTA_NET node whose final-state
 // tail is drained by exactly one ggml_cpy into the persistent recurrent-state cache cell it was
 // itself read from. Every qwen4exp caller reaches the op's state input (src[5]) via
@@ -4360,6 +4373,32 @@ static int ggml_cpu_try_fuse_ops(
 
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
+            }
+        }
+
+        // aidevgenengine (piece folds, item 2a, AIDEV_SMALLFOLDS): RMS_NORM + SCALE fusion.
+        // build_gdn_l2_norm (src/models/models.h) emits exactly
+        // `ggml_scale(ggml_rms_norm(x, eps/n), 1/sqrt(n))` -- the same shape of opportunity as the
+        // RMS_NORM+MUL fusion just above, with a constant multiplier (SCALE's own op_params[0])
+        // instead of a per-element weight tensor. ggml_can_fuse() already enforces single-use and
+        // the SCALE node being this RMS_NORM's only consumer, so the match is exactly as safe as the
+        // MUL case; the extra sc_b == 0.0f check below rejects a (here unused) biased ggml_scale_bias
+        // node, which this fuse does not implement.
+        if (ggml_aidev_smallfolds_enabled()) {
+            const enum ggml_op fuse_ops_scale[] = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+            if (ggml_can_fuse(cgraph, node_n, fuse_ops_scale, 2)) {
+                struct ggml_tensor * scale_node = cgraph->nodes[node_n + 1];
+                // only the bias gates the match here; the scale factor itself (op_params[0]) is
+                // re-read independently by ggml_compute_forward_rms_norm_scale_fused() below.
+                float sc_b = 0.0f;
+                memcpy(&sc_b, (const float *) scale_node->op_params + 1, sizeof(float));
+                if (node->src[0]->type == GGML_TYPE_F32 &&
+                    scale_node->type   == GGML_TYPE_F32 &&
+                    sc_b == 0.0f) {
+
+                    ggml_compute_forward_rms_norm_scale_fused(params, node, scale_node);
+                    return 1;
+                }
             }
         }
     }
@@ -4549,6 +4588,50 @@ static void ggml_aidev_op_time_ensure_atexit(void) {
     }
 }
 
+// aidevgenengine (piece folds, round 9 item 4.4, AIDEV_SKIP_EMPTY): a real (non-NOP) op whose
+// output tensor has zero elements already does nothing inside ggml_compute_forward() (above): that
+// dispatcher's very first check -- `if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) return;`
+// -- returns before even reaching ggml_cpu_extra_compute_forward() or the op's own switch case, for
+// EVERY op, not just the few this project happened to trace (ggml_is_empty() is true iff any ne[i]
+// == 0, which is exactly when ggml_nelements() == 0). So no op-specific code ever touches memory for
+// such a node today -- the only thing this flag removes is the (otherwise unconditional) dispatch
+// call and the full-team ggml_barrier() that follows it, exactly like the ggml_op_is_empty() NOP
+// skip immediately above in the loop below, which this is modelled on.
+//
+// Under MTP replay, llm_graph_context::build_rs() (src/llama-graph.cpp) emits exactly this shape of
+// node every step for its 0-row cache bookkeeping: round9_prep/compiled_schedule.md section 1c/1e
+// traces a steady-state MTP-1 decode layer's build_rs() calls down to a ggml_fill_inplace (zero-sized
+// unless a sequence is being reset this step) and two ggml_cpy nodes (zero rows in the dominant
+// `rs_in_place`/single-sequence-decode case) kept only so the graph's node *topology* stays identical
+// across every rs_replay sub-case (delta-net-base.cpp's own comment on this, ~line 135-136) -- today
+// every thread still calls ggml_compute_forward() (an instant no-op return, per the paragraph above)
+// and then still pays the full unconditional ggml_barrier() below.
+//
+// Read once and cached (BRIEF.md rule 1); unset/0 = today's path, byte-for-byte unchanged.
+static int ggml_aidev_skip_empty_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_SKIP_EMPTY");
+        v = (e && atoi(e)) ? 1 : 0;
+    }
+    return v;
+}
+
+// aidevgenengine: proof-of-execution logging (piece folds). One-time stderr line, fired the first
+// time thread 0 finishes a graph compute that skipped at least one zero-element real-op node via the
+// flag above. Guarded by a static atomic_int with a relaxed exchange (test-and-set), same discipline
+// as every other AIDEV_* proof line in this file (see ggml_aidev_rangekern_log_once() and friends).
+// skipped=<n> is thread 0's own per-graph-compute count -- stable step to step for a reused graph of
+// fixed shape (llama_context::process_ubatch()'s can_reuse() path, round9_prep/compiled_schedule.md
+// section 2), so it reports how many such nodes one decode step's graph actually has.
+static atomic_int ggml_aidev_skip_empty_logged = 0;
+
+static void ggml_aidev_skip_empty_log_once(int skipped) {
+    if (atomic_exchange_explicit(&ggml_aidev_skip_empty_logged, 1, memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_SKIP_EMPTY path ran (skipped=%d)\n", skipped);
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -4588,11 +4671,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         ggml_aidev_op_time_ensure_atexit();
     }
 
+    // aidevgenengine (piece folds, AIDEV_SKIP_EMPTY): see the function comment above
+    // ggml_graph_compute_thread(). Off by default; aidev_skip_empty_count is thread 0's own
+    // per-graph-compute tally, used only for the one-time proof line below.
+    const int aidev_skip_empty = ggml_aidev_skip_empty_enabled();
+    int                    aidev_skip_empty_count = 0;
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
         if (ggml_op_is_empty(node->op)) {
             // skip NOPs
+            continue;
+        }
+
+        // aidevgenengine (piece folds, AIDEV_SKIP_EMPTY): a real op with zero output elements is
+        // exactly as inert as the NOPs skipped above -- see the function comment above this loop for
+        // why ggml_compute_forward() never touches memory for one. Skip both the dispatch call AND
+        // the barrier below, same as the NOP path.
+        if (aidev_skip_empty && ggml_nelements(node) == 0) {
+            if (state->ith == 0) {
+                aidev_skip_empty_count++;
+            }
             continue;
         }
 
@@ -4634,6 +4734,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             aidev_last_node_timing = true;
             aidev_last_node        = node;
         }
+    }
+
+    // aidevgenengine (piece folds, AIDEV_SKIP_EMPTY): proof-of-execution, thread 0 only. Printed
+    // after the node loop so it reflects this graph-compute's own tally; does not gate or delay any
+    // compute (the flush below is just stderr I/O on the already-finished pass).
+    if (aidev_skip_empty && state->ith == 0 && aidev_skip_empty_count > 0) {
+        ggml_aidev_skip_empty_log_once(aidev_skip_empty_count);
     }
 
 #ifdef GGML_USE_OPENMP
