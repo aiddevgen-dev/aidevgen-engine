@@ -2630,6 +2630,20 @@ extern "C" {
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
 
+    // aidevgenengine (hcops, AIDEV_HC_FAST): hc_post with an unapplied sigmoid gate, mirroring
+    // how ggml_dsv4_hc_pre_gated internalizes its sigmoid. `post` holds the raw pre-activation
+    // (what today's qwen4exp build_hc_combine calls "inject", already carrying any upstream
+    // scale) and the op applies gate_scale*sigmoid(post) in place of `post` before using it,
+    // folding the separate ggml_sigmoid + ggml_scale(2.0f) nodes into this op:
+    //   result[i, dst, t] = x[i, t]*(gate_scale*sigmoid(post[dst, t])) + ...  (see ggml_dsv4_hc_post)
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * comb,
+            float                 gate_scale);
+
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //
     // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
