@@ -103,6 +103,23 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// aidevgenengine (piece rangekern, env AIDEV_RANGEKERN, default off): per-range K-quant matmul kernels for decode
+// batches (arch/x86/quants.c). One call computes nr weight rows (row r at (const char *) vx + r*bx, n elements)
+// against nc <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC Q8_K activation rows vy[0..nc-1], writing row r of column c to
+// s[c][r]. Each output element is bit-identical to ggml_vec_dot_<type>_q8_K(n, &s[c][r], 0, row r, 0, vy[c], 0, 1)
+// of the same build (same per-lane integer sums, same float op sequence); the weights of a superblock are decoded
+// once and used for every column. Only for the x86 AVX2 vec_dot bodies they mirror.
+typedef void (*ggml_rangekern_t)(int n, const void * GGML_RESTRICT vx, size_t bx, int nr,
+                                 const void * const * vy, float * const * s, int nc);
+#if defined(__AVX2__)
+#define GGML_CPU_AIDEV_RANGEKERN 1
+#define GGML_CPU_AIDEV_RANGEKERN_MAX_NC 4
+void ggml_rangekern_q4_K_q8_K (int n, const void * GGML_RESTRICT vx, size_t bx, int nr, const void * const * vy, float * const * s, int nc);
+void ggml_rangekern_q5_K_q8_K (int n, const void * GGML_RESTRICT vx, size_t bx, int nr, const void * const * vy, float * const * s, int nc);
+void ggml_rangekern_q6_K_q8_K (int n, const void * GGML_RESTRICT vx, size_t bx, int nr, const void * const * vy, float * const * s, int nc);
+void ggml_rangekern_iq4_xs_q8_K(int n, const void * GGML_RESTRICT vx, size_t bx, int nr, const void * const * vy, float * const * s, int nc);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
