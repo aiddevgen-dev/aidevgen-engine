@@ -536,6 +536,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_ROLL:
         case GGML_OP_TIMESTEP_EMBEDDING:
         case GGML_OP_ADD_REL_POS:
+        case GGML_OP_MULTI_ADD:
             // the kernels take an F32 src0 only
             return src0->type == GGML_TYPE_F32;
         case GGML_OP_ADD_ID:

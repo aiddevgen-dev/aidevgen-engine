@@ -416,6 +416,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_FUSED_UP_GATE,
+        GGML_OP_MULTI_ADD,
 
         GGML_OP_UNARY,
 
@@ -1376,6 +1377,20 @@ extern "C" {
             struct ggml_tensor  * as_gate,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // aidevgenengine (piece multiadd): sum of n contiguous blocks per row, one op instead of n-1 ggml_add.
+    // ported from ik_llama.cpp ggml/include/ggml.h ggml_multi_add() (MIT), same call signature and meaning;
+    // changed: see ggml_multi_add() in ggml.c (src[0] is a 3d view covering every summed element).
+    //
+    // a      -> [ne0, n_rows] (f32, nb[0] == sizeof(float)), row r's n blocks of ne0 floats lie back to back
+    //           from the start of row r (so a->nb[1] >= n*ne0*sizeof(float)); a is usually a view of a
+    //           contiguous [ne0, n, n_rows] tensor t taken as ggml_view_2d(ctx, t, ne0, n_rows, t->nb[2], 0)
+    // result -> [ne0, n_rows] (f32, contiguous)
+    //   result[:,r] = ((a_r[0] + a_r[1]) + a_r[2]) + ... + a_r[n-1], a_r[j] = block j of row r (left to right)
+    GGML_API struct ggml_tensor * ggml_multi_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   n);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

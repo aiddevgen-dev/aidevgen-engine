@@ -1100,6 +1100,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "MOE_FUSED_UP_GATE",
+    "MULTI_ADD",
 
     "UNARY",
 
@@ -1121,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1218,6 +1219,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "silu(gate(as_gate,b,ids))*up(as_up,b,ids)",
+    "multi_add(x,n)",
 
     "unary(x)",
 
@@ -1239,7 +1241,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6921,6 +6923,43 @@ struct ggml_tensor * ggml_moe_fused_up_gate(
     result->src[1] = as_gate;
     result->src[2] = b;
     result->src[3] = ids;
+
+    return result;
+}
+
+// ggml_multi_add
+//
+// aidevgenengine (piece multiadd): ported from ik_llama.cpp ggml/src/ggml.c ggml_multi_add() ~:6835-6853 (MIT).
+// Same signature and meaning as ik's: a is [ne0, n_rows] and row r's n blocks of ne0 floats lie back to back
+// from the start of row r; the result row r is their sum. Changed:
+//  - src[0] is not a itself but a 3d view [ne0, n, n_rows] of it (strides ne0 floats / a->nb[1]). ik's kernel
+//    reads past the 2d view's own extent (blocks 1..n-1 of the last row are outside ggml_nbytes(a)); that is
+//    fine while every op stays on one backend, but here the op is CPU-only, so when a GPU backend produced a
+//    the scheduler copies src[0] to the CPU by ggml_nbytes(src[0]) and those trailing blocks would be missing.
+//    The 3d view's extent covers every element the kernel reads, and creating it checks (ggml_new_tensor_impl)
+//    that it stays inside a's base tensor.
+//  - the result is allocated contiguous F32 (ik: ggml_dup_tensor(a)); same shape.
+//  - n is stored in op_params[0] as in ik, but the kernel takes it from src[0]->ne[1].
+struct ggml_tensor * ggml_multi_add(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n) {
+    GGML_ASSERT(n >= 1);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->nb[0] == sizeof(float));
+    GGML_ASSERT(a->ne[2] == 1 && a->ne[3] == 1);
+    // the n blocks of a row must not overlap the next row
+    GGML_ASSERT(a->ne[1] <= 1 || a->nb[1] >= (size_t) n*a->ne[0]*sizeof(float));
+
+    struct ggml_tensor * blocks = ggml_view_3d(ctx, a, a->ne[0], n, a->ne[1],
+            a->ne[0]*sizeof(float), a->nb[1], 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[0], a->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, n);
+
+    result->op     = GGML_OP_MULTI_ADD;
+    result->src[0] = blocks;
 
     return result;
 }

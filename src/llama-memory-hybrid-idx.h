@@ -140,6 +140,10 @@ public:
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
+        // aidevgenengine multiadd: true when the cache rows live in host memory, i.e. the ops reading them run on
+        // the CPU backend (a CPU-only op such as ggml_multi_add then adds no backend split)
+        bool is_host() const;
+
     private:
         friend class llama_memory_hybrid_idx_context;
 

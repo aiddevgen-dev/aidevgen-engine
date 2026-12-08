@@ -2165,6 +2165,50 @@ static void ggml_compute_forward_moe_fused_up_gate(
     }
 }
 
+// ggml_compute_forward_multi_add (GGML_OP_MULTI_ADD, piece multiadd)
+//
+// aidevgenengine: ported from ik_llama.cpp ggml/src/ggml.c ggml_compute_forward_multi_add_f32() ~:14625-14662
+// (MIT). Changed: reads src[0] as the 3d view [ne0, n, n_rows] that ggml_multi_add() builds (any strides
+// nb[1]/nb[2]) instead of a 2d view plus implied block offsets j*ne0, and starts each output row from a copy
+// of block 0 instead of zero-fill + add: the result is then bit-identical to the chain it replaces,
+// cont(x_0) + x_1 + ... + x_{n-1} added left to right with one IEEE f32 rounding per add (with ik's 0 + x_0
+// first, a -0.0 in x_0 would become +0.0). Rows are split across threads like ik's kernel.
+static void ggml_compute_forward_multi_add(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src = dst->src[0];
+
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(src->ne[0] == dst->ne[0] && src->ne[2] == dst->ne[1]);
+    GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1 && src->ne[3] == 1);
+
+    const int64_t ne0   = dst->ne[0];
+    const int64_t n_add = src->ne[1];
+    const int64_t nr    = dst->ne[1];
+
+    GGML_ASSERT(n_add >= 1);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // rows per thread
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i1 = ir0; i1 < ir1; ++i1) {
+        float      * dst_ptr = (float *)      ((char *)       dst->data + i1*dst->nb[1]);
+        const char * src_row =                 (const char *) src->data + i1*src->nb[2];
+
+        memcpy(dst_ptr, src_row, ne0*sizeof(float));
+        for (int64_t j = 1; j < n_add; ++j) {
+            ggml_vec_add_f32((int) ne0, dst_ptr, dst_ptr, (const float *) (src_row + j*src->nb[1]));
+        }
+    }
+}
+
 /////////////////////////////////
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
@@ -2308,6 +2352,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
                 ggml_compute_forward_moe_fused_up_gate(params, tensor);
+            } break;
+        case GGML_OP_MULTI_ADD:
+            {
+                ggml_compute_forward_multi_add(params, tensor);
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -2727,6 +2775,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_MULTI_ADD:
             {
                 n_tasks = n_threads;
             } break;
