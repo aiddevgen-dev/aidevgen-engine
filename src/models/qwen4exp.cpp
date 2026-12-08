@@ -722,6 +722,32 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     return { qkv_mixed, z };
 }
 
+// aidevgenengine (piece fusedgate): read once and cached, see BRIEF.md rule 1. 0/unset (default) = today's
+// code path, byte-for-byte unchanged (ggml_sigmoid() then ggml_mul(), two graph nodes). 1 = replace both
+// qwen4exp sigmoid-output-gate sites (build_norm_gated's GDN gate, build_layer_attn's QSA/attention output
+// gate, below) with the single fused ggml_fused_mul_unary() node when eligible.
+static bool aidev_fused_gate_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_FUSED_GATE");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v == 1;
+}
+
+// aidevgenengine (piece fusedgate): true when layer il's compute is assigned to the CPU device, so the
+// fused node's CPU-only kernel (ggml_fused_mul_unary(), GGML_OP_FUSED_MUL_UNARY -- every GPU backend's
+// supports_op falls through to "unsupported") adds no backend split versus the two-node baseline. Unlike
+// the multiadd piece's kpool_access::is_host() (a persistent memory-context tensor whose ->buffer is
+// already set at graph-build time), the gate/value tensors at both call sites below are fresh activations
+// of this ubatch's graph, so there is no tensor buffer to check yet; model.dev_layer(il) is the same
+// pre-scheduling device query llama_context::resolve_fused_ops() uses for its own fused-op device probe
+// (llama-context.cpp), and is available at graph-build time regardless.
+static bool aidev_fused_gate_layer_is_cpu(const llama_model & model, int il) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    return dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         ggml_tensor * input,
         ggml_tensor * weights,
@@ -729,6 +755,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         int           layer) {
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
+
+    // aidevgenengine (AIDEV_FUSED_GATE, piece fusedgate): normalized and gate are always the same shape at
+    // this call site (both [head_v_dim, num_v_heads, n_seq_tokens, n_seqs], see build_layer_attn_linear),
+    // so ggml_fused_mul_unary()'s "same shape" requirement is always met here; the explicit checks below are
+    // defensive (future callers / a reused arch), not something this call site's own shapes can fail.
+    if (aidev_fused_gate_enabled() &&
+        aidev_fused_gate_layer_is_cpu(model, layer) &&
+        ggml_are_same_shape(gate, normalized) &&
+        gate->type == GGML_TYPE_F32 && normalized->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous_rows(gate) && ggml_is_contiguous_rows(normalized)) {
+        return ggml_fused_mul_unary(ctx0, gate, normalized, GGML_UNARY_OP_SIGMOID);
+    }
+
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
 
     return ggml_mul(ctx0, normalized, gated);
@@ -1115,10 +1154,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    cb(gate_sigmoid, "gate_sigmoid", il);
+    // aidevgenengine (AIDEV_FUSED_GATE, piece fusedgate): cur ([n_embd_head*n_head, n_tokens], the
+    // build_attn/build_attn_qsa output) and gate ([n_embd_head*n_head, n_tokens] after ggml_cont_2d above)
+    // are always the same shape at this call site, so ggml_fused_mul_unary() applies; see build_norm_gated
+    // above for why the checks are defensive rather than load-bearing for this call site's own shapes.
+    if (aidev_fused_gate_enabled() &&
+        aidev_fused_gate_layer_is_cpu(model, il) &&
+        ggml_are_same_shape(gate, cur) &&
+        gate->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous_rows(gate) && ggml_is_contiguous_rows(cur)) {
+        cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
+    } else {
+        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+        cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    }
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur);

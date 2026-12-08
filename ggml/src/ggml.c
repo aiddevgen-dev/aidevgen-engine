@@ -1101,6 +1101,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TOP_K_MASK",
     "MOE_FUSED_UP_GATE",
     "MULTI_ADD",
+    "FUSED_MUL_UNARY",
 
     "UNARY",
 
@@ -1122,7 +1123,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1220,6 +1221,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "silu(gate(as_gate,b,ids))*up(as_up,b,ids)",
     "multi_add(x,n)",
+    "unary_op(a)*b",
 
     "unary(x)",
 
@@ -1241,7 +1243,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6960,6 +6962,42 @@ struct ggml_tensor * ggml_multi_add(
 
     result->op     = GGML_OP_MULTI_ADD;
     result->src[0] = blocks;
+
+    return result;
+}
+
+// ggml_fused_mul_unary
+//
+// aidevgenengine (piece fusedgate): ported from ik_llama.cpp ggml/src/ggml.c ggml_fused_mul_unary_impl()
+// ~:7255-7303 (MIT). ik's constructor has two branches: (1) a and b the same shape -> dst = unary(a) * b
+// elementwise, for GGML_UNARY_OP_GELU/RELU/SILU/SIGMOID; (2) a->ne[0] == 1 (a is a per-row scalar gate) and
+// a broadcasts across b's row -> same formula, broadcasting a, for SILU/SIGMOID only. Changed: only branch
+// (1) is ported. qwen4exp's two sigmoid-gate call sites (build_norm_gated's GDN output gate, build_layer_attn's
+// QSA/attention output gate, src/models/qwen4exp.cpp) always pass a gate and a value/normalized tensor of the
+// *same* shape -- see the AIDEV_FUSED_GATE call sites there -- so branch (2) is simply not needed and is not
+// implemented, rather than carrying an untested code path. A caller with mismatched shapes must keep the
+// two-node ggml_<unary>() + ggml_mul() path (same requirement as any other shape qwen4exp never actually
+// produces at these two sites). Also: restricted to F32 (both operands and result) and to
+// GGML_UNARY_OP_SIGMOID -- see ggml_compute_forward_fused_mul_unary_f32() in ggml-cpu/ggml-cpu.c for why SILU
+// is not included (its production CPU kernel is an architecture-dispatched SIMD routine, not a single
+// scalar formula, so mirroring it bit-for-bit on every build target is out of scope for this piece).
+struct ggml_tensor * ggml_fused_mul_unary(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        enum ggml_unary_op    op) {
+    GGML_ASSERT(op == GGML_UNARY_OP_SIGMOID);
+    GGML_ASSERT(ggml_are_same_shape(a, b));
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(a) && ggml_is_contiguous_rows(b));
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) op);
+
+    result->op     = GGML_OP_FUSED_MUL_UNARY;
+    result->src[0] = a;
+    result->src[1] = b;
 
     return result;
 }
