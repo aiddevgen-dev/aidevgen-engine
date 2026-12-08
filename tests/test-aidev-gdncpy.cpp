@@ -64,14 +64,17 @@
 //     exercising the fast path at all (which would make every level look "identical" for the wrong
 //     reason). If dump0 and dump3 come out identical too, that is a red flag: say so, do not treat
 //     it as a second exactness win.
-// The stderr line from aidev_fused_gdn_log_once ("aidev: AIDEV_FUSED_GDN path ran
-// (replay_inputs_present=...)") is guarded by a single process-wide atomic (one-time per process,
-// not per call), so it only ever reports the FIRST case that reached the fast path in a given run
-// -- since main() runs the non-replay cases[] loop before the rs_replay matrix, a nonzero level
-// should print exactly one line with replay_inputs_present=no, not a count that distinguishes the
-// two loops. It is still useful as a basic "did the fast path engage at all" check (absent at level
-// 0, present at 1/2/3); whether the REPLAY matrix specifically engaged the fast path is confirmed
-// by the dump bytes (the cmp results), not by this line.
+// The stderr lines from aidev_fused_gdn_log_once ("aidev: AIDEV_FUSED_GDN path ran
+// (replay_inputs_present=..., kernel=...)") are each guarded by their OWN process-wide atomic, one
+// per replay_inputs_present value (round 7 fix #3 -- an earlier single-guard version could only
+// ever report the first call site hit across the whole process, which could never actually prove a
+// REPLAY call reached the fast path, since the non-replay cases[] loop always runs first in
+// main()). So a single run can now print up to two lines, and they are a precise per-level check,
+// not just "did it engage at all": level 0 -> neither line; level 1 or 2 -> both lines, every one
+// with kernel=exact; level 3 -> both lines, every one with kernel=approx. Any other combination
+// (e.g. a level-1 run missing the replay_inputs_present=yes line, or showing kernel=approx) means
+// this proof-of-execution check itself failed and the cmp results below should not be trusted
+// without investigating why first.
 
 #include "ggml.h"
 #include "ggml-cpu.h"

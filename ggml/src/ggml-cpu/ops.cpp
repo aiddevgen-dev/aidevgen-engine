@@ -11428,20 +11428,31 @@ static int aidev_fused_gdn_enabled() {
     return v;
 }
 
-// aidevgenengine: proof-of-execution logging (round 7). One-time stderr line, fired the first time
-// a fused AVX2 kernel (ggml_compute_forward_gated_delta_net_exact_token or, at the validation-only
-// level 3, _fast_token below) actually runs for a token, i.e. use_fast_gdn was true at the call
-// site. replay_inputs_present reports whether this call
-// had rs_replay pending-token inputs (src_pk != NULL) -- in production MTP decode always sets
-// rs_replay, so src_pk is non-NULL on every GATED_DELTA_NET call; this line is the proof of that.
-// Guarded by a static std::atomic<int> with a relaxed exchange: one predictable branch per token
-// after the first hit.
-static std::atomic<int> g_aidev_fused_gdn_logged{0};
+// aidevgenengine: proof-of-execution logging (round 7, k1exact: split into two independent
+// guards). One-time-per-replay-state stderr line, fired the first time a fused AVX2 kernel
+// (ggml_compute_forward_gated_delta_net_exact_token, or at the validation-only level 3 _fast_token
+// below) actually runs for a token, i.e. use_fast_gdn was true at the call site.
+// replay_inputs_present reports whether this call had rs_replay pending-token inputs (src_pk !=
+// NULL) -- in production MTP decode always sets rs_replay, so src_pk is non-NULL on every
+// GATED_DELTA_NET call; this line is the proof of that. "kernel" reports which of the two kernels
+// actually ran.
+//
+// aidevgenengine (k1exact, round 7 fix #3): the original version of this guard was a SINGLE
+// atomic for the whole process, so it only ever printed the first call site hit at all -- since
+// main()'s non-replay cases[] loop (and, in production, ordinary non-replay decode/prefill) always
+// reaches this before any replay call, a single-guard process could never actually prove a REPLAY
+// call used the fast path; it could only prove *some* call did. Two independent guards, one per
+// replay_inputs_present value, let a process print up to two lines (one per state) instead of one
+// total, so a test (or a production log) can see separately whether the non-replay case and the
+// replay case each used the fast path, and which kernel.
+static std::atomic<int> g_aidev_fused_gdn_logged_no{0};
+static std::atomic<int> g_aidev_fused_gdn_logged_yes{0};
 
-static void aidev_fused_gdn_log_once(bool replay_inputs_present) {
-    if (g_aidev_fused_gdn_logged.exchange(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "aidev: AIDEV_FUSED_GDN path ran (replay_inputs_present=%s)\n",
-                replay_inputs_present ? "yes" : "no");
+static void aidev_fused_gdn_log_once(bool replay_inputs_present, bool used_exact) {
+    std::atomic<int> & guard = replay_inputs_present ? g_aidev_fused_gdn_logged_yes : g_aidev_fused_gdn_logged_no;
+    if (guard.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_FUSED_GDN path ran (replay_inputs_present=%s, kernel=%s)\n",
+                replay_inputs_present ? "yes" : "no", used_exact ? "exact" : "approx");
     }
 }
 
@@ -11934,7 +11945,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
 #if defined(__AVX2__) && defined(__FMA__)
             if (use_fast_gdn) {
-                aidev_fused_gdn_log_once(src_pk != nullptr);
+                aidev_fused_gdn_log_once(src_pk != nullptr, aidev_gdn_use_exact);
                 const float decay = expf(g_d[0]);
                 // aidevgenengine (k1exact): use_fast_gdn already decided which kernel is eligible
                 // (see its comment) -- aidev_gdn_use_exact (levels 1/2, shape fits) always picks the
