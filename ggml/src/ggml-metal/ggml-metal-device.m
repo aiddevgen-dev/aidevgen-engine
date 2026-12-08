@@ -1926,7 +1926,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+            // aidevgenengine (gpuaudit, AIDEV_DELTANET_F16): the Metal kernel
+            // (kernels/gated_delta_net.metal) hardcodes the persisted state (src[5]) as
+            // `device const float *`, the same way the CUDA kernel did before its dtype guard
+            // (ggml-cuda.cu supports_op). Require F32 here too so a qwen4exp layer with the
+            // flag's F16 state falls back to CPU instead of this kernel reading F16 bytes as F32.
+            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0 &&
+                op->src[5]->type == GGML_TYPE_F32;
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:

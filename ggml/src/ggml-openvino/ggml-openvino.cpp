@@ -2271,19 +2271,31 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         //     return true;
         // }
         const char * reason = nullptr;
-        // a VIEW of the PERMUTE (v with padded heads) is still a permuted v
-        const ggml_tensor * v_src = op->src[2]->op == GGML_OP_VIEW ? op->src[2]->src[0] : op->src[2];
-        if (v_src->op == GGML_OP_PERMUTE) {
-            reason = "GATED_DELTA_NET with PERMUTE src2 is not supported";
+        // aidevgenengine (gpuaudit, AIDEV_DELTANET_F16): ggml_gated_delta_net_impl's state assert
+        // admits F16 for the persisted recurrent state (src[5], qwen4exp-only, see piece/deltaf16),
+        // matching the CUDA kernel's state-only guard in ggml-cuda.cu's supports_op. The translator
+        // below (translate_gated_delta_net.cpp) builds the graph assuming an F32 state like
+        // q/k/v/g/beta; the generic per-source type check above (supported_types) allows F16 for
+        // other reasons (e.g. KV caches) and would not catch this on its own, so reject F16 state
+        // explicitly here too.
+        if (op->src[5]->type != GGML_TYPE_F32) {
+            reason = "GATED_DELTA_NET with a non-F32 state is not supported";
         }
-        else if (op->src[3]->ne[0] != 1 && (op->op_params[0] > 1 || ggml_openvino_gdn_native_state_enabled()) &&
-                 !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
-            reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
-                     "snapshots or the native state layout";
-        }
-        else if (op->op_params[0] > 1) {
-            if (ggml_openvino_is_static()) {
-                reason = "GATED_DELTA_NET snapshots require dynamic execution";
+        if (reason == nullptr) {
+            // a VIEW of the PERMUTE (v with padded heads) is still a permuted v
+            const ggml_tensor * v_src = op->src[2]->op == GGML_OP_VIEW ? op->src[2]->src[0] : op->src[2];
+            if (v_src->op == GGML_OP_PERMUTE) {
+                reason = "GATED_DELTA_NET with PERMUTE src2 is not supported";
+            }
+            else if (op->src[3]->ne[0] != 1 && (op->op_params[0] > 1 || ggml_openvino_gdn_native_state_enabled()) &&
+                     !ov::frontend::ggml::op::gdn_per_key_gate_supported()) {
+                reason = "GATED_DELTA_NET with a per-key gate needs an OpenVINO GatedDeltaNet with a rank-4 gate for state "
+                         "snapshots or the native state layout";
+            }
+            else if (op->op_params[0] > 1) {
+                if (ggml_openvino_is_static()) {
+                    reason = "GATED_DELTA_NET snapshots require dynamic execution";
+                }
             }
         }
         if (reason != nullptr) {
