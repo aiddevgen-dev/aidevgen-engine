@@ -2089,7 +2089,6 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
-<<<<<<< HEAD
     // AIDEV_EXPERT_CHUNK (see the comment above ggml_aidev_expert_chunk_enabled()): which
     // experts the tiled path already fully handled, needed below to size/walk the global
     // queue without calling ggml_compute_forward_mul_mat_id_tiled() a second time (it would
@@ -2102,11 +2101,9 @@ static void ggml_compute_forward_mul_mat_id(
     enum { AIDEV_EXPERT_CHUNK_MAX_AS = 1024 };
     const int aidev_expert_chunk = ggml_aidev_expert_chunk_enabled() && n_as <= AIDEV_EXPERT_CHUNK_MAX_AS;
     bool tiled_done[AIDEV_EXPERT_CHUNK_MAX_AS];
-=======
     // aidevgenengine (piece rangekern): NULL unless AIDEV_RANGEKERN=1 and the type has a per-range kernel
     ggml_rangekern_t const rk = ggml_aidev_rangekern_get(params, type);
     GGML_UNUSED(rk);
->>>>>>> piece/rangekern
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
