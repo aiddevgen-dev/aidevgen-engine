@@ -11566,6 +11566,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // per-seq stride in elements of src_state's own type (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / state_type_size;
 
+    // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): op_params[3] is set to 1 only on the on-stack
+    // tensor copy ggml_cpu_try_fuse_ops() builds (ggml-cpu.c) when its matcher
+    // (ggml_aidev_gdn_find_state_cpy) proved, for this exact node, that the following graph node is
+    // a ggml_cpy draining this op's state tail into the very same memory src_state already points
+    // at. It is never set on a real graph tensor, so unset/0 (today's behaviour: write the new
+    // state into this op's own output tensor, then a separate cpy node copies it to the cache) is
+    // the only possibility unless that matcher already ran and matched -- "exact by default, off by
+    // default" per BRIEF.md rule 1, enforced per-node rather than just per-process.
+    const bool aidev_state_direct = ggml_get_op_params_i32(dst, 3) != 0;
+    GGML_ASSERT(!aidev_state_direct || (!state_is_f16 && K == 1));
+
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
     const ggml_tensor * src_pv    = dst->src[7];
@@ -11573,6 +11584,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * src_n_rep = dst->src[9];
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+    GGML_ASSERT(!aidev_state_direct || !keep);
 
     // aidevgenengine (K1): eligibility for the fused AVX2 path (AIDEV_FUSED_GDN=1). qwen4exp only
     // ever uses the single-scalar-gate branch (!kda, src_g->ne[0] == 1), so that is all this ports;
@@ -11620,19 +11632,35 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
 
-        // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
-        // For K>1, work in scratch and copy out per-token when the slot is in range.
-        float * s_out = (K > 1 || keep)
-            ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
-
-        // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const char * s_in = state_in_base + (iv3 * state_seq_stride + iv1 * S_v * S_v) * state_type_size;
-        if (state_is_f16) {
-            ggml_fp16_to_fp32_row((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+
+        // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
+        // For K>1, work in scratch and copy out per-token when the slot is in range.
+        float * s_out;
+        if (aidev_state_direct) {
+            // aidevgenengine (gdncpy): the fused cpy's destination is byte-identical to s_in (that
+            // is exactly what ggml_aidev_gdn_find_state_cpy() in ggml-cpu.c proved before setting
+            // the op_params[3] flag that got us here) -- operate on the cache cell directly, in
+            // place, for the whole token loop below, and skip the copy-in that follows: it would
+            // only copy this memory onto itself. This also means nothing is ever written to
+            // state_out_base for this (head, seq): nothing reads it once the cpy node that used to
+            // be its only reader is skipped by the caller.
+            s_out = (float *) (void *) s_in;
+        } else if (K > 1 || keep) {
+            s_out = state_work;
         } else {
-            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+            s_out = state_out_base + (iv3 * H + iv1) * S_v * S_v;
+        }
+
+        // copy input state into the working buffer and operate in-place (skipped when
+        // aidev_state_direct: s_out and s_in are already the same memory, see above)
+        if (!aidev_state_direct) {
+            if (state_is_f16) {
+                ggml_fp16_to_fp32_row((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+            } else {
+                memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+            }
         }
 
         if (src_pk) {
