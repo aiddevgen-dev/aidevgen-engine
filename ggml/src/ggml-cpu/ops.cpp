@@ -11774,6 +11774,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // same as level 2. Shapes the exact kernel does not cover (S_v % 8 == 0 but not % 32) still fall
     // back to the approximate kernel under the k1guard restriction above (or to the scalar path
     // entirely at level 1 under replay).
+    //
+    // Level 3 is a validation-only escape hatch, never a production setting: it forces the OLD
+    // approximate kernel under replay even for shapes the exact kernel covers (see the dispatch
+    // below), so a test can diff "scalar vs level-3" against "scalar vs level-1/2" and confirm the
+    // comparison methodology itself still detects a real difference -- without it, level 2 would
+    // use the now-exact kernel for S_v=128 same as level 1, and a test that expected level 2 to
+    // still differ from scalar (the pre-k1exact behavior) would wrongly look broken instead of
+    // showing the fix working.
 #if defined(__AVX2__) && defined(__FMA__)
     const int  aidev_gdn_level       = aidev_fused_gdn_enabled();
     const bool aidev_gdn_exact_shape = S_v % GGML_F32_STEP == 0; // see ggml_compute_forward_gated_delta_net_exact_token
@@ -11936,8 +11944,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 // back to the approximate kernel (ggml_compute_forward_gated_delta_net_fast_token,
                 // its derivation comment above it, same delta[j]/attn_data[j] formulas as the
                 // scalar branch below, computed from one read of the old state instead of two --
-                // only float-tolerance-close to it, not bit-for-bit).
-                if (aidev_gdn_exact_shape) {
+                // only float-tolerance-close to it, not bit-for-bit). Level 3 (validation-only, see
+                // the comment above use_fast_gdn) forces this approximate kernel even for a shape
+                // the exact one covers.
+                if (aidev_gdn_exact_shape && aidev_gdn_level != 3) {
                     ggml_compute_forward_gated_delta_net_exact_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
                 } else {
                     ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
