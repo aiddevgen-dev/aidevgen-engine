@@ -4367,14 +4367,22 @@ static int ggml_cpu_try_fuse_ops(
     // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): GATED_DELTA_NET + its state-cpy -> write the
     // state straight into the cache and skip the cpy node. See ggml_aidev_gdn_find_state_cpy() above
     // for the matcher and ggml_compute_forward_gated_delta_net_one_chunk() (ops.cpp) for the kernel
-    // side (gated behind the op_params[3] flag set only on the on-stack `fused` copy below).
+    // side (gated behind the op_params[3] field, set only on the on-stack `fused` copy below to the
+    // number of nodes skipped -- see the proof lines in ggml_compute_forward_gated_delta_net_one_chunk()).
     if (node->op == GGML_OP_GATED_DELTA_NET && aidev_gdn_state_direct_enabled()) {
-        const int j = ggml_aidev_gdn_find_state_cpy(cgraph, node_n);
-        if (j >= 0) {
+        // ggml_aidev_gdn_find_state_cpy() returns the DISTANCE from node_n to the cpy node (the
+        // number of nodes to skip), not an index -- see its own `return j - node_idx;` above. The
+        // caller must use that value as-is: subtracting node_n a second time (the bug this fixes)
+        // turned any GDN node past index 0 into a negative "not fused" result, so the fused kernel
+        // ran AND the normal (unfused) kernel + cpy ran again on the state the fused pass already
+        // advanced in place -- with no barrier between the two passes, a thread race on top of it.
+        const int n_skip = ggml_aidev_gdn_find_state_cpy(cgraph, node_n);
+        if (n_skip >= 1) {
+            GGML_ASSERT(cgraph->nodes[node_n + n_skip]->op == GGML_OP_CPY);
             struct ggml_tensor fused = *node;
-            ggml_set_op_params_i32(&fused, 3, 1);
+            ggml_set_op_params_i32(&fused, 3, n_skip);
             ggml_compute_forward_gated_delta_net(params, &fused);
-            return j - node_n;
+            return n_skip;
         }
     }
 
