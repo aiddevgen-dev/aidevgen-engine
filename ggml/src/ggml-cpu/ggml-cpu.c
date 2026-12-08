@@ -4624,6 +4624,10 @@ static int ggml_aidev_skip_empty_enabled(void) {
     if (v < 0) {
         const char * e = getenv("AIDEV_SKIP_EMPTY");
         v = (e && atoi(e)) ? 1 : 0;
+    }
+    return v;
+}
+
 // ============================================================================================
 // aidevgenengine: AIDEV_LEDGER -- minimal per-step ledger (round 9, item 4.1). Independent of
 // AIDEV_OP_TIME above (works whether AIDEV_OP_TIME is on or off): that mechanism buckets cumulative
