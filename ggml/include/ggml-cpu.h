@@ -69,6 +69,23 @@ extern "C" {
                     struct ggml_threadpool * threadpool /* = NULL */ );
     GGML_BACKEND_API enum ggml_status  ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
 
+    // aidevgenengine (round 9, AIDEV_LEDGER item 4.1): minimal per-step ledger exports. All three are
+    // diagnostic-only, no side effects on tensor data or control flow; see ggml-cpu.c for the full
+    // design comment next to their definitions.
+    //
+    // ggml_aidev_get_n_tasks: thin passthrough to the internal (static-linkage) ggml_get_n_tasks(), so
+    // callers outside this backend (e.g. the startup node census in src/llama-context.cpp) can
+    // classify a node as single-thread (n_tasks==1) vs multi-thread. Safe on a reserved-but-never-
+    // executed graph (reads only tensor shape/op_params, never data).
+    GGML_BACKEND_API int ggml_aidev_get_n_tasks(struct ggml_tensor * node, int n_threads);
+
+    // Cumulative wall-clock microseconds / graph-compute count the AIDEV_LEDGER instrumentation has
+    // observed since process start (0 if AIDEV_LEDGER is unset/0, i.e. the instrumentation never ran).
+    // Used by tools/server's own ledger summary to reconcile "mean step wall" against "graph-compute
+    // wall + other" at exit (round9_plan.md §5).
+    GGML_BACKEND_API int64_t  ggml_aidev_ledger_graph_wall_us(void);
+    GGML_BACKEND_API uint64_t ggml_aidev_ledger_graph_computes(void);
+
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
     GGML_BACKEND_API enum ggml_status  ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads);

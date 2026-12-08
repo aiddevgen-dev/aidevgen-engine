@@ -3608,6 +3608,17 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     return n_tasks;
 }
 
+// aidevgenengine (round 9, AIDEV_LEDGER item 4.1 / node census): thin exported passthrough so callers
+// outside this backend (src/llama-context.cpp's one-time startup node census on the reserved tg graph)
+// can classify a node as single-thread (n_tasks==1) vs multi-thread without duplicating the big per-op
+// switch above, which has static (file-internal) linkage. Not gated by AIDEV_LEDGER itself -- it is a
+// pure query function with no side effects and no behaviour of its own to turn off; the caller decides
+// whether to call it. Safe to call on a reserved-but-never-executed graph: every case in the switch
+// above reads only tensor shape (ne/nb) or op_params, never tensor data.
+int ggml_aidev_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+    return ggml_get_n_tasks(node, n_threads);
+}
+
 static thread_ret_t ggml_graph_compute_secondary_thread(void* data);
 
 #if defined(_WIN32)
@@ -4613,6 +4624,52 @@ static int ggml_aidev_skip_empty_enabled(void) {
     if (v < 0) {
         const char * e = getenv("AIDEV_SKIP_EMPTY");
         v = (e && atoi(e)) ? 1 : 0;
+// ============================================================================================
+// aidevgenengine: AIDEV_LEDGER -- minimal per-step ledger (round 9, item 4.1). Independent of
+// AIDEV_OP_TIME above (works whether AIDEV_OP_TIME is on or off): that mechanism buckets cumulative
+// time by (op, type) from thread 0's point of view only; this one answers three different questions
+// per graph compute -- wall time, how many real nodes actually ran, and how many full-team barriers
+// were crossed -- and, at level 2, every thread's own time spent waiting inside the barrier (thread
+// 0's "compute+barrier" view can't tell "I was fast and everyone else was slow" apart from "I was
+// slow myself").
+//
+// Flag gate: AIDEV_LEDGER unset/0 = off, byte-identical -- one cached, untaken `&&` per node, same
+// cost class as AIDEV_OP_TIME's own gate (comment block above). ggml_barrier() itself always runs the
+// same unconditional calls either way; nothing here changes control flow or any tensor value, only
+// stderr output and a few extra clock reads/counters when explicitly enabled.
+//
+// Levels (cumulative -- each includes everything the level below it does):
+//   0 (unset)  off.
+//   1          per-graph-compute wall time (thread 0 only, 2 extra ggml_time_us() calls bounding the
+//              whole node loop), real-node count and full-team-barrier count (both thread-0-only
+//              counters, incremented at the same two call sites AIDEV_OP_TIME already hooks). "Real
+//              nodes" counts every non-empty/COMPUTE-flagged node, including ones a host node fused
+//              away (ggml_cpu_try_fuse_ops); "barriers" counts literal ggml_barrier() invocations
+//              (fused-away nodes share their host's single barrier, and the graph's final barrier is
+//              always exactly one more call), so real_nodes >= barriers and the gap is roughly how
+//              much fusion saved. Accumulated into a running summary, printed once at atexit().
+//   2          adds per-thread barrier-WAIT time: every thread (not just ith==0) times its own entry
+//              into/return from both ggml_barrier() call sites (the in-loop one and the graph's
+//              final, unconditional one) into a flat, cache-line-padded per-thread accumulator (reset
+//              by each thread itself at the top of this function -- single-writer per slot, same
+//              safety rule as AIDEV_OP_TIME's table). Once the final barrier returns, thread 0 reduces
+//              all threads' totals for *this* graph compute to (mean, max) and folds that into the
+//              running summary. Roughly 8x the clock-read volume of level 1 (2 extra ggml_time_us()
+//              calls per thread per real node, not just thread 0's) -- opt-in only, never run during a
+//              timed A/B cycle (round9_plan.md §4).
+//   3          also prints one line immediately after each graph compute, in addition to the running
+//              summary -- "the optional per-step line" for interactive/one-off inspection.
+// ============================================================================================
+
+struct ggml_aidev_ledger_thread_wait {
+    GGML_CACHE_ALIGN int64_t wait_us;
+};
+
+static int ggml_aidev_ledger_level(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_LEDGER");
+        v = e ? atoi(e) : 0;
     }
     return v;
 }
@@ -4630,6 +4687,69 @@ static void ggml_aidev_skip_empty_log_once(int skipped) {
     if (atomic_exchange_explicit(&ggml_aidev_skip_empty_logged, 1, memory_order_relaxed) == 0) {
         fprintf(stderr, "aidev: AIDEV_SKIP_EMPTY path ran (skipped=%d)\n", skipped);
     }
+}
+
+// level >= 2 only: this graph compute's running per-thread wait time, reset by each thread itself
+// (its own slot, single-writer) at the top of ggml_graph_compute_thread(). Cache-line padded (one
+// struct per array slot) so N threads timing their own waits never false-share a line.
+static struct ggml_aidev_ledger_thread_wait g_aidev_ledger_wait[GGML_MAX_N_THREADS];
+
+// cumulative running summary across every graph compute since process start (thread 0 only writes
+// these, after the final barrier of each graph compute -- same single-writer invariant as
+// AIDEV_OP_TIME's table).
+static uint64_t g_aidev_ledger_graph_computes     = 0;
+static int64_t  g_aidev_ledger_wall_us_total       = 0; // sum of per-graph-compute wall time
+static uint64_t g_aidev_ledger_real_nodes_total    = 0;
+static uint64_t g_aidev_ledger_barriers_total      = 0;
+static double   g_aidev_ledger_wait_mean_sum_us    = 0.0; // sum over graphs of that graph's cross-thread mean wait
+static double   g_aidev_ledger_wait_max_sum_us     = 0.0; // sum over graphs of that graph's cross-thread max wait
+static int64_t  g_aidev_ledger_wait_max_overall_us = 0;
+
+static void ggml_aidev_ledger_print(const char * reason) {
+    if (g_aidev_ledger_graph_computes == 0) {
+        return;
+    }
+    const double n = (double) g_aidev_ledger_graph_computes;
+    fprintf(stderr,
+            "[ledger] ===== AIDEV_LEDGER summary (%s): graph_computes=%" PRIu64
+            " wall_total_ms=%.3f wall_mean_us=%.1f real_nodes_total=%" PRIu64 " real_nodes_mean=%.1f"
+            " barriers_total=%" PRIu64 " barriers_mean=%.2f\n",
+            reason, g_aidev_ledger_graph_computes, g_aidev_ledger_wall_us_total / 1000.0,
+            g_aidev_ledger_wall_us_total / n, g_aidev_ledger_real_nodes_total,
+            g_aidev_ledger_real_nodes_total / n, g_aidev_ledger_barriers_total,
+            g_aidev_ledger_barriers_total / n);
+    if (ggml_aidev_ledger_level() >= 2) {
+        fprintf(stderr,
+                "[ledger] barrier_wait: mean_of_per_graph_mean_us=%.2f mean_of_per_graph_max_us=%.2f"
+                " overall_max_us=%" PRId64 "\n",
+                g_aidev_ledger_wait_mean_sum_us / n, g_aidev_ledger_wait_max_sum_us / n,
+                g_aidev_ledger_wait_max_overall_us);
+    }
+    fflush(stderr);
+}
+
+static void ggml_aidev_ledger_atexit(void) {
+    ggml_aidev_ledger_print("atexit");
+}
+
+static void ggml_aidev_ledger_ensure_atexit(void) {
+    static int registered = 0;
+    if (!registered) {
+        registered = 1;
+        atexit(ggml_aidev_ledger_atexit);
+    }
+}
+
+// aidevgenengine: exported so tools/server's own ledger (item 4.1 #2/#5, server-context.cpp) can
+// reconcile its per-speculative-step wall-clock sum against "how much of that was actually spent
+// inside ggml graph computes" without the two subsystems sharing any other state. Both return 0 if
+// AIDEV_LEDGER is unset/0 (the instrumentation never ran).
+int64_t ggml_aidev_ledger_graph_wall_us(void) {
+    return g_aidev_ledger_wall_us_total;
+}
+
+uint64_t ggml_aidev_ledger_graph_computes(void) {
+    return g_aidev_ledger_graph_computes;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -4676,6 +4796,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // per-graph-compute tally, used only for the one-time proof line below.
     const int aidev_skip_empty = ggml_aidev_skip_empty_enabled();
     int                    aidev_skip_empty_count = 0;
+    // aidevgenengine: AIDEV_LEDGER -- cached once per thread per graph compute; see the block of
+    // helpers above for the full design. Independent of aidev_op_time (both can be on, off, or mixed).
+    const int aidev_ledger = ggml_aidev_ledger_level();
+    int64_t  aidev_ledger_wall_t0    = 0; // thread 0 only: this graph compute's start time
+    uint64_t aidev_ledger_real_nodes = 0; // thread 0 only: real (non-empty/COMPUTE) nodes seen so far
+    uint64_t aidev_ledger_barriers   = 0; // thread 0 only: full-team barriers crossed so far
+    int64_t  aidev_ledger_bwait_t0   = 0; // every thread: start time of the barrier it is about to enter
+
+    if (aidev_ledger >= 1 && state->ith == 0) {
+        ggml_aidev_ledger_ensure_atexit();
+        aidev_ledger_wall_t0 = ggml_time_us();
+    }
+    if (aidev_ledger >= 2) {
+        // reset this thread's own slot (single-writer, see the struct's comment above)
+        g_aidev_ledger_wait[state->ith].wait_us = 0;
+    }
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -4713,6 +4849,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_compute_forward(&params, node);
         }
 
+        if (aidev_ledger >= 1 && state->ith == 0) {
+            // count every real node, including ones fused into this host dispatch (n_fused of them,
+            // on top of the host node itself)
+            aidev_ledger_real_nodes += (uint64_t) (n_fused > 0 ? n_fused + 1 : 1);
+        }
+
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
@@ -4720,7 +4862,21 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
+            // aidevgenengine: AIDEV_LEDGER (level >= 2) -- time THIS thread's own entry into/return
+            // from the barrier, regardless of whether it was thread 0; see the per-thread accumulator
+            // comment above.
+            if (aidev_ledger >= 2) {
+                aidev_ledger_bwait_t0 = ggml_time_us();
+            }
+
             ggml_barrier(state->threadpool);
+
+            if (aidev_ledger >= 2) {
+                g_aidev_ledger_wait[state->ith].wait_us += ggml_time_us() - aidev_ledger_bwait_t0;
+            }
+            if (aidev_ledger >= 1 && state->ith == 0) {
+                aidev_ledger_barriers++;
+            }
 
             // aidevgenengine: AIDEV_OP_TIME -- the barrier above guarantees every thread has finished
             // `node`'s compute, so timing thread 0's own compute+barrier approximates this node's real
@@ -4749,7 +4905,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    if (aidev_ledger >= 2) {
+        aidev_ledger_bwait_t0 = ggml_time_us();
+    }
+
     ggml_barrier(state->threadpool);
+
+    if (aidev_ledger >= 2) {
+        g_aidev_ledger_wait[state->ith].wait_us += ggml_time_us() - aidev_ledger_bwait_t0;
+    }
 
     if (aidev_op_time && state->ith == 0) {
         if (aidev_last_node_timing) {
@@ -4759,6 +4923,58 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const int every_n = ggml_aidev_op_time_every_n();
         if (every_n > 0 && (g_aidev_op_time_graph_computes % every_n) == 0) {
             ggml_aidev_op_time_print("periodic");
+        }
+    }
+
+    // aidevgenengine: AIDEV_LEDGER -- fold this graph compute's stats into the running summary. Every
+    // thread has returned from the barrier immediately above (an OpenMP barrier, or the full seq-cst
+    // fence of the non-OpenMP spin path), so thread 0 can safely read every thread's wait accumulator.
+    if (aidev_ledger >= 1 && state->ith == 0) {
+        aidev_ledger_barriers++; // the final, unconditional barrier immediately above (always exactly one)
+
+        double  wait_mean = 0.0;
+        int64_t wait_max  = 0;
+        if (aidev_ledger >= 2) {
+            const int nth = params.nth > 0 ? params.nth : 1;
+            int64_t wait_sum = 0;
+            for (int t = 0; t < nth; t++) {
+                const int64_t w = g_aidev_ledger_wait[t].wait_us;
+                wait_sum += w;
+                if (w > wait_max) {
+                    wait_max = w;
+                }
+            }
+            wait_mean = (double) wait_sum / nth;
+        }
+
+        const int64_t wall_us = ggml_time_us() - aidev_ledger_wall_t0;
+
+        g_aidev_ledger_graph_computes++;
+        g_aidev_ledger_wall_us_total    += wall_us;
+        g_aidev_ledger_real_nodes_total += aidev_ledger_real_nodes;
+        g_aidev_ledger_barriers_total   += aidev_ledger_barriers;
+        if (aidev_ledger >= 2) {
+            g_aidev_ledger_wait_mean_sum_us += wait_mean;
+            g_aidev_ledger_wait_max_sum_us  += (double) wait_max;
+            if (wait_max > g_aidev_ledger_wait_max_overall_us) {
+                g_aidev_ledger_wait_max_overall_us = wait_max;
+            }
+        }
+
+        if (aidev_ledger >= 3) {
+            if (aidev_ledger >= 2) {
+                fprintf(stderr,
+                        "[ledger] step: graph_compute=%" PRIu64 " wall_us=%" PRId64 " real_nodes=%" PRIu64
+                        " barriers=%" PRIu64 " barrier_wait_mean_us=%.1f barrier_wait_max_us=%" PRId64 "\n",
+                        g_aidev_ledger_graph_computes, wall_us, aidev_ledger_real_nodes, aidev_ledger_barriers,
+                        wait_mean, wait_max);
+            } else {
+                fprintf(stderr,
+                        "[ledger] step: graph_compute=%" PRIu64 " wall_us=%" PRId64 " real_nodes=%" PRIu64
+                        " barriers=%" PRIu64 "\n",
+                        g_aidev_ledger_graph_computes, wall_us, aidev_ledger_real_nodes, aidev_ledger_barriers);
+            }
+            fflush(stderr);
         }
     }
 
