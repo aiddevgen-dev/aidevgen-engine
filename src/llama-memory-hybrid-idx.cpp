@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -15,6 +16,37 @@
 //
 // llama_memory_hybrid_idx
 //
+
+// aidevgenengine idxcache: qwen4exp caches its raw indexer keys and its pooled keys in two tensors of the indexer
+// cache, K (raw, one row per cell) and V (pooled, one row per cell), instead of one [raw | pooled] K row, so the
+// raw-key write is a plain set_rows of the projection, with no zero half to fill and concat every token in every
+// QSA layer. The pooled half that the merged row zeroed is dead: a cell's pooled slot is read only once the pool it
+// represents is complete, and the ubatch that completes or touches a pool re-pools it and scatters the result over
+// that slot before the gather (kpool_build_state); the padded pools read a dummy row under a -inf mask.
+// Same values, same type (V takes type_k), same rows; glm5-next (key | gate | pooled) and kimi-k31 keep the merged
+// K-only layout. AIDEV_IDXCACHE_MERGED=1 restores the merged layout for qwen4exp too (read once).
+// The layout is modelled on ik_llama.cpp src/llama.cpp:1707-1718 (MIT), which keeps qwen4exp's raw keys (kr_l) and
+// pooled keys (kp_l) in separate tensors; changed: here both are the K and V of the existing indexer llama_kv_cache,
+// so allocation, clearing, stream copies, state save/load and the meta-backend split stay the generic code paths.
+static bool aidev_idxcache_merged() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_IDXCACHE_MERGED");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v == 1;
+}
+
+// type_k must quantize an indexer_head_size row in whole blocks (true for every cache type the CLI accepts, blocks
+// of at most 32): then the split rows are byte for byte the two halves of the merged row, no block spans the two.
+// A wider-block type passed through the API keeps the merged row, which is the only layout it can be stored in.
+static bool llama_memory_hybrid_idx_pooled_sep(const llama_model & model, ggml_type type_k) {
+    return model.arch == LLM_ARCH_QWEN4EXP &&
+           model.hparams.indexer_kpool > 0 &&
+           model.hparams.indexer_kpool_row == 2 && // raw key | pooled key
+           model.hparams.indexer_head_size % ggml_blck_size(type_k) == 0 &&
+           !aidev_idxcache_merged();
+}
 
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
@@ -51,22 +83,48 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
-        // a k-pool indexer caches its per-token rows and the pooled key side by side
-        // (glm5-next: key | gate | pooled, qwen4exp: key | pooled)
-        hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
+
+        ggml_type type_v_idx  = type_v;
+        bool      v_trans_idx = v_trans;
+
+        const bool pooled_sep = llama_memory_hybrid_idx_pooled_sep(model, type_k);
+        if (pooled_sep) {
+            // aidevgenengine idxcache: K holds the raw key, V the pooled key, each indexer_head_size wide
+            const uint32_t idx_dim = model.hparams.indexer_head_size;
+            hparams_idx.n_embd_head_k_full = idx_dim;
+            hparams_idx.n_embd_head_k_swa  = idx_dim;
+            hparams_idx.n_embd_head_v_full = idx_dim;
+            hparams_idx.n_embd_head_v_swa  = idx_dim;
+
+            // a real V tensor this time, so not the MLA trick below
+            hparams_idx.n_embd_head_k_mla_impl = 0;
+            hparams_idx.n_embd_head_v_mla_impl = 0;
+
+            // the pooled keys keep the type they had as the K row's second half, and stay plain rows for
+            // get_rows/set_rows: never the transposed V layout
+            type_v_idx  = type_k;
+            v_trans_idx = false;
+        } else {
+            // a k-pool indexer caches its per-token rows and the pooled key side by side
+            // (glm5-next: key | gate | pooled, qwen4exp with AIDEV_IDXCACHE_MERGED=1: key | pooled)
+            hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
+        }
 
         // the cached indexer keys are raw, rotation happens after pooling at read time, so a
         // K-shift must not rotate them while the stream copies in the same update still apply
         hparams_idx.rope_type = LLAMA_ROPE_TYPE_NONE;
 
-        // fool llama_kv_cache into thinking this is a MLA cache, so it won't cache V tensors
-        hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
-        hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+        if (!pooled_sep) {
+            // fool llama_kv_cache into thinking this is a MLA cache, so it won't cache V tensors
+            hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+            hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+        }
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size,
+                pooled_sep ? ", raw keys in K, pooled keys in V" : "");
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_k, type_v_idx, v_trans_idx, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
@@ -584,7 +642,25 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * v, int64_t n_embd) :
+    ctx(ctx), pooled_sep(v != nullptr) {
+    if (v != nullptr) {
+        // aidevgenengine idxcache: K rows are the raw keys, V rows the pooled keys, one row of each per cell
+        // (see llama_memory_hybrid_idx_pooled_sep): the same rows as the two halves of the merged K row
+        GGML_ASSERT(k->ne[0] == n_embd && v->ne[0] == n_embd);
+        GGML_ASSERT(v->type == k->type);
+        GGML_ASSERT(v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2]);
+        GGML_ASSERT(ggml_is_contiguous(k) && ggml_is_contiguous(v));
+
+        const int64_t n_cells = k->ne[1]*k->ne[2];
+
+        // full-storage views across all streams, as below
+        key_gate = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], 0);
+        pooled   = ggml_view_2d(ctx, v, n_embd, n_cells, v->nb[1], 0);
+
+        return;
+    }
+
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
     const int64_t n_tok = k->ne[0] - n_embd;
     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
@@ -618,7 +694,9 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    // the V storage is null for the merged K-only layouts (MLA trick), non-null when the pooled keys are split off
+    const auto * idx = mem->get_mem_idx();
+    return kpool_access(ctx, idx->get_k_storage(il), idx->get_v_storage(il), n_embd);
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -636,6 +714,8 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // Which pools this ubatch must re-pool.
 // Pool cache lifecycle:
 // 1. cpy_k writes each token's key | gate into its idx cache row, pooled slot are zeroed.
+//    (qwen4exp, aidevgenengine idxcache: cpy_k writes the raw key into the K row only; the cell's pooled slot is the
+//    separate V row and keeps its old value, which nothing reads before step 3 rewrites it, see dummy_cell)
 // 2. This marks the pools the ubatch touches or completes as new, during decode that's one pool every kpool tokens, zero elsewise.
 // 3. The graph pools only the new pools and set_rows each result into the pooled slot of the pool's last member row.
 // 4. All pools are gathered in one get_rows via pool_cells, fresh ones just written, older ones from whatever batch last wrote them.
@@ -806,6 +886,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // a cell of this ubatch, written before any read, so the padded pools read a finite K row
+    // aidevgenengine idxcache: with the pooled keys in their own V tensor (qwen4exp) this ubatch does not write the
+    // dummy cell's pooled row, it keeps its last value: zero (buffers are cleared at allocation, clear() and failed
+    // restores), a pooled key from an earlier scatter (rms-normed and rotated, so bounded), or such a row restored
+    // from a state file. Finite in every case, and the padded pools are -inf in pool_mask for every token, so the
+    // lightning indexer's score (sum of max(q.k, 0)*w, plus the mask) is the same -inf as with the zeroed row
     int64_t dummy_cell = 0;
     {
         const llama_seq_id s = ubatch->seq_id[0][0];
