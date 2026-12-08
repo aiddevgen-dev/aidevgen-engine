@@ -501,10 +501,143 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
+// aidevgenengine: AVX2 implementation of quantize_row_q8_K, ported from technique in
+// D:\newmodeltesting\third_party\ik_llama.cpp ggml/src/iqk/iqk_quantize.cpp
+// quantize_row_q8_1_x4_T (x86/AVX2 branch, ~line 1097+) (MIT), changed: that function targets a
+// different output format (q8_2_x4 / q8_1, 32-element blocks, abs-max scale, saturating "s" sum);
+// here the abs-max reduction + multiply/round/convert/pack sequence is reused (it is also already
+// used, in this exact form, by quantize_row_q8_1 earlier in this same file) but adapted to produce
+// exactly block_q8_K: a 256-element super-block, a *signed* max (not abs-max) used for the scale so
+// the sign-flip quirk of quantize_row_q8_K_ref (see below) is reproduced, and 16 int16 bsums instead
+// of one fp16 sum. Must stay bit-identical to quantize_row_q8_K_ref (ggml/src/ggml-quants.c, the
+// "Q8_K" section) for every input -- this path is always on, there is no scalar-fallback flag.
+//
+// Exactness notes (see also the commit message for the full argument):
+//  - amax = max_j |x[j]| is commutative/associative, so the vectorized tree-reduction below
+//    converges to the exact same float value that the reference's sequential incremental-max scan
+//    does: both compute the true maximum of |x[j]| over the block.
+//  - the reference does not use amax's sign for the scale: it keeps `max`, the SIGNED value of the
+//    first element whose |x[j]| equals amax (its loop updates `max` only on a strict `>` of amax, so
+//    a later element with the same abs value never overwrites it). We reproduce this with a short
+//    scalar scan over x[] for the first index where fabsf(x[j]) == amax (break on first match) --
+//    this is provably identical to the reference's tie-break, not just equivalent in the common case.
+//  - iscale = -127.f/max and d = 1/iscale are computed with the exact same scalar expressions, in
+//    the same order, as the reference (not reconstructed from amax or any other equivalent form).
+//  - the per-element multiply iscale*x[j] is a plain `_mm256_mul_ps` (no FMA is used anywhere in this
+//    function, so FMA instruction-contraction of a*b+c is moot) -- each lane is one IEEE-754 binary32
+//    multiply, bit-identical to the scalar `iscale*x[j]` the reference performs per element.
+//  - rounding: _mm256_round_ps(..., _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC) selects the
+//    round-to-nearest(-even) mode in the instruction's immediate (bits [1:0] = 00), identical to the
+//    rounding the reference's nearest_int() magic-number trick performs (that trick is valid only
+//    because it reproduces round-to-nearest-even); _MM_FROUND_NO_EXC only suppresses the FP
+//    "inexact" flag and changes no returned value. _mm256_cvtps_epi32 on an already-integral float is
+//    an exact, non-rounding conversion.
+//  - clamp: the reference only ever applies MIN(127, v) (there is no explicit lower clamp). We apply
+//    the same upper clamp explicitly, in the int32 domain, with _mm256_min_epi32(v, 127) -- rather
+//    than relying on the saturating packs below to do it implicitly -- so the clamp step matches the
+//    reference term-for-term. (The packs_epi32/packs_epi16 narrowing that follows only ever sees
+//    already-clamped values in [INT32_MIN, 127] for legitimate f32 input: by construction
+//    |x[j]| <= amax = |max| for every j, so |iscale*x[j]| <= 127 up to float rounding error, i.e. the
+//    only direction rounding can push a value past the mathematical bound is the +127 side (handled
+//    by the explicit clamp); the -128-wraparound case the reference's implicit int8_t narrowing could
+//    in principle hit is therefore unreachable for finite, non-overflowing input, so using the
+//    saturating pack to do the actual int32->int8 narrow matches the reference's narrowing exactly.)
+//  - bsums[j] (16 groups of 16) are summed, in-order, from the *clamped* int32 values (same values
+//    that get packed to int8), matching the reference which computes bsums from the already-clamped
+//    qs[] in a second pass -- not from the pre-clamp raw rounded values.
+#if defined(__AVX2__)
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT yb = (block_q8_K *) y;
+
+    const __m256  signBit = _mm256_set1_ps(-0.0f);
+    const __m256i v127_32 = _mm256_set1_epi32(127);
+    const __m256i perm    = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * GGML_RESTRICT xb = x + i*QK_K;
+
+        // amax = max_j |xb[j]|, order-independent vectorized reduction (see note above)
+        __m256 amaxv = _mm256_andnot_ps(signBit, _mm256_loadu_ps(xb));
+        for (int j = 8; j < QK_K; j += 8) {
+            amaxv = _mm256_max_ps(amaxv, _mm256_andnot_ps(signBit, _mm256_loadu_ps(xb + j)));
+        }
+        __m128 amax4 = _mm_max_ps(_mm256_extractf128_ps(amaxv, 1), _mm256_castps256_ps128(amaxv));
+        amax4 = _mm_max_ps(amax4, _mm_movehl_ps(amax4, amax4));
+        amax4 = _mm_max_ss(amax4, _mm_movehdup_ps(amax4));
+        const float amax = _mm_cvtss_f32(amax4);
+
+        if (amax == 0.0f) {
+            // matches the reference's all-zero branch exactly, including leaving bsums untouched
+            // (quantize_row_q8_K_ref does not write bsums in this branch either)
+            yb[i].d = 0;
+            memset(yb[i].qs, 0, QK_K);
+            continue;
+        }
+
+        // max = SIGNED value of the first element whose |x| == amax (see note above)
+        float max = 0.0f;
+        for (int j = 0; j < QK_K; ++j) {
+            if (fabsf(xb[j]) == amax) { max = xb[j]; break; }
+        }
+
+        const float iscale  = -127.f/max;
+        const __m256 viscale = _mm256_set1_ps(iscale);
+
+        for (int c = 0; c < QK_K; c += 32) {
+            __m256 v0 = _mm256_loadu_ps(xb + c +  0);
+            __m256 v1 = _mm256_loadu_ps(xb + c +  8);
+            __m256 v2 = _mm256_loadu_ps(xb + c + 16);
+            __m256 v3 = _mm256_loadu_ps(xb + c + 24);
+
+            v0 = _mm256_mul_ps(v0, viscale);
+            v1 = _mm256_mul_ps(v1, viscale);
+            v2 = _mm256_mul_ps(v2, viscale);
+            v3 = _mm256_mul_ps(v3, viscale);
+
+            v0 = _mm256_round_ps(v0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v1 = _mm256_round_ps(v1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v2 = _mm256_round_ps(v2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v3 = _mm256_round_ps(v3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+
+            __m256i i0 = _mm256_cvtps_epi32(v0);
+            __m256i i1 = _mm256_cvtps_epi32(v1);
+            __m256i i2 = _mm256_cvtps_epi32(v2);
+            __m256i i3 = _mm256_cvtps_epi32(v3);
+
+            // y[i].qs[j] = MIN(127, v); -- explicit upper clamp, no lower clamp (see note above)
+            i0 = _mm256_min_epi32(i0, v127_32);
+            i1 = _mm256_min_epi32(i1, v127_32);
+            i2 = _mm256_min_epi32(i2, v127_32);
+            i3 = _mm256_min_epi32(i3, v127_32);
+
+            // bsums over the already-clamped values, in groups of 16 (two groups per 32-wide chunk)
+            const int sum_a = hsum_i32_8(_mm256_add_epi32(i0, i1));
+            const int sum_b = hsum_i32_8(_mm256_add_epi32(i2, i3));
+            yb[i].bsums[c/16 + 0] = (int16_t) sum_a;
+            yb[i].bsums[c/16 + 1] = (int16_t) sum_b;
+
+            // int32 -> int16 -> int8, then fix the cross-lane order the packs left wrong
+            // (identical sequence to quantize_row_q8_1's AVX2 path earlier in this file)
+            __m256i p0 = _mm256_packs_epi32(i0, i1);
+            __m256i p1 = _mm256_packs_epi32(i2, i3);
+            p0 = _mm256_packs_epi16(p0, p1);
+            p0 = _mm256_permutevar8x32_epi32(p0, perm);
+
+            _mm256_storeu_si256((__m256i *)(yb[i].qs + c), p0);
+        }
+
+        yb[i].d = 1/iscale;
+    }
+}
+#else
 // placeholder implementation for Apple targets
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q8_K_ref(x, y, k);
 }
+#endif
 
 //===================================== Dot products =================================
 
