@@ -11660,15 +11660,18 @@ static void ggml_compute_forward_gated_delta_net_exact_token(
 static std::atomic<int> g_aidev_gdn_state_direct_nokeep_logged{0};
 static std::atomic<int> g_aidev_gdn_state_direct_keep_logged{0};
 
-static void aidev_gdn_state_direct_log_nokeep_once() {
+// n_skip is the number of graph nodes the dispatcher skipped by fusing this call with its cpy
+// (ggml_cpu_try_fuse_ops(), ggml-cpu.c) -- printing it proves the cpy was actually dropped, not
+// just that this kernel branch was entered.
+static void aidev_gdn_state_direct_log_nokeep_once(int32_t n_skip) {
     if (g_aidev_gdn_state_direct_nokeep_logged.exchange(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=false, direct in-place)\n");
+        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=false, direct in-place, skipped=%d nodes)\n", n_skip);
     }
 }
 
-static void aidev_gdn_state_direct_log_keep_once() {
+static void aidev_gdn_state_direct_log_keep_once(int32_t n_skip) {
     if (g_aidev_gdn_state_direct_keep_logged.exchange(1, std::memory_order_relaxed) == 0) {
-        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=true, replay commit redirected)\n");
+        fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=true, replay commit redirected, skipped=%d nodes)\n", n_skip);
     }
 }
 
@@ -11729,15 +11732,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // per-seq stride in elements of src_state's own type (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / state_type_size;
 
-    // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): op_params[3] is set to 1 only on the on-stack
-    // tensor copy ggml_cpu_try_fuse_ops() builds (ggml-cpu.c) when its matcher
+    // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): op_params[3] is set to n_skip (the number of
+    // graph nodes fused away, always >= 1) only on the on-stack tensor copy ggml_cpu_try_fuse_ops()
+    // builds (ggml-cpu.c) when its matcher
     // (ggml_aidev_gdn_find_state_cpy) proved, for this exact node, that the following graph node is
     // a ggml_cpy draining this op's state tail into the very same memory src_state already points
     // at. It is never set on a real graph tensor, so unset/0 (today's behaviour: write the new
     // state into this op's own output tensor, then a separate cpy node copies it to the cache) is
     // the only possibility unless that matcher already ran and matched -- "exact by default, off by
     // default" per BRIEF.md rule 1, enforced per-node rather than just per-process.
-    const bool aidev_state_direct = ggml_get_op_params_i32(dst, 3) != 0;
+    const int32_t aidev_state_direct_skip = ggml_get_op_params_i32(dst, 3);
+    const bool aidev_state_direct = aidev_state_direct_skip != 0;
     GGML_ASSERT(!aidev_state_direct || (!state_is_f16 && K == 1));
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
@@ -11857,7 +11862,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         float * s_out;
         if (direct_in_place) {
             s_out = (float *) (void *) s_in;
-            aidev_gdn_state_direct_log_nokeep_once();
+            aidev_gdn_state_direct_log_nokeep_once(aidev_state_direct_skip);
         } else if (K > 1 || keep) {
             s_out = state_work;
         } else {
@@ -11921,7 +11926,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 float * commit_dst;
                 if (aidev_state_direct) {
                     commit_dst = (float *) (void *) s_in;
-                    aidev_gdn_state_direct_log_keep_once();
+                    aidev_gdn_state_direct_log_keep_once(aidev_state_direct_skip);
                 } else {
                     commit_dst = state_out_base + (iv3 * H + iv1) * S_v * S_v;
                 }
