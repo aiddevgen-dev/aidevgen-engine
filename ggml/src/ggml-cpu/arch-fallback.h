@@ -112,9 +112,16 @@
 #define ggml_gemm_q4_0_4x8_q8_0_generic ggml_gemm_q4_0_4x8_q8_0
 #define ggml_gemm_q4_K_8x4_q8_K_generic ggml_gemm_q4_K_8x4_q8_K
 #define ggml_gemm_q5_K_8x4_q8_K_generic ggml_gemm_q5_K_8x4_q8_K
-#define ggml_gemm_q5_K_8x8_q8_K_generic ggml_gemm_q5_K_8x8_q8_K
+// aidevgenengine: q5q6gemm piece. ggml_gemm_q5_K_8x8_q8_K and ggml_gemm_q6_K_8x8_q8_K now have
+// real AVX2 bodies in arch/x86/repack.cpp (finishing what q5q6kernels, commit 2fbbb26, left
+// scalar for GEMV only) -- do NOT alias them to the generic scalar fallback here. The 8x4
+// variants above/below are untouched (still aliased): the x86 dispatcher in repack.cpp's
+// get_tensor_traits() never selects the 8x4 kernels for AVX2 (same as Q4_K, which also only
+// wires up 8x8), and the dispatcher already returns the q5_K_8x8_q8_K / q6_K_8x8_q8_K
+// tensor_traits for both types (added by q5q6kernels for the GEMV fix) -- that traits object's
+// gemm<> specialization already calls these two function names, so no dispatcher change was
+// needed for GEMM, only this alias removal plus the new function bodies.
 #define ggml_gemm_q6_K_8x4_q8_K_generic ggml_gemm_q6_K_8x4_q8_K
-#define ggml_gemm_q6_K_8x8_q8_K_generic ggml_gemm_q6_K_8x8_q8_K
 #define ggml_gemm_iq4_nl_4x4_q8_0_generic ggml_gemm_iq4_nl_4x4_q8_0
 #define ggml_gemm_mxfp4_4x4_q8_0_generic ggml_gemm_mxfp4_4x4_q8_0
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
