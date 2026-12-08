@@ -8,7 +8,7 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    2
+#define RPC_PROTO_PATCH_VERSION    3
 
 #ifdef  __cplusplus
 // aidevgenengine K3: bumped for GGML_OP_MOE_FUSED_UP_GATE (AIDEV_FUSED_MOE); the op is CPU-only (every
@@ -17,7 +17,11 @@ extern "C" {
 // table.
 // aidevgenengine multiadd: bumped again for GGML_OP_MULTI_ADD (QSA k-pool mean, always used by qwen4exp);
 // also CPU-only, so a CPU-side RPC server must be built from this op table to run qwen4exp QSA layers.
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+// aidevgenengine fusedgate: bumped again for GGML_OP_FUSED_MUL_UNARY (AIDEV_FUSED_GATE, qwen4exp's sigmoid
+// output gates); also CPU-only (every GPU backend's supports_op falls through to its default "false"), so
+// an RPC server is only ever sent this op when the client is also built with AIDEV_FUSED_GATE=1 against a
+// CPU-side server built from this op table.
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

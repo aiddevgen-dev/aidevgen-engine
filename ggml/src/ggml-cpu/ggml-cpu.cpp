@@ -541,6 +541,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src0->type == GGML_TYPE_F32;
         case GGML_OP_ADD_ID:
             return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
+        case GGML_OP_FUSED_MUL_UNARY:
+            // the kernel only mirrors ggml_sigmoid()'s scalar F32 formula (see ggml-cpu.c); any other
+            // type combination must stay on the two-node ggml_<unary>() + ggml_mul() path
+            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
         case GGML_OP_SET:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_I32) && src1->type == src0->type;
         case GGML_OP_COUNT_EQUAL:

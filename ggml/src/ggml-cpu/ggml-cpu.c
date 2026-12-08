@@ -151,6 +151,10 @@ static LONG atomic_fetch_add_explicit(atomic_int * ptr, LONG inc, memory_order m
 static atomic_bool atomic_flag_test_and_set(atomic_flag * ptr) {
     return InterlockedExchange(ptr, 1);
 }
+static atomic_bool atomic_flag_test_and_set_explicit(atomic_flag * ptr, memory_order mo) {
+    // TODO: add support for explicit memory order
+    return InterlockedExchange(ptr, 1);
+}
 static void atomic_flag_clear(atomic_flag * ptr) {
     InterlockedExchange(ptr, 0);
 }
@@ -2695,6 +2699,90 @@ static void ggml_compute_forward_multi_add(
     }
 }
 
+// ggml_compute_forward_fused_mul_unary (GGML_OP_FUSED_MUL_UNARY, piece fusedgate, AIDEV_FUSED_GATE)
+//
+// aidevgenengine: ported from ik_llama.cpp ggml/src/ggml.c ggml_compute_forward_fused_mul_unary_f32()
+// ~:18201-18306 (MIT), only the "same shape" branch (see ggml_fused_mul_unary() in ggml.c for why ik's other
+// branch, broadcasting a->ne[0]==1 across b, is not ported). Changed: computes the sigmoid with this tree's
+// own scalar formula, 1.0f/(1.0f+expf(-x)) -- the exact expression ggml-cpu/unary-ops.cpp's op_sigmoid()
+// uses, which is what ggml_compute_forward_sigmoid() (today's two-node path) actually runs for F32 on this
+// CPU backend; there is no SIMD override for sigmoid in this tree (unlike SILU's ggml_vec_silu_f32 in
+// vec.h/vec.cpp, which dispatches to architecture-specific vectorized code -- see ggml_fused_mul_unary()'s
+// comment in ggml.c for why SILU is not implemented here). So the fused result is bit-identical,
+// element-for-element, to ggml_sigmoid(ctx,a) followed by ggml_mul(ctx,a_sigmoid,b) or
+// ggml_mul(ctx,b,a_sigmoid) -- float multiplication is exactly commutative, so the operand order of the
+// final multiply makes no bit difference. Only GGML_UNARY_OP_SIGMOID is implemented (asserted in the
+// constructor). Reads/writes src0 (a), src1 (b) and dst with their own strides (nb1/nb2/nb3) rather than
+// assuming a shared packed layout; rows split across threads like every other elementwise kernel here.
+static void ggml_compute_forward_fused_mul_unary_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0]; // a: sigmoid is applied to this
+    const struct ggml_tensor * src1 = dst->src[1]; // b: multiplied in as-is
+
+    GGML_ASSERT(ggml_are_same_shape(src0, dst) && ggml_are_same_shape(src1, dst));
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    GGML_ASSERT(nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float));
+    GGML_ASSERT((enum ggml_unary_op) ggml_get_op_params_i32(dst, 0) == GGML_UNARY_OP_SIGMOID);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nc = ne00;
+    const int64_t nr = ggml_nrows(dst);
+
+    // rows per thread
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+        float       * z = (float       *) (      (char *) dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
+        const float * x = (const float *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        const float * y = (const float *) ((const char *) src1->data + i01*nb11 + i02*nb12 + i03*nb13);
+
+        for (int64_t i = 0; i < nc; ++i) {
+            z[i] = (1.0f / (1.0f + expf(-x[i]))) * y[i];
+        }
+    }
+}
+
+// aidevgenengine (piece fusedgate, coordinator request): one-time proof-of-execution line on stderr (not
+// GGML_LOG_DEBUG, which normal server logging hides) the first time this op's CPU forward function actually
+// runs in this process. ggml_compute_forward() is called once per thread per node, and this node re-executes
+// every decode step once AIDEV_FUSED_GATE=1, so a plain flag would race / re-print; the flag is set with a
+// relaxed atomic exchange (ordering doesn't matter for a diagnostic print -- only "did at least one thread,
+// at least once, take this path" does) and only the thread that flips it from 0 prints. AIDEV_FUSED_GATE=0
+// (default): this op is never built into any graph (see src/models/qwen4exp.cpp), so this function is never
+// called and nothing prints -- behaviour and output are unchanged either way.
+static atomic_flag g_aidev_fused_gate_ran = ATOMIC_FLAG_INIT;
+
+static void ggml_compute_forward_fused_mul_unary(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    if (!atomic_flag_test_and_set_explicit(&g_aidev_fused_gate_ran, memory_order_relaxed)) {
+        fprintf(stderr, "aidev: AIDEV_FUSED_GATE path ran (GGML_OP_FUSED_MUL_UNARY, sigmoid(a)*b, ne0=%lld n_rows=%lld)\n",
+                (long long) dst->ne[0], (long long) ggml_nrows(dst));
+    }
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+        ggml_compute_forward_fused_mul_unary_f32(params, dst);
+    } else {
+        GGML_ABORT("fatal error");
+    }
+}
+
 /////////////////////////////////
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
@@ -2842,6 +2930,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_MULTI_ADD:
             {
                 ggml_compute_forward_multi_add(params, tensor);
+            } break;
+        case GGML_OP_FUSED_MUL_UNARY:
+            {
+                ggml_compute_forward_fused_mul_unary(params, tensor);
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -3336,6 +3428,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_MOE_FUSED_UP_GATE:
+        case GGML_OP_FUSED_MUL_UNARY:
         case GGML_OP_OUT_PROD:
         case GGML_OP_SET_ROWS:
             {

@@ -417,6 +417,7 @@ extern "C" {
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_FUSED_UP_GATE,
         GGML_OP_MULTI_ADD,
+        GGML_OP_FUSED_MUL_UNARY,
 
         GGML_OP_UNARY,
 
@@ -1391,6 +1392,24 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   n);
+
+    // aidevgenengine (piece fusedgate): dst = unary(a) * b, one op instead of ggml_<unary>() + ggml_mul().
+    // ported from ik_llama.cpp ggml/include/ggml.h ggml_fused_mul_unary() (MIT), same call signature and
+    // meaning; changed: only ik's "same shape" branch is implemented (see ggml_fused_mul_unary() in ggml.c
+    // for why -- ik's other branch broadcasts a column vector a with a->ne[0]==1 across b, which qwen4exp's
+    // two sigmoid-gate call sites never need). a and b must have identical shape; op is currently restricted
+    // to GGML_UNARY_OP_SIGMOID (the only one the CPU kernel mirrors bit-for-bit today, see ggml-cpu.c).
+    //
+    // a, b   -> same shape, F32
+    // result -> same shape as a (and b), F32
+    //   result[i] = unary_op(a[i]) * b[i], elementwise (float multiplication is exactly commutative, so this
+    //   is bit-identical to today's ggml_<unary>(ctx, a) followed by either ggml_mul(ctx, b, that) or
+    //   ggml_mul(ctx, that, b))
+    GGML_API struct ggml_tensor * ggml_fused_mul_unary(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            enum ggml_unary_op    op);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
