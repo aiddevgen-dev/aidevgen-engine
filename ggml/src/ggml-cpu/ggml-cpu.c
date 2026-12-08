@@ -1287,6 +1287,131 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 }
 
+// aidevgenengine (piece rangekern): AIDEV_RANGEKERN=1 -- per-range K-quant matmul kernels for decode batches.
+// For Q4_K / Q5_K / Q6_K / IQ4_XS weights (non-repacked layout, Q8_K activations, x86 AVX2) a chunk with at most
+// GGML_CPU_AIDEV_RANGEKERN_MAX_NC activation columns is computed with one ggml_rangekern_* call per (weight-row
+// range, group of columns sharing one src0 matrix) instead of one vec_dot call per (row, column); the kernel decodes
+// each weight superblock once for all columns. Output is bit-identical to the vec_dot path (see the kernels in
+// arch/x86/quants.c). Read once and cached; unset/0 = today's path, unchanged (rk == NULL below).
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+static int ggml_aidev_rangekern_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_RANGEKERN");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
+// first use is logged once (debug level) so a run can confirm the path is taken; the plain flag keeps the hot path
+// free of atomic read-modify-writes after the first call
+static volatile int ggml_aidev_rangekern_logged = 0;
+static atomic_flag  ggml_aidev_rangekern_log_flag = ATOMIC_FLAG_INIT;
+
+static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
+    if (!ggml_aidev_rangekern_logged) {
+        ggml_aidev_rangekern_logged = 1;
+        if (!atomic_flag_test_and_set(&ggml_aidev_rangekern_log_flag)) {
+            GGML_LOG_DEBUG("%s: AIDEV_RANGEKERN per-range kernel in use (first call: type %s, %d column(s))\n",
+                           __func__, ggml_type_name(type), nc);
+        }
+    }
+}
+#endif
+
+// the per-range kernel for this weight type, or NULL (flag off, reference mode, type/arch not covered)
+static ggml_rangekern_t ggml_aidev_rangekern_get(const struct ggml_compute_params * params, enum ggml_type type) {
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+    if (params->use_ref || !ggml_aidev_rangekern_enabled() || type_traits_cpu[type].vec_dot_type != GGML_TYPE_Q8_K) {
+        return NULL;
+    }
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return ggml_rangekern_q4_K_q8_K;
+        case GGML_TYPE_Q5_K:   return ggml_rangekern_q5_K_q8_K;
+        case GGML_TYPE_Q6_K:   return ggml_rangekern_q6_K_q8_K;
+        case GGML_TYPE_IQ4_XS: return ggml_rangekern_iq4_xs_q8_K;
+        default:               return NULL;
+    }
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(type);
+    return NULL;
+#endif
+}
+
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+// rangekern replacement of ggml_compute_forward_mul_mat_one_chunk() for num_rows_per_vec_dot == 1 and
+// ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC; same src0/src1/dst addressing, same output values
+static void ggml_compute_forward_mul_mat_one_chunk_rk(
+    const struct ggml_compute_params * params,
+    struct ggml_tensor * dst,
+    ggml_rangekern_t rk,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const bool src1_cont = ggml_is_contiguous(src1);
+
+    enum ggml_type const vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+
+    // broadcast factors
+    const int64_t r2 = ne12 / ne02;
+    const int64_t r3 = ne13 / ne03;
+
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+        return;
+    }
+
+    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+    const int     nr = (int) (ir0_end - ir0_start);
+    const char *  grp_src0 = NULL;
+    const void *  ys[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    float      *  ds[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    int           nc = 0;
+
+    for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+        const int64_t i13 = (ir1 / (ne12 * ne1));
+        const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+        const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+
+        // broadcast src0 into src1
+        const int64_t i03 = i13 / r3;
+        const int64_t i02 = i12 / r2;
+
+        const char * src0_row = (const char *) src0->data + (0 + i02 * nb02 + i03 * nb03);
+
+        const char * src1_col = (const char *) wdata +
+            (src1_cont || src1->type != vec_dot_type
+                ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+        float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+        // a group shares one src0 matrix (columns of different broadcast batches go to separate calls)
+        if (nc > 0 && src0_row != grp_src0) {
+            rk((int) ne00, grp_src0 + ir0_start * nb01, nb01, nr, ys, ds, nc);
+            nc = 0;
+        }
+        grp_src0 = src0_row;
+        ys[nc] = src1_col;
+        ds[nc] = dst_col + ir0_start;
+        nc++;
+    }
+
+    if (nc > 0) {
+        ggml_aidev_rangekern_log_once(src0->type, nc);
+        rk((int) ne00, grp_src0 + ir0_start * nb01, nb01, nr, ys, ds, nc);
+    }
+}
+#endif
+
 // converts n BF16 values (whole blocks of vec_dot_type) to vec_dot_type: widened directly to F32, otherwise via F32 in chunks
 static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64_t n, enum ggml_type vec_dot_type) {
     if (vec_dot_type == GGML_TYPE_F32) {
@@ -1511,6 +1636,18 @@ UseGgmlGemm2:;
         chunk_size = 64;
     }
 
+    // aidevgenengine (piece rangekern): NULL unless AIDEV_RANGEKERN=1 and the type has a per-range kernel. When the
+    // whole op is a decode batch (<= GGML_CPU_AIDEV_RANGEKERN_MAX_NC columns) every chunk goes to the per-range
+    // kernel, so use the larger single-column chunk size for it too (fewer, longer row ranges per call; the work
+    // split only decides which thread computes which output element, never how an element is computed)
+    ggml_rangekern_t const rk = ggml_aidev_rangekern_get(params, src0->type);
+    GGML_UNUSED(rk);
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+    if (rk && nr1 <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC && vec_dot_num_rows == 1) {
+        chunk_size = 64;
+    }
+#endif
+
     // distribute the work across the inner or outer loop based on which one is larger
     // The number of chunks in the 0/1 dim.
     // CEIL(nr0/chunk_size)
@@ -1551,6 +1688,11 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+        if (rk && num_rows_per_vec_dot == 1 && ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC) {
+            ggml_compute_forward_mul_mat_one_chunk_rk(params, dst, rk, ir0_start, ir0_end, ir1_start, ir1_end);
+        } else
+#endif
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
@@ -1634,6 +1776,69 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
         }
     }
 }
+
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+// aidevgenengine (piece rangekern): rangekern replacement of ggml_compute_forward_mul_mat_id_one_chunk() for
+// ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC rows of expert cur_a; same addressing, same output values.
+// All columns share the expert matrix src0_cur, so the whole chunk is one kernel call.
+static void ggml_compute_forward_mul_mat_id_one_chunk_rk(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    ggml_rangekern_t rk,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata) {
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    enum ggml_type const vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+        return;
+    }
+
+    const void * ys[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    float      * ds[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    int          nc = 0;
+
+    for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+        const int64_t _i12 = ir1; // logical row index for this expert
+
+        struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
+        const int id       = row_mapping.i1; // selected expert index
+
+        const int64_t  i11 = id % ne11;
+        const int64_t  i12 = row_mapping.i2; // row index in src1
+
+        const int64_t  i1 = id;  // selected expert index
+        const int64_t  i2 = i12; // row
+
+        const char * src1_col = (const char *) wdata +
+            (src1_cont || src1->type != vec_dot_type
+            ? (i11      + i12*ne11)*row_size
+            : (i11*nb11 + i12*nb12));
+
+        float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+
+        GGML_ASSERT(nc < GGML_CPU_AIDEV_RANGEKERN_MAX_NC);
+        ys[nc] = src1_col;
+        ds[nc] = dst_col + ir0_start;
+        nc++;
+    }
+
+    ggml_aidev_rangekern_log_once(src0->type, nc);
+    rk((int) ne00, src0_cur + ir0_start*nb01, nb01, (int) (ir0_end - ir0_start), ys, ds, nc);
+}
+#endif
 
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
@@ -1819,6 +2024,10 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    // aidevgenengine (piece rangekern): NULL unless AIDEV_RANGEKERN=1 and the type has a per-range kernel
+    ggml_rangekern_t const rk = ggml_aidev_rangekern_get(params, type);
+    GGML_UNUSED(rk);
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -1842,6 +2051,14 @@ static void ggml_compute_forward_mul_mat_id(
         if (nr0 == 1 || nr1 == 1) {
             chunk_size = 64;
         }
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+        // aidevgenengine (piece rangekern): same reasoning as in ggml_compute_forward_mul_mat(). NOT done in the fused
+        // up/gate op below: there the 16-row swiglu blocks follow the chunk boundaries, and ggml_vec_swiglu_f32 rounds
+        // its SIMD body and scalar tail differently, so its chunking must stay as it is
+        if (rk && nr1 <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC) {
+            chunk_size = 64;
+        }
+#endif
 
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
@@ -1871,6 +2088,15 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+            if (rk && ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC) {
+                ggml_compute_forward_mul_mat_id_one_chunk_rk(
+                    dst, src0, src1, ids, rk, cur_a,
+                    ir0_start, ir0_end, ir1_start, ir1_end,
+                    src0_cur, matrix_rows, row_size, src1_cont, wdata
+                );
+            } else
+#endif
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
@@ -1981,6 +2207,86 @@ static void ggml_compute_forward_moe_fused_up_gate_one_chunk(
         }
     }
 }
+
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+// aidevgenengine (piece rangekern): rangekern variant of ggml_compute_forward_moe_fused_up_gate_one_chunk() for
+// ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC rows of expert cur_a. Same addressing and the same 16-row
+// blocks as the vec_dot version: per block, the gate rows and the up rows are each one kernel call for all
+// columns (bit-identical values to the per-(row, column) vec_dot), then ggml_vec_swiglu_f32 is called per column
+// with the same n, the same block start and the same inputs as before, so dst is bit-identical.
+static void ggml_compute_forward_moe_fused_up_gate_one_chunk_rk(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0_up,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    ggml_rangekern_t rk,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_up_cur,
+    const char * src0_gate_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata) {
+
+    const enum ggml_type type = src0_up->type;
+
+    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+
+    const int64_t ne00 = src0_up->ne[0];
+    const size_t  nb01 = src0_up->nb[1];
+    const int64_t ne11 = src1->ne[1];
+
+    const int64_t blck_0 = 16;
+
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+        return;
+    }
+
+    float tmp_up  [GGML_CPU_AIDEV_RANGEKERN_MAX_NC][16];
+    float tmp_gate[GGML_CPU_AIDEV_RANGEKERN_MAX_NC][16];
+
+    const void * ys[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    float      * dcols[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    float      * gs[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    float      * us[GGML_CPU_AIDEV_RANGEKERN_MAX_NC];
+    int          nc = 0;
+
+    for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+        struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+        const int id = row_mapping.i1; // selected expert slot (output column index)
+
+        const int64_t i11 = id % ne11;
+        const int64_t i12 = row_mapping.i2; // row index in src1 (token index)
+
+        const char * src1_col = (const char *) wdata +
+            (src1_cont || src1->type != vec_dot_type
+            ? (i11      + i12*ne11)*row_size
+            : (i11*src1->nb[1] + i12*src1->nb[2]));
+
+        GGML_ASSERT(nc < GGML_CPU_AIDEV_RANGEKERN_MAX_NC);
+        ys[nc]    = src1_col;
+        dcols[nc] = (float *) ((char *) dst->data + (id*dst->nb[1] + i12*dst->nb[2]));
+        gs[nc]    = tmp_gate[nc];
+        us[nc]    = tmp_up[nc];
+        nc++;
+    }
+
+    ggml_aidev_rangekern_log_once(type, nc);
+
+    for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+        const int64_t n = MIN(iir0 + blck_0, ir0_end) - iir0;
+        rk((int) ne00, src0_gate_cur + iir0*nb01, nb01, (int) n, ys, gs, nc);
+        rk((int) ne00, src0_up_cur   + iir0*nb01, nb01, (int) n, ys, us, nc);
+        for (int c = 0; c < nc; ++c) {
+            ggml_vec_swiglu_f32((int) n, &dcols[c][iir0], tmp_gate[c], tmp_up[c]); // dst = silu(gate) * up
+        }
+    }
+}
+#endif
 
 static void ggml_compute_forward_moe_fused_up_gate(
         const struct ggml_compute_params * params,
@@ -2102,6 +2408,10 @@ static void ggml_compute_forward_moe_fused_up_gate(
 
     ggml_barrier(params->threadpool);
 
+    // aidevgenengine (piece rangekern): NULL unless AIDEV_RANGEKERN=1 and the type has a per-range kernel
+    ggml_rangekern_t const rk = ggml_aidev_rangekern_get(params, type);
+    GGML_UNUSED(rk);
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -2150,6 +2460,15 @@ static void ggml_compute_forward_moe_fused_up_gate(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+            if (rk && ir1_end - ir1_start <= GGML_CPU_AIDEV_RANGEKERN_MAX_NC) {
+                ggml_compute_forward_moe_fused_up_gate_one_chunk_rk(
+                    dst, src0_up, src1, ids, rk, cur_a,
+                    ir0_start, ir0_end, ir1_start, ir1_end,
+                    src0_up_cur, src0_gate_cur, matrix_rows, row_size, src1_cont, wdata
+                );
+            } else
+#endif
             ggml_compute_forward_moe_fused_up_gate_one_chunk(
                 dst, src0_up, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
