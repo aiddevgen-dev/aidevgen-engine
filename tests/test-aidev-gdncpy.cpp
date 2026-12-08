@@ -65,10 +65,13 @@
 //     reason). If dump0 and dump3 come out identical too, that is a red flag: say so, do not treat
 //     it as a second exactness win.
 // The stderr line from aidev_fused_gdn_log_once ("aidev: AIDEV_FUSED_GDN path ran
-// (replay_inputs_present=...)") should appear at least once per run when the flag is nonzero,
-// confirming the exact/approximate kernel actually executed rather than silently falling back --
-// and, across a run's lines, with replay_inputs_present=no for the non-replay cases[] loop and
-// =yes for the rs_replay matrix, confirming both loops actually reached the fast path.
+// (replay_inputs_present=...)") is guarded by a single process-wide atomic (one-time per process,
+// not per call), so it only ever reports the FIRST case that reached the fast path in a given run
+// -- since main() runs the non-replay cases[] loop before the rs_replay matrix, a nonzero level
+// should print exactly one line with replay_inputs_present=no, not a count that distinguishes the
+// two loops. It is still useful as a basic "did the fast path engage at all" check (absent at level
+// 0, present at 1/2/3); whether the REPLAY matrix specifically engaged the fast path is confirmed
+// by the dump bytes (the cmp results), not by this line.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
