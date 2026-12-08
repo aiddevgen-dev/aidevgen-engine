@@ -3777,23 +3777,34 @@ static int aidev_gdn_state_direct_enabled(void) {
 // Changed from both: adds an ggml_node_get_use_count() check that neither reference performs (both
 // their own comments flag "nothing checks the copy is the tail's only reader" as an open gap; see
 // the gdncpy commit notes for why it is only partially closeable in general); requires K == 1
-// (qwen4exp's only configuration, via ggml_gated_delta_net_ext); non-replay only (src[6] == NULL).
-// rs_replay reaches the cache the same way (same build_rs() call, same kv_head) when keep == false,
-// so the same proof extends to it, but keep == true commits a mid-stream rollback snapshot into
-// scratch and keeps mutating that same scratch afterward for new tokens that are *not* being
-// committed yet -- redirecting the output to the cache there would commit them early. Since telling
-// the two apart only matters for replay, and this task's test only exercises the non-replay graph
-// shape, rs_replay is left on the unfused path entirely for now (see the gdncpy commit notes).
+// (qwen4exp's only configuration, via ggml_gated_delta_net_ext).
+//
+// rs_replay (src[6] != NULL, see src/models/delta-net-base.cpp build_recurrent_attn_replay()) is
+// matched too, covering BOTH its keep sub-cases, because the graph pattern this function looks for
+// is identical either way -- build_recurrent_attn_replay() always emits exactly one
+// ggml_cpy(new_state, state_dst) regardless of keep, at the same tail offset, and state_dst is a
+// view of the same ssm_states_all tensor at the same kv_head as the state input (same build_rs()
+// call as the non-replay path). What differs is only how the kernel (ops.cpp) uses that fact:
+//   - keep == false: a full in-place redirect, same as non-replay -- the whole call (any pending
+//     replay included) runs directly in the cache cell, and the copy-in is skipped too.
+//   - keep == true: the kernel still copies the old state into scratch (it needs a copy separate
+//     from the cache to keep mutating for the new, not-yet-committed tokens afterward), but the
+//     mid-stream "committed state" snapshot it writes partway through is redirected straight into
+//     the cache cell instead of this op's own output tail -- this is the one write that corresponds
+//     to the cpy being skipped (ggml_gated_delta_net_ext's replay-with-keep always commits exactly
+//     that snapshot, never anything from after it -- see delta-net-base.cpp build_recurrent_attn_
+//     replay(), the "new_state" view is always at this offset regardless of keep).
+// See the gdncpy commit notes for the production-traffic finding that made this matter: MTP decode
+// (common/common.h need_n_rs_seq() == draft.n_max > 0) sets cparams.rs_replay for the whole
+// context, so every main-model GDN node is a replay node, and (for draft_n_max == 1) the common
+// decode-step shape hits keep == true, not keep == false -- so a non-replay-only matcher fuses
+// nothing in that configuration.
 static int ggml_aidev_gdn_find_state_cpy(const struct ggml_cgraph * cgraph, int node_idx) {
     const struct ggml_tensor * gdn = cgraph->nodes[node_idx];
     GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
 
     if (gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return -1;
-    }
-
-    if (gdn->src[6] != NULL) {
-        return -1; // rs_replay: out of scope for now, see the function comment
     }
 
     const int64_t K = ggml_get_op_params_i32(gdn, 0);
@@ -3867,9 +3878,14 @@ static int ggml_aidev_gdn_find_state_cpy(const struct ggml_cgraph * cgraph, int 
         return -1;
     }
     // defensive: the destination must not land on any OTHER input the kernel still reads during
-    // this call (q, k, v, g, beta) -- structurally impossible (separate buffers entirely) but cheap
-    // to check explicitly, per the task's own exactness requirement.
-    for (int s = 0; s <= 4; s++) {
+    // this call (q, k, v, g, beta, and under rs_replay the pending-token inputs pend_k/pend_v/
+    // pend_gb/n_rep) -- structurally impossible (separate buffers entirely) but cheap to check
+    // explicitly, per the task's own exactness requirement. src[5] (src_state) is deliberately
+    // excluded: that is exactly the aliasing this match requires.
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        if (s == 5) {
+            continue;
+        }
         if (gdn->src[s] && dst->data == gdn->src[s]->data) {
             return -1;
         }

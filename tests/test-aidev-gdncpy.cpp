@@ -1,9 +1,11 @@
 // test-aidev-gdncpy.cpp: verify AIDEV_GDN_STATE_DIRECT (piece/gdncpy) writes the GATED_DELTA_NET
 // final state straight into the cache cell it reads from, and does so only when that is provably
-// safe.
+// safe -- including under rs_replay (MTP decode), both keep sub-cases.
 //
-// Builds a small graph that mirrors llm_build_delta_net_base::build_recurrent_attn() (src/models/
-// delta-net-base.cpp): one GATED_DELTA_NET node followed by exactly one ggml_cpy of its state tail.
+// Builds small graphs that mirror llm_build_delta_net_base::build_recurrent_attn() and
+// build_recurrent_attn_replay() (src/models/delta-net-base.cpp): one GATED_DELTA_NET node followed
+// by exactly one ggml_cpy of its state tail, with or without real pend_k/pend_v/pend_gb/n_rep
+// inputs (src[6..9]) and an explicit keep.
 //
 //   - "positive" case: the cpy's destination is a view of the SAME tensor the op's state input (s)
 //     came from, at the same offset -- exactly the shape every real qwen4exp caller produces (see
@@ -13,6 +15,11 @@
 //   - "negative" case: the cpy's destination is a fresh, unrelated tensor. This must never fuse,
 //     with the flag on or off; it exists to prove the matcher's dst-aliasing check actually rejects
 //     a destination that merely happens to be the right size and shape.
+//
+// Why replay matters: under MTP drafting, common/common.h need_n_rs_seq() makes cparams.n_rs_seq >
+// 0, which turns on cparams.rs_replay for the whole context (src/llama-context.cpp), so every
+// main-model GDN call becomes a replay call (src[6] != NULL), often with n_rep == 0 pending tokens
+// (see the gdncpy commit notes for why a plain "non-replay only" matcher fused nothing there).
 //
 // Two things get checked without needing to flip the env var mid-process (the flag is cached once
 // per process by design, matching BRIEF.md rule 1, so it cannot be toggled mid-run):
@@ -127,6 +134,98 @@ static run_result run_case(const gdn_case & c, bool aliased_dest, int n_threads)
     r.dest.assign((const float *) dest->data, (const float *) dest->data + state_elems);
     // the attn-score part of result's own buffer is contiguous [S_v,H,n_tokens,n_seqs] (see
     // build_delta_net()'s `output` view, src/models/delta-net-base.cpp:37-41) -- read it directly
+    r.attn_out.assign((const float *) result->data, (const float *) result->data + tail_off_elems);
+
+    const unsigned char * tail_bytes = (const unsigned char *) result->data + tail_off_elems * sizeof(float);
+    r.tail_sentinel_survived = true;
+    for (int64_t i = 0; i < state_elems * (int64_t) sizeof(float); i++) {
+        if (tail_bytes[i] != 0xCD) {
+            r.tail_sentinel_survived = false;
+            break;
+        }
+    }
+
+    ggml_free(ctx);
+    return r;
+}
+
+// one run of the rs_replay graph shape: GATED_DELTA_NET with real pend_k/pend_v/pend_gb/n_rep
+// inputs (src[6..9]) and an explicit `keep`, followed by exactly one ggml_cpy of its state tail --
+// mirrors llm_build_delta_net_base::build_recurrent_attn_replay() (src/models/delta-net-base.cpp
+// ~200-285). n_rep_val is the same value for every sequence (n_seqs is always 1 in these cases, so
+// "every sequence" is just the one). aliased_dest / the sentinel trick are the same as run_case().
+static run_result run_case_replay(const gdn_case & c, bool aliased_dest, int n_threads,
+        int64_t n_pend, int32_t n_rep_val, bool keep) {
+    const size_t mem = (size_t) 64 << 20;
+    struct ggml_init_params params = { mem, NULL, false };
+    struct ggml_context *   ctx    = ggml_init(params);
+
+    struct ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+    struct ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+    struct ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+    struct ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,    c.H, c.n_tokens, c.n_seqs);
+    struct ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,    c.H, c.n_tokens, c.n_seqs);
+    struct ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.S_v, c.H, c.n_seqs);
+
+    // rs_replay pending inputs: pend_k [S_v,H,n_pend,n_seqs], pend_v [S_v,H,n_pend,n_seqs],
+    // pend_gb [1,H,2*n_pend,n_seqs] (gates then betas), n_rep I32 [n_seqs] -- shapes per
+    // ggml_gated_delta_net_impl's asserts (ggml.c ~6600-6621)
+    struct ggml_tensor * pend_k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, n_pend, c.n_seqs);
+    struct ggml_tensor * pend_v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, n_pend, c.n_seqs);
+    struct ggml_tensor * pend_gb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,    c.H, 2 * n_pend, c.n_seqs);
+    struct ggml_tensor * n_rep   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.n_seqs);
+
+    for (struct ggml_tensor * t : { q, k, v, state, pend_k, pend_v }) {
+        for (int64_t i = 0; i < ggml_nelements(t); i++) {
+            ((float *) t->data)[i] = frand() * 0.1f;
+        }
+    }
+    for (int64_t i = 0; i < ggml_nelements(g); i++)    { ((float *) g->data)[i]    = frand() * 0.05f - 0.02f; }
+    for (int64_t i = 0; i < ggml_nelements(beta); i++) { ((float *) beta->data)[i] = frand() * 0.5f; }
+    // pend_gb: first n_pend slices are gates (small, like g above), next n_pend are betas
+    for (int64_t t = 0; t < n_pend; t++) {
+        for (int64_t h = 0; h < c.H; h++) {
+            float * gate = (float *) ((char *) pend_gb->data + t * pend_gb->nb[2] + h * pend_gb->nb[1]);
+            float * bval = (float *) ((char *) pend_gb->data + (n_pend + t) * pend_gb->nb[2] + h * pend_gb->nb[1]);
+            *gate = frand() * 0.05f - 0.02f;
+            *bval = frand() * 0.5f;
+        }
+    }
+    for (int64_t i = 0; i < c.n_seqs; i++) {
+        ((int32_t *) n_rep->data)[i] = n_rep_val;
+    }
+
+    struct ggml_tensor * result = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state,
+            pend_k, pend_v, pend_gb, n_rep, keep);
+
+    const int64_t tail_off_elems = c.S_v * c.H * c.n_tokens * c.n_seqs;
+    const int64_t state_elems    = c.S_v * c.S_v * c.H * c.n_seqs;
+
+    memset((char *) result->data + tail_off_elems * sizeof(float), 0xCD, state_elems * sizeof(float));
+
+    struct ggml_tensor * new_state = ggml_view_4d(ctx, result, c.S_v, c.S_v, c.H, c.n_seqs,
+            ggml_row_size(result->type, c.S_v),
+            ggml_row_size(result->type, c.S_v * c.S_v),
+            ggml_row_size(result->type, c.S_v * c.S_v * c.H),
+            ggml_row_size(result->type, tail_off_elems));
+
+    struct ggml_tensor * dest;
+    if (aliased_dest) {
+        dest = ggml_view_4d(ctx, state, c.S_v, c.S_v, c.H, c.n_seqs, state->nb[1], state->nb[2], state->nb[3], 0);
+    } else {
+        dest = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.S_v, c.H, c.n_seqs);
+        memset(dest->data, 0, ggml_nbytes(dest));
+    }
+
+    struct ggml_tensor * cpy = ggml_cpy(ctx, new_state, dest);
+
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, cpy);
+
+    ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+
+    run_result r;
+    r.dest.assign((const float *) dest->data, (const float *) dest->data + state_elems);
     r.attn_out.assign((const float *) result->data, (const float *) result->data + tail_off_elems);
 
     const unsigned char * tail_bytes = (const unsigned char *) result->data + tail_off_elems * sizeof(float);
@@ -275,6 +374,47 @@ int main(int argc, char ** argv) {
                     neg.tail_sentinel_survived ? 1 : 0, neg_ok ? "OK" : "FAIL");
             if (!neg_ok) {
                 fails++;
+            }
+        }
+    }
+
+    // rs_replay matrix: both keep sub-cases, with and without actual pending tokens to replay
+    // (production hits src[6] != NULL on every call once MTP is on, often with n_rep == 0 -- see
+    // the gdncpy commit notes). n_pend=2 fixed; n_rep_val in {0,1} (no replay / one replayed token).
+    for (const gdn_case & c : cases) {
+        for (int nt : thread_counts) {
+            for (int32_t n_rep_val : { 0, 1 }) {
+                for (bool keep : { false, true }) {
+                    run_result pos = run_case_replay(c, /*aliased_dest=*/true, nt, 2, n_rep_val, keep);
+
+                    // fused iff the flag is on: the matcher now matches rs_replay regardless of
+                    // keep (ggml-cpu.c ggml_aidev_gdn_find_state_cpy -- see the function comment).
+                    const bool expect_fused = flag_on;
+                    const bool sentinel_ok  = pos.tail_sentinel_survived == expect_fused;
+
+                    printf("replay S_v=%lld H=%lld n_tokens=%lld threads=%d n_rep=%d keep=%d flag=%d: "
+                            "fused=%d (expected %d) %s\n",
+                            (long long) c.S_v, (long long) c.H, (long long) c.n_tokens, nt,
+                            n_rep_val, keep ? 1 : 0, flag_on ? 1 : 0,
+                            pos.tail_sentinel_survived ? 1 : 0, expect_fused ? 1 : 0,
+                            sentinel_ok ? "OK" : "FAIL");
+                    if (!sentinel_ok) {
+                        fails++;
+                    }
+
+                    if (dump.is_open()) {
+                        dump_floats(dump, pos.dest);
+                        dump_floats(dump, pos.attn_out);
+                    }
+
+                    run_result neg = run_case_replay(c, /*aliased_dest=*/false, nt, 2, n_rep_val, keep);
+                    const bool neg_ok = !neg.tail_sentinel_survived;
+                    printf("  negative control (unrelated destination): fused=%d (expected 0) %s\n",
+                            neg.tail_sentinel_survived ? 1 : 0, neg_ok ? "OK" : "FAIL");
+                    if (!neg_ok) {
+                        fails++;
+                    }
+                }
             }
         }
     }
