@@ -1723,9 +1723,14 @@ void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     assert (n % qk == 0);
     assert (nc % ncols_interleaved == 0);
+    // aidevgenengine: repackfix piece. This function has no row loop -- it always computes row
+    // 0 of the activation only, so calling it with nr > 1 would silently drop the other rows'
+    // results instead of failing. All current call sites pass nr == 1 (forward_mul_mat_one_chunk
+    // in ../../repack.cpp always calls gemv<> with "1 /* nrows */"), so this is latent today, but
+    // fail loudly rather than silently if that ever changes (see Problem 2 in the repackfix task).
+    GGML_ASSERT(nr == 1);
 
     UNUSED(bs);
-    UNUSED(nr);
 
 #if defined(__AVX2__)
     const __m128i mask0F_128 = _mm_set1_epi8(0x0F);
@@ -1853,9 +1858,12 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     assert (n % qk == 0);
     assert (nc % ncols_interleaved == 0);
+    // aidevgenengine: repackfix piece. Same latent gap as ggml_gemv_q5_K_8x8_q8_K above: no row
+    // loop (row 0 only), so nr > 1 would silently drop rows. All current call sites pass nr == 1
+    // (see Problem 2 in the repackfix task); fail loudly if that ever changes.
+    GGML_ASSERT(nr == 1);
 
     UNUSED(bs);
-    UNUSED(nr);
 
 #if defined(__AVX2__)
     const __m128i mask0F_128 = _mm_set1_epi8(0x0F);
