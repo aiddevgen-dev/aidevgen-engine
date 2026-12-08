@@ -11566,6 +11566,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // per-seq stride in elements of src_state's own type (seq s starts at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[3] / state_type_size;
 
+    // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): op_params[3] is set to 1 only on the on-stack
+    // tensor copy ggml_cpu_try_fuse_ops() builds (ggml-cpu.c) when its matcher
+    // (ggml_aidev_gdn_find_state_cpy) proved, for this exact node, that the following graph node is
+    // a ggml_cpy draining this op's state tail into the very same memory src_state already points
+    // at. It is never set on a real graph tensor, so unset/0 (today's behaviour: write the new
+    // state into this op's own output tensor, then a separate cpy node copies it to the cache) is
+    // the only possibility unless that matcher already ran and matched -- "exact by default, off by
+    // default" per BRIEF.md rule 1, enforced per-node rather than just per-process.
+    const bool aidev_state_direct = ggml_get_op_params_i32(dst, 3) != 0;
+    GGML_ASSERT(!aidev_state_direct || (!state_is_f16 && K == 1));
+
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
     const ggml_tensor * src_pv    = dst->src[7];
@@ -11576,10 +11587,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     // aidevgenengine (K1): eligibility for the fused AVX2 path (AIDEV_FUSED_GDN=1). qwen4exp only
     // ever uses the single-scalar-gate branch (!kda, src_g->ne[0] == 1), so that is all this ports;
-    // anything else (per-channel gate, rs_replay pending tokens, K-slot snapshots, an S_v not a
-    // multiple of 8, or no AVX2+FMA at compile time) falls back to the scalar code unchanged.
+    // anything else (per-channel gate, K-slot snapshots, an S_v not a multiple of 8, or no AVX2+FMA
+    // at compile time) falls back to the scalar code unchanged. rs_replay's pending-token loop
+    // below is always scalar regardless (ik's no-AVX2/NEON variants were not ported for it, see the
+    // K1 commit), but the main per-token loop that follows it -- the "new tokens" this call is
+    // actually asked to produce output for -- has no dependency on how s_out's current value was
+    // reached, so it is equally correct whether or not a pending-token replay ran first in this
+    // same call (gdncpy finding: !src_pk used to gate this, but under rs_replay src_pk is non-NULL
+    // on *every* call regardless of whether any tokens are actually pending -- see n_r below and
+    // the gdncpy commit notes -- so that condition silently disabled AIDEV_FUSED_GDN's only
+    // production use case, MTP decode, entirely; removed).
 #if defined(__AVX2__) && defined(__FMA__)
-    const bool use_fast_gdn = aidev_fused_gdn_enabled() && !kda && !src_pk && K == 1 && S_v % 8 == 0;
+    const bool use_fast_gdn = aidev_fused_gdn_enabled() && !kda && K == 1 && S_v % 8 == 0;
 #else
     const bool use_fast_gdn = false;
 #endif
@@ -11620,19 +11639,39 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
 
-        // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
-        // For K>1, work in scratch and copy out per-token when the slot is in range.
-        float * s_out = (K > 1 || keep)
-            ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
-
-        // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const char * s_in = state_in_base + (iv3 * state_seq_stride + iv1 * S_v * S_v) * state_type_size;
-        if (state_is_f16) {
-            ggml_fp16_to_fp32_row((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+
+        // aidevgenengine (gdncpy): when fused, !keep is a full redirect (s_out *is* s_in's address:
+        // the whole call, pending replay included, runs in place in the cache cell, and the
+        // copy-in below is skipped -- it would only copy this memory onto itself). keep == true
+        // cannot take that shortcut: it commits a mid-stream rollback snapshot (below, "the
+        // committed state") and then keeps mutating the *same* buffer afterward for new tokens that
+        // are not being committed this call, so that continuation must stay off the cache -- s_out
+        // stays scratch there, and only the mid-stream commit's destination is redirected (below).
+        // Either way nothing is ever written to state_out_base for this (head, seq): nothing reads
+        // it once the cpy node that used to be its only reader is skipped by the caller.
+        const bool direct_in_place = aidev_state_direct && !keep;
+
+        // For K=1 non-replay (or direct & !keep), write directly to the single output slot to avoid
+        // an extra memcpy at the end. For K>1 or keep, work in scratch and copy out when needed.
+        float * s_out;
+        if (direct_in_place) {
+            s_out = (float *) (void *) s_in;
+        } else if (K > 1 || keep) {
+            s_out = state_work;
         } else {
-            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+            s_out = state_out_base + (iv3 * H + iv1) * S_v * S_v;
+        }
+
+        // copy input state into the working buffer and operate in-place (skipped only for the full
+        // in-place redirect above: s_out and s_in are already the same memory there)
+        if (!direct_in_place) {
+            if (state_is_f16) {
+                ggml_fp16_to_fp32_row((const ggml_fp16_t *) s_in, s_out, S_v * S_v);
+            } else {
+                memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+            }
         }
 
         if (src_pk) {
@@ -11671,9 +11710,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 }
             }
 
-            // the committed state, the new tokens go on in the scratch
+            // the committed state, the new tokens go on in the scratch. aidevgenengine (gdncpy):
+            // when fused, this mid-stream commit is the ONE write that corresponds to the cpy node
+            // the caller skipped (see build_recurrent_attn_replay(), src/models/delta-net-base.cpp
+            // ~276-280: the graph's cpy always drains this exact snapshot when keep), so redirect it
+            // straight into the cache cell (s_in's address) instead of this op's own output tail --
+            // same bytes, same destination address the cpy would have copied them to, just written
+            // directly instead of deferred.
             if (keep) {
-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+                float * commit_dst = aidev_state_direct
+                    ? (float *) (void *) s_in
+                    : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+                memcpy(commit_dst, s_out, S_v * S_v * sizeof(float));
             }
         }
 

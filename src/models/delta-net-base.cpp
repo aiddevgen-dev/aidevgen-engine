@@ -3,6 +3,10 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -130,8 +134,44 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
 // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
 // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
 // stays valid and the scheduler never re-plans.
+
+// aidevgenengine (gdncpy, AIDEV_GDN_REPLAY_DEBUG): temporary, env-gated debug counter (read once,
+// BRIEF rule 1; off by default) added to answer "which rs_replay sub-case does production traffic
+// actually hit" for the AIDEV_GDN_STATE_DIRECT fusion (see the gdncpy commit notes). Counts every
+// call to rs_replay_keep() by its return value and prints the running totals at process exit. Never
+// changes the return value or any tensor: the real computation below is unchanged either way, this
+// only adds a branch and, when enabled, a plain (non-atomic, single build-thread) increment.
+static uint64_t g_aidev_gdn_replay_keep_true_count  = 0;
+static uint64_t g_aidev_gdn_replay_keep_false_count = 0;
+
+static void aidev_gdn_replay_debug_atexit() {
+    fprintf(stderr, "[gdncpy] rs_replay_keep() calls: keep=true %llu, keep=false %llu\n",
+            (unsigned long long) g_aidev_gdn_replay_keep_true_count,
+            (unsigned long long) g_aidev_gdn_replay_keep_false_count);
+}
+
+static int aidev_gdn_replay_debug_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_GDN_REPLAY_DEBUG");
+        v = e && atoi(e) ? 1 : 0;
+        if (v) {
+            atexit(aidev_gdn_replay_debug_atexit);
+        }
+    }
+    return v;
+}
+
 static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+    const bool keep = n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+    if (aidev_gdn_replay_debug_enabled()) {
+        if (keep) {
+            g_aidev_gdn_replay_keep_true_count++;
+        } else {
+            g_aidev_gdn_replay_keep_false_count++;
+        }
+    }
+    return keep;
 }
 
 ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(

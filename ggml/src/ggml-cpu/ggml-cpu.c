@@ -3742,6 +3742,158 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// aidevgenengine (gdncpy): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's code
+// path, byte-for-byte unchanged: ggml_aidev_gdn_find_state_cpy() below is never even called, so every
+// GATED_DELTA_NET node dispatches exactly as before and the separate state-cpy node still runs. Set
+// to 1 = attempt the match for every GATED_DELTA_NET node; any node the matcher rejects (replay
+// keep==true, K>1, an F16 cache, or any shape/alias mismatch) still falls back to the unfused
+// dispatch for that node, so this is "exact by default, off by default" enforced per node.
+static int aidev_gdn_state_direct_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_GDN_STATE_DIRECT");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
+// aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): detect a GATED_DELTA_NET node whose final-state
+// tail is drained by exactly one ggml_cpy into the persistent recurrent-state cache cell it was
+// itself read from. Every qwen4exp caller reaches the op's state input (src[5]) via
+// llm_graph_context::build_rs()'s from_cache branch (src/llama-graph.cpp:4349-4363), which hands
+// back a direct view into that same cache cell rather than a gathered copy -- so "the cpy's
+// destination is the same memory src[5] was read from" is provably true here, not merely "the two
+// regions don't overlap". When matched, ggml_compute_forward_gated_delta_net_one_chunk (ops.cpp)
+// writes the new state straight into that cell instead of into this op's own output tensor, and the
+// caller below (ggml_cpu_try_fuse_ops) skips the cpy node entirely.
+//
+// Modelled on two structurally equivalent matchers already in this tree:
+//   - third_party/ik_llama.cpp ggml/src/ggml.c:26372-26419 ggml_delta_net_find_state_cpy (MIT,
+//     notice kept in licenses/): the general shape of the match -- walk past view/reshape/permute
+//     no-ops, require exactly one CPY next, require dst->data == state-input->data.
+//   - this repo's own ggml/src/ggml-cuda/fusion.cu:412-513 ggml_cuda_try_gdn_cache_fusion: the
+//     tail-offset / state-size arithmetic for this specific op (S_v, H, tail_off, state_size,
+//     op_params[0] == K), which that CUDA matcher already had to derive for GGML_OP_GATED_DELTA_NET.
+// Changed from both: adds an ggml_node_get_use_count() check that neither reference performs (both
+// their own comments flag "nothing checks the copy is the tail's only reader" as an open gap; see
+// the gdncpy commit notes for why it is only partially closeable in general); requires K == 1
+// (qwen4exp's only configuration, via ggml_gated_delta_net_ext).
+//
+// rs_replay (src[6] != NULL, see src/models/delta-net-base.cpp build_recurrent_attn_replay()) is
+// matched too, covering BOTH its keep sub-cases, because the graph pattern this function looks for
+// is identical either way -- build_recurrent_attn_replay() always emits exactly one
+// ggml_cpy(new_state, state_dst) regardless of keep, at the same tail offset, and state_dst is a
+// view of the same ssm_states_all tensor at the same kv_head as the state input (same build_rs()
+// call as the non-replay path). What differs is only how the kernel (ops.cpp) uses that fact:
+//   - keep == false: a full in-place redirect, same as non-replay -- the whole call (any pending
+//     replay included) runs directly in the cache cell, and the copy-in is skipped too.
+//   - keep == true: the kernel still copies the old state into scratch (it needs a copy separate
+//     from the cache to keep mutating for the new, not-yet-committed tokens afterward), but the
+//     mid-stream "committed state" snapshot it writes partway through is redirected straight into
+//     the cache cell instead of this op's own output tail -- this is the one write that corresponds
+//     to the cpy being skipped (ggml_gated_delta_net_ext's replay-with-keep always commits exactly
+//     that snapshot, never anything from after it -- see delta-net-base.cpp build_recurrent_attn_
+//     replay(), the "new_state" view is always at this offset regardless of keep).
+// See the gdncpy commit notes for the production-traffic finding that made this matter: MTP decode
+// (common/common.h need_n_rs_seq() == draft.n_max > 0) sets cparams.rs_replay for the whole
+// context, so every main-model GDN node is a replay node, and (for draft_n_max == 1) the common
+// decode-step shape hits keep == true, not keep == false -- so a non-replay-only matcher fuses
+// nothing in that configuration.
+static int ggml_aidev_gdn_find_state_cpy(const struct ggml_cgraph * cgraph, int node_idx) {
+    const struct ggml_tensor * gdn = cgraph->nodes[node_idx];
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
+
+    if (gdn->type != GGML_TYPE_F32 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+
+    const int64_t K = ggml_get_op_params_i32(gdn, 0);
+    if (K != 1) {
+        return -1; // multi-slot snapshots: not this model's configuration, not proven safe here
+    }
+
+    const struct ggml_tensor * src_state = gdn->src[5];
+    if (src_state->type != GGML_TYPE_F32 || !ggml_is_contiguous(src_state)) {
+        return -1; // AIDEV_DELTANET_F16 cache (or any non-F32 state): no raw in-place write possible
+    }
+
+    const struct ggml_tensor * src_v = gdn->src[2];
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+
+    const size_t tail_off   = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+    const size_t state_size = ggml_row_size(GGML_TYPE_F32, S_v * S_v * H * n_seqs);
+
+    if (tail_off + state_size != ggml_nbytes(gdn)) {
+        return -1;
+    }
+
+    // the cpy must be the first real node after gdn (skip view/reshape/permute/none no-ops)
+    const struct ggml_tensor * cpy      = NULL;
+    int                        view_idx = -1;
+    int j = node_idx + 1;
+    for (; j < cgraph->n_nodes; j++) {
+        const struct ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_op_is_empty(n->op)) {
+            continue;
+        }
+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+        cpy = n;
+        break;
+    }
+    if (cpy == NULL) {
+        return -1;
+    }
+
+    const struct ggml_tensor * src = cpy->src[0];
+    const struct ggml_tensor * dst = cpy->src[1];
+
+    // src must be exactly gdn's state tail, reached only through the no-ops just walked over
+    if (src->view_src != gdn || src->view_offs != tail_off || !ggml_is_contiguous(src) ||
+        ggml_nbytes(src) != state_size || (src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    for (int k = node_idx + 1; k < j; k++) {
+        if (cgraph->nodes[k] == src) {
+            view_idx = k;
+            break;
+        }
+    }
+    if (view_idx < 0) {
+        return -1; // src isn't one of the nodes just walked over -- stay safe and bail
+    }
+    // the tail view must have exactly one reader: this cpy. Neither reference matcher checks this;
+    // it's cheap here because ggml already tracks per-tensor use counts for us.
+    if (ggml_node_get_use_count(cgraph, view_idx) != 1) {
+        return -1;
+    }
+
+    // dst must be the exact memory the kernel reads the OLD state from (see the function comment)
+    if (dst->type != GGML_TYPE_F32 || dst->data == NULL || !ggml_is_contiguous(dst) ||
+        ggml_nbytes(dst) != state_size || dst->data != src_state->data) {
+        return -1;
+    }
+    // defensive: the destination must not land on any OTHER input the kernel still reads during
+    // this call (q, k, v, g, beta, and under rs_replay the pending-token inputs pend_k/pend_v/
+    // pend_gb/n_rep) -- structurally impossible (separate buffers entirely) but cheap to check
+    // explicitly, per the task's own exactness requirement. src[5] (src_state) is deliberately
+    // excluded: that is exactly the aliasing this match requires.
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        if (s == 5) {
+            continue;
+        }
+        if (gdn->src[s] && dst->data == gdn->src[s]->data) {
+            return -1;
+        }
+    }
+
+    return j - node_idx;
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3774,6 +3926,20 @@ static int ggml_cpu_try_fuse_ops(
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
             }
+        }
+    }
+
+    // aidevgenengine (gdncpy, AIDEV_GDN_STATE_DIRECT): GATED_DELTA_NET + its state-cpy -> write the
+    // state straight into the cache and skip the cpy node. See ggml_aidev_gdn_find_state_cpy() above
+    // for the matcher and ggml_compute_forward_gated_delta_net_one_chunk() (ops.cpp) for the kernel
+    // side (gated behind the op_params[3] flag set only on the on-stack `fused` copy below).
+    if (node->op == GGML_OP_GATED_DELTA_NET && aidev_gdn_state_direct_enabled()) {
+        const int j = ggml_aidev_gdn_find_state_cpy(cgraph, node_n);
+        if (j >= 0) {
+            struct ggml_tensor fused = *node;
+            ggml_set_op_params_i32(&fused, 3, 1);
+            ggml_compute_forward_gated_delta_net(params, &fused);
+            return j - node_n;
         }
     }
 
