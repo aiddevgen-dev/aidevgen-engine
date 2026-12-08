@@ -11414,14 +11414,16 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 // ggml_compute_forward_gated_delta_net
 
 // aidevgenengine (K1): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's scalar
-// code path below, byte-for-byte unchanged. Set to 1 = the fused AVX2 path (ggml_compute_forward_
+// code path below, byte-for-byte unchanged. 1 or 2 = the fused AVX2 path (ggml_compute_forward_
 // gated_delta_net_fast_token), used only where it is applicable (see use_fast_gdn below); every
 // configuration it cannot handle falls back to the unchanged scalar code in the same function.
+// aidevgenengine (k1guard, round 7 fix): the level (not just on/off) matters -- see use_fast_gdn's
+// comment for why 1 and 2 differ under rs_replay (replay_review_notes.md).
 static int aidev_fused_gdn_enabled() {
     static int v = -1;
     if (v < 0) {
         const char * e = getenv("AIDEV_FUSED_GDN");
-        v = e && atoi(e) ? 1 : 0;
+        v = e ? atoi(e) : 0;
     }
     return v;
 }
@@ -11627,7 +11629,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
 
-    // aidevgenengine (K1): eligibility for the fused AVX2 path (AIDEV_FUSED_GDN=1). qwen4exp only
+    // aidevgenengine (K1): eligibility for the fused AVX2 path (AIDEV_FUSED_GDN>=1). qwen4exp only
     // ever uses the single-scalar-gate branch (!kda, src_g->ne[0] == 1), so that is all this ports;
     // anything else (per-channel gate, K-slot snapshots, an S_v not a multiple of 8, or no AVX2+FMA
     // at compile time) falls back to the scalar code unchanged. rs_replay's pending-token loop
@@ -11637,10 +11639,27 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // reached, so it is equally correct whether or not a pending-token replay ran first in this
     // same call (gdncpy finding: !src_pk used to gate this, but under rs_replay src_pk is non-NULL
     // on *every* call regardless of whether any tokens are actually pending -- see n_r below and
-    // the gdncpy commit notes -- so that condition silently disabled AIDEV_FUSED_GDN's only
-    // production use case, MTP decode, entirely; removed).
+    // the gdncpy commit notes).
+    //
+    // aidevgenengine (k1guard, round 7 fix): dbdbc00 (gdncpy) dropped the old "!src_pk" condition
+    // above, which let this fast path run under rs_replay (MTP decode's verify/greedy-accept path)
+    // for the first time. That is unsafe: the fast kernel is only float-tolerance-close to the
+    // scalar path it replaces (see the derivation comment above ggml_compute_forward_gated_delta_
+    // net_fast_token -- different summation order, max_abs_diff 4.768e-07, not bit-for-bit), and
+    // under replay this result feeds a greedy accept/reject decision whose correctness is exactly
+    // what is being measured; the Gated DeltaNet state is also a true recurrent state (mutated in
+    // place every step for the life of the sequence, never frozen like a KV-cache row), so that
+    // ~1e-7 deviation compounds across every later decode step instead of washing out. The read-only
+    // round-7 review (wt-logs/replay_review_notes.md) names AIDEV_FUSED_GDN as the top suspect for
+    // MTP draft acceptance falling 0.731 -> 0.431 with six flags on, specifically because of this.
+    // So: level 1 restores the pre-dbdbc00 gate (fast path only off the replay path, src_pk ==
+    // NULL -- ordinary decode/prefill, unaffected by any accept/reject decision, keeps the full
+    // speedup there); level 2 keeps today's (dbdbc00) behavior, fast path under replay too, for
+    // experiments that want the speed and can tolerate the drop -- NOT safe for production MTP.
 #if defined(__AVX2__) && defined(__FMA__)
-    const bool use_fast_gdn = aidev_fused_gdn_enabled() && !kda && K == 1 && S_v % 8 == 0;
+    const int aidev_gdn_level = aidev_fused_gdn_enabled();
+    const bool use_fast_gdn = aidev_gdn_level > 0 && !kda && K == 1 && S_v % 8 == 0 &&
+                              (aidev_gdn_level >= 2 || !src_pk);
 #else
     const bool use_fast_gdn = false;
 #endif
