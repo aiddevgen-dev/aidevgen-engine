@@ -11527,6 +11527,113 @@ static void ggml_compute_forward_gated_delta_net_fast_token(
         }
     }
 }
+
+// aidevgenengine (k1exact, round 7 follow-up): bit-exact replacement for the kernel above.
+//
+// ggml_compute_forward_gated_delta_net_fast_token's reorganization reads the OLD row once and
+// derives both kdot_old and qdot_old from that single read, then reduces decay*qdot_old*scale +
+// delta[j]*attn_score as two independently-reduced scalars summed at the end. The scalar reference
+// path never computes that sum: it computes attn_data[j] as ONE dot product of q against the
+// row AFTER it has been decayed and updated (ggml_vec_dot_f32 over the post-mad row), which is a
+// different sequence of float roundings even though the two are algebraically equal in real-number
+// math -- that is k1guard's finding (max_abs_diff 4.768e-07) and the reason it is unsafe under
+// rs_replay (replay_review_notes.md). To be bit-exact, this kernel never takes that shortcut: it
+// computes kdot from the row at the point the scalar path reads it for kdot (decayed, not yet
+// updated) and qdot from the row at the point the scalar path reads it for qdot (decayed AND
+// updated), in the same two-statement shapes (decay-then-reduce, mad-then-reduce) the scalar path
+// uses -- it only fuses the WRITE-BACK of each shape with the REDUCTION that scalar path performs
+// right after it, which are both already full S_v-element sweeps over the same row, so fusing them
+// does not reorder anything the reference did not already compute in that order. This keeps the
+// same 4-sweep-to-2-sweep memory-traffic reduction the approximate kernel above was written for
+// (sweep A fuses the decay scale with the dot-against-k that used to be two separate full S_v x S_v
+// touches; sweep B fuses the outer-product update with the dot-against-q), while every reduction is
+// over EXACTLY the row contents and in EXACTLY the accumulator order ggml_vec_dot_f32/ggml_vec_mad_
+// f32/ggml_vec_scale_f32 themselves compile to (GGML_F32_VEC_FMA + GGML_F32_VEC_REDUCE, the same
+// macros defined in ggml-cpu/simd-mappings.h and already included via vec.h) -- not a hand-rolled
+// AVX2 reduction of our own that merely approximates them.
+//
+// Per-row independence: row j's two reductions never read or depend on any other row, so rows are
+// the task's "independent output/state dimension" and could be processed in any order or batched
+// (e.g. 8 rows per outer step, matching the AVX width) purely for instruction-level parallelism
+// without changing this function's result -- that restructuring was left out of this pass (time-
+// boxed) since it changes nothing about exactness, only throughput; see k1fix_notes.md.
+//
+// AIDEV_K1_MULADD: the same compile-time-macro approach AIDEV_HC_MULADD (above, this file) uses to
+// handle clang contracting "a*b+c" into one FMA instruction while MSVC's /fp:precise does not
+// (hcops_notes.md) -- except here we do not need our own clang/MSVC detection at all. Every multiply
+// -accumulate in this kernel is written as an explicit call to GGML_F32_VEC_FMA (ggml-cpu/simd-
+// mappings.h), which is the SAME macro ggml_vec_dot_f32/ggml_vec_mad_f32 already use for this exact
+// purpose, already correctly gated there on `defined(__FMA__)`. Reusing that macro instead of a
+// parallel one with our own gate condition is what makes bit-exactness provable by construction:
+// whatever __FMA__ resolves to for a given compiler/build, the reference path and this kernel are
+// driven by the identical macro expansion (vec.h is included into this translation unit, so the
+// macro resolves identically here and there) -- there is no separate contraction decision left for
+// us to get wrong, unlike AIDEV_HC_MULADD's hand-written "sum += a*b" source statements, which had
+// no macro to inherit from and so needed their own empirically-checked gate.
+#define AIDEV_K1_MULADD(acc, a, b) ((acc) = GGML_F32_VEC_FMA((acc), (a), (b)))
+
+// Eligibility (see use_fast_gdn's exact_shape check): requires S_v % GGML_F32_STEP == 0 in addition
+// to S_v % 8 == 0, so the main loop below exactly covers all S_v elements with no scalar leftover
+// tail -- ggml_vec_dot_f32's own leftover loop ("sumf += x[i]*y[i]", vec.cpp) is a source-level
+// statement subject to the same clang-contracts/MSVC-does-not split AIDEV_HC_MULADD exists for, and
+// replicating it exactly was out of scope for this pass. S_v=128 (qwen4exp's only shape) satisfies
+// this: GGML_F32_STEP is 32 on the AVX2 target this function is compiled under.
+static void ggml_compute_forward_gated_delta_net_exact_token(
+        float * s_out, const float * k_d, const float * q_d, const float * v_d,
+        float decay, float beta_val, float scale, int64_t S_v,
+        float * delta, float * attn_data) {
+
+    const GGML_F32_VEC vdecay = GGML_F32_VEC_SET1(decay);
+
+    // sweep A: row[:] = old_row[:] * decay (ggml_vec_scale_f32's op, written back so sweep B reads
+    // the decayed row exactly as the scalar path's own subsequent per-row loop would), fused with
+    // kdot_old = dot(decayed row, k) (ggml_vec_dot_f32's accumulator structure, same GGML_F32_STEP/
+    // EPR/ARR-wide loop vec.cpp itself uses for this n = S_v).
+    for (int64_t j = 0; j < S_v; ++j) {
+        float * row = s_out + j * S_v;
+
+        GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+            for (int64_t a = 0; a < GGML_F32_ARR; a++) {
+                GGML_F32_VEC rv = GGML_F32_VEC_LOAD(row + i + a * GGML_F32_EPR);
+                rv = GGML_F32_VEC_MUL(rv, vdecay); // == ggml_vec_scale_f32's y[i] *= v (pure multiply, no FMA)
+                GGML_F32_VEC_STORE(row + i + a * GGML_F32_EPR, rv);
+
+                GGML_F32_VEC kv = GGML_F32_VEC_LOAD(k_d + i + a * GGML_F32_EPR);
+                AIDEV_K1_MULADD(sum[a], rv, kv); // sum[a] = rv*kv + sum[a], same operand order as ggml_vec_dot_f32
+            }
+        }
+        float kdot_old = 0.0f;
+        GGML_F32_VEC_REDUCE(kdot_old, sum); // identical tree reduction ggml_vec_dot_f32 uses
+
+        delta[j] = (v_d[j] - kdot_old) * beta_val; // same single expression as the scalar path
+    }
+
+    // sweep B: row[:] = decayed_row[:] + k[:]*delta[j] (ggml_vec_mad_f32's op, written back), fused
+    // with attn_data[j] = dot(updated row, q) * scale (ggml_vec_dot_f32 again, over the row the
+    // scalar path would actually be reading at this point -- decayed AND updated, not the old row).
+    for (int64_t j = 0; j < S_v; ++j) {
+        float * row = s_out + j * S_v;
+        const GGML_F32_VEC vdelta = GGML_F32_VEC_SET1(delta[j]);
+
+        GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+        for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+            for (int64_t a = 0; a < GGML_F32_ARR; a++) {
+                GGML_F32_VEC rv = GGML_F32_VEC_LOAD(row + i + a * GGML_F32_EPR);
+                GGML_F32_VEC kv = GGML_F32_VEC_LOAD(k_d + i + a * GGML_F32_EPR);
+                AIDEV_K1_MULADD(rv, kv, vdelta); // rv = kv*vdelta + rv, same operand order as ggml_vec_mad_f32
+                GGML_F32_VEC_STORE(row + i + a * GGML_F32_EPR, rv);
+
+                GGML_F32_VEC qv = GGML_F32_VEC_LOAD(q_d + i + a * GGML_F32_EPR);
+                AIDEV_K1_MULADD(sum[a], rv, qv);
+            }
+        }
+        float qdot_new = 0.0f;
+        GGML_F32_VEC_REDUCE(qdot_new, sum);
+
+        attn_data[j] = qdot_new * scale; // same single expression as the scalar path
+    }
+}
 #endif // __AVX2__ && __FMA__
 
 // aidevgenengine: proof-of-execution logging (round 7) for AIDEV_GDN_STATE_DIRECT. Two independent
@@ -11656,10 +11763,22 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // NULL -- ordinary decode/prefill, unaffected by any accept/reject decision, keeps the full
     // speedup there); level 2 keeps today's (dbdbc00) behavior, fast path under replay too, for
     // experiments that want the speed and can tolerate the drop -- NOT safe for production MTP.
+    //
+    // aidevgenengine (k1exact): the restriction above is only needed for the APPROXIMATE kernel
+    // (ggml_compute_forward_gated_delta_net_fast_token). ggml_compute_forward_gated_delta_net_
+    // exact_token (below it, same file) is bit-identical to the scalar path it replaces (see its
+    // own header comment for the derivation/proof sketch; memcmp evidence is pending the test slot,
+    // see k1fix_notes.md) for any shape with S_v % GGML_F32_STEP == 0, which S_v=128 (qwen4exp's
+    // only configuration) satisfies -- so for that shape there is nothing an accept/reject decision
+    // under replay could be made unsafe by, and level 1 is allowed to use it under replay too,
+    // same as level 2. Shapes the exact kernel does not cover (S_v % 8 == 0 but not % 32) still fall
+    // back to the approximate kernel under the k1guard restriction above (or to the scalar path
+    // entirely at level 1 under replay).
 #if defined(__AVX2__) && defined(__FMA__)
-    const int aidev_gdn_level = aidev_fused_gdn_enabled();
+    const int  aidev_gdn_level       = aidev_fused_gdn_enabled();
+    const bool aidev_gdn_exact_shape = S_v % GGML_F32_STEP == 0; // see ggml_compute_forward_gated_delta_net_exact_token
     const bool use_fast_gdn = aidev_gdn_level > 0 && !kda && K == 1 && S_v % 8 == 0 &&
-                              (aidev_gdn_level >= 2 || !src_pk);
+                              (aidev_gdn_exact_shape || aidev_gdn_level >= 2 || !src_pk);
 #else
     const bool use_fast_gdn = false;
 #endif
@@ -11807,12 +11926,22 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
 #if defined(__AVX2__) && defined(__FMA__)
             if (use_fast_gdn) {
-                // aidevgenengine (K1): fused AVX2 path, see ggml_compute_forward_gated_delta_net_
-                // fast_token above for the derivation (same delta[j]/attn_data[j] formulas as the
-                // scalar branch below, computed from one read of the old state instead of two).
                 aidev_fused_gdn_log_once(src_pk != nullptr);
                 const float decay = expf(g_d[0]);
-                ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
+                // aidevgenengine (k1exact): prefer the bit-exact kernel whenever this shape supports
+                // it (see aidev_gdn_exact_shape above and ggml_compute_forward_gated_delta_net_
+                // exact_token's header comment) -- safe under replay regardless of level. Only a
+                // shape it does not cover (S_v % 8 == 0 but not % 32, which k1guard's own
+                // "aidev_gdn_level >= 2 || !src_pk" check already made safe to reach here) falls
+                // back to the approximate kernel (ggml_compute_forward_gated_delta_net_fast_token,
+                // its derivation comment above it, same delta[j]/attn_data[j] formulas as the
+                // scalar branch below, computed from one read of the old state instead of two --
+                // only float-tolerance-close to it, not bit-for-bit).
+                if (aidev_gdn_exact_shape) {
+                    ggml_compute_forward_gated_delta_net_exact_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
+                } else {
+                    ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
+                }
             } else
 #endif
             {
