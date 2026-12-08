@@ -16,6 +16,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
@@ -380,6 +381,122 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     result.push_back(id);
 
     return result;
+}
+
+// ============================================================================================
+// aidevgenengine: AIDEV_LEDGER -- minimal per-speculative-step ledger (round 9, item 4.1 #2). Mirrors
+// the levels of the ggml-cpu.c AIDEV_LEDGER mechanism but for the server's own speculative-accept
+// loop (this file, update_slots()): positions evaluated (n_draft+1) and tokens emitted
+// (accepted.size()-1) are already local values at the call site below (~server-context.cpp
+// 5582/5657 before this patch, round9_plan.md §5); step wall time is the delta between this accept
+// event and the previous one for the SAME slot, using the slot's own stats.t_gen_last timestamp --
+// already maintained by the existing code a few lines below this one's call site, and (on the
+// speculating path) touched nowhere else: the file's only other update_gen_last() call site is
+// gated off whenever slot.can_speculate() && !slot.spec_draft.empty(), i.e. exactly when this path
+// runs instead.
+//
+// Off by default (AIDEV_LEDGER unset/0): one untaken `&&` at the call site, no globals touched, no
+// behaviour change.
+//   level 1  accumulate aggregate counters (steps, positions evaluated, tokens emitted, step wall
+//            time), printed once at atexit(), plus a reconcile line against ggml-cpu's own
+//            AIDEV_LEDGER wall-time sum (ggml_aidev_ledger_graph_wall_us(), exported from
+//            ggml-cpu.h): "mean step wall vs Σ graph-compute wall + other; unexplained %"
+//            (round9_plan.md §5).
+//   level 3  also prints one line per step immediately -- "the optional per-step line".
+// ============================================================================================
+
+static int aidev_ledger_level() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_LEDGER");
+        v = e ? atoi(e) : 0;
+    }
+    return v;
+}
+
+struct aidev_ledger_server_stats {
+    uint64_t steps           = 0;
+    uint64_t positions       = 0;
+    uint64_t tokens_emitted  = 0;
+    uint64_t steps_with_wall = 0; // excludes each slot's first step: no previous timestamp yet
+    int64_t  wall_us_total   = 0;
+};
+
+static aidev_ledger_server_stats g_aidev_ledger_server;
+
+static void aidev_ledger_server_print(const char * reason) {
+    auto & s = g_aidev_ledger_server;
+    if (s.steps == 0) {
+        return;
+    }
+    const double mean_wall_us = s.steps_with_wall > 0 ? (double) s.wall_us_total / (double) s.steps_with_wall : 0.0;
+    fprintf(stderr,
+            "[ledger] ===== AIDEV_LEDGER server summary (%s): steps=%" PRIu64 " positions_evaluated=%" PRIu64
+            " tokens_emitted=%" PRIu64 " mean_positions_per_step=%.3f mean_tokens_per_step=%.3f"
+            " mean_step_wall_us=%.1f (n=%" PRIu64 ")\n",
+            reason, s.steps, s.positions, s.tokens_emitted,
+            (double) s.positions / (double) s.steps, (double) s.tokens_emitted / (double) s.steps,
+            mean_wall_us, s.steps_with_wall);
+
+    // aidevgenengine (item 4.1 #5): reconcile mode. ggml_aidev_ledger_graph_wall_us()/_graph_computes()
+    // read the SAME process's cumulative ggml-cpu AIDEV_LEDGER counters (0 if that side never
+    // accumulated anything, e.g. no graph compute happened to run while AIDEV_LEDGER was set -- in
+    // that case this reconcile line is skipped rather than printing a meaningless 100% "unexplained").
+    const int64_t  graph_wall_us      = ggml_aidev_ledger_graph_wall_us();
+    const uint64_t graph_computes     = ggml_aidev_ledger_graph_computes();
+    const int64_t  server_wall_us_sum = s.wall_us_total; // only steps that had a previous timestamp
+    if (graph_computes > 0 && server_wall_us_sum > 0) {
+        const double unexplained_pct = 100.0 * (1.0 - (double) graph_wall_us / (double) server_wall_us_sum);
+        fprintf(stderr,
+                "[ledger] reconcile: server_step_wall_us_sum=%" PRId64 " ggml_graph_wall_us_sum=%" PRId64
+                " graph_computes=%" PRIu64 " unexplained_pct=%.2f%%\n",
+                server_wall_us_sum, graph_wall_us, graph_computes, unexplained_pct);
+    }
+    fflush(stderr);
+}
+
+static void aidev_ledger_server_atexit() {
+    aidev_ledger_server_print("atexit");
+}
+
+static void aidev_ledger_server_ensure_atexit() {
+    static int registered = 0;
+    if (!registered) {
+        registered = 1;
+        atexit(aidev_ledger_server_atexit);
+    }
+}
+
+// Called once per speculative-accept event (one "step"); see the call site in update_slots() below.
+// t_step_prev is the slot's stats.t_gen_last BEFORE this step's update_gen_last() call (0 on a slot's
+// first step, since server_slot_stats zero-initializes it); t_now is this step's own timestamp.
+static void aidev_ledger_server_step(size_t n_pos, size_t n_emit, int64_t t_step_prev, int64_t t_now) {
+    aidev_ledger_server_ensure_atexit();
+
+    auto & s = g_aidev_ledger_server;
+    s.steps++;
+    s.positions      += n_pos;
+    s.tokens_emitted += n_emit;
+
+    double wall_us = -1.0;
+    if (t_step_prev > 0) {
+        wall_us = (double) (t_now - t_step_prev);
+        s.wall_us_total += (int64_t) wall_us;
+        s.steps_with_wall++;
+    }
+
+    if (aidev_ledger_level() >= 3) {
+        if (wall_us >= 0.0) {
+            fprintf(stderr,
+                    "[ledger] server step=%" PRIu64 " positions_evaluated=%zu tokens_emitted=%zu wall_us=%.0f\n",
+                    s.steps, n_pos, n_emit, wall_us);
+        } else {
+            fprintf(stderr,
+                    "[ledger] server step=%" PRIu64 " positions_evaluated=%zu tokens_emitted=%zu wall_us=n/a (first step)\n",
+                    s.steps, n_pos, n_emit);
+        }
+        fflush(stderr);
+    }
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -5652,6 +5769,17 @@ private:
 
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                }
+
+                // aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #2): positions evaluated this step =
+                // n_draft + 1 (the verify batch size, already asserted above); tokens emitted this
+                // step = accepted.size() - 1 (the same value fed to common_speculative_accept() right
+                // below). t_step_prev is captured here, before slot.stats.update_gen_last() (a few
+                // lines down) overwrites it with "now".
+                if (aidev_ledger_level() >= 1) {
+                    const int64_t t_step_prev = slot.stats.t_gen_last;
+                    const int64_t t_now       = ggml_time_us();
+                    aidev_ledger_server_step(n_draft + 1, accepted.size() - 1, t_step_prev, t_now);
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);

@@ -2,6 +2,7 @@
 
 #include "aidev-ramtier.h"
 #include "ggml.h"
+#include "ggml-cpu.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 //
 // llama_context
@@ -38,6 +40,91 @@ static bool llama_aidev_fused_moe_enabled() {
         v = e && atoi(e) ? 1 : 0;
     }
     return v != 0;
+}
+
+// aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #3): node census, read once and cached per rule 1.
+// Shared with the server/ggml-cpu pieces of the same ledger, but this file only needs the level, not
+// the sub-flags (there is nothing level-specific about a one-time startup dump).
+static int llama_aidev_ledger_level() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_LEDGER");
+        v = e ? atoi(e) : 0;
+    }
+    return v;
+}
+
+// aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #3): local mirror of ggml-impl.h's ggml_op_is_empty().
+// Not reused directly: that header is internal to ggml/src (every no-op case there has internal
+// linkage per translation unit) and is not otherwise pulled into llama core; duplicating this five-
+// case switch here is simpler and safer than adding a new cross-module include for a diagnostic-only
+// one-time startup dump. Keep in sync with ggml/src/ggml-impl.h's ggml_op_is_empty() if that ever
+// changes (NONE/RESHAPE/TRANSPOSE/VIEW/PERMUTE).
+static bool llama_aidev_op_is_empty(enum ggml_op op) {
+    switch (op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #3): one-time node census on the reserved tg (token
+// generation / decode) graph -- total nodes, empty-op nodes, zero-element nodes, real nodes by op, and
+// (best-effort) how many real nodes are single-thread (ggml_get_n_tasks()==1 at the production thread
+// count). Pure read of the already-built-and-reserved graph (never executed at this point, see the
+// call site below); no model run, no behaviour change. Printed once at context init, gated by
+// AIDEV_LEDGER>=1 (off by default -- this whole function is skipped, zero cost, when unset/0).
+static void llama_aidev_ledger_node_census(struct ggml_cgraph * gf, int n_threads) {
+    const int n_nodes = ggml_graph_n_nodes(gf);
+
+    int n_empty   = 0;
+    int n_zero    = 0;
+    int n_real    = 0;
+    int n_single  = 0;
+
+    std::unordered_map<std::string, int> by_op;
+
+    for (int i = 0; i < n_nodes; i++) {
+        struct ggml_tensor * node = ggml_graph_node(gf, i);
+
+        if (llama_aidev_op_is_empty(node->op)) {
+            n_empty++;
+            continue;
+        }
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            // built into the graph but not marked for compute (e.g. a cached/reused view target) --
+            // not a no-op by type, but also never dispatched by ggml_graph_compute_thread(), so it is
+            // neither "empty" nor "real" in this census; counted separately below via the totals.
+            continue;
+        }
+
+        n_real++;
+        by_op[ggml_op_name(node->op)]++;
+
+        if (ggml_nelements(node) == 0) {
+            n_zero++;
+        }
+        if (ggml_aidev_get_n_tasks(node, n_threads) == 1) {
+            n_single++;
+        }
+    }
+
+    fprintf(stderr,
+            "[ledger] node_census: total=%d empty=%d real=%d zero_element=%d single_thread=%d n_threads=%d\n",
+            n_nodes, n_empty, n_real, n_zero, n_single, n_threads);
+
+    // stable order for reproducible logs/diffs: sort by op name
+    std::vector<std::pair<std::string, int>> rows(by_op.begin(), by_op.end());
+    std::sort(rows.begin(), rows.end());
+    for (const auto & row : rows) {
+        fprintf(stderr, "[ledger] node_census.op %s=%d\n", row.first.c_str(), row.second);
+    }
+    fflush(stderr);
 }
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
@@ -905,6 +992,14 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        // aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #3): census the reserved tg graph while it is
+        // still in scope, before the pp-graph re-reserve below discards it. No model run: the graph is
+        // built/reserved, never executed, at this point (same fact the unconditional "graph: nodes = "
+        // log line a few lines down already relies on).
+        if (llama_aidev_ledger_level() >= 1) {
+            llama_aidev_ledger_node_census(gf, cparams.n_threads);
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
