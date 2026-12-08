@@ -6551,7 +6551,13 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
         int64_t               K,
-        bool                  keep) {
+        bool                  keep,
+        // aidevgenengine (piece folds, item 2b, AIDEV_SMALLFOLDS): true iff `beta` holds the
+        // PRE-sigmoid value -- stored in op_params[4] below, read by
+        // ggml_compute_forward_gated_delta_net_one_chunk() (ggml-cpu/ops.cpp). Every existing public
+        // entry point (ggml_gated_delta_net_ext, ggml_gated_delta_net) passes false, unchanged; only
+        // the new ggml_gated_delta_net_ext_raw_beta() passes true.
+        bool                  beta_raw) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
@@ -6590,6 +6596,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 4, beta_raw ? 1 : 0);
 
     result->op     = GGML_OP_GATED_DELTA_NET;
     result->src[0] = q;
@@ -6639,7 +6646,36 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
         bool                  keep) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep, false);
+}
+
+// aidevgenengine (piece folds, item 2b, AIDEV_SMALLFOLDS): same as ggml_gated_delta_net_ext, except
+// `beta_raw` is the PRE-sigmoid value -- the CPU kernel
+// (ggml_compute_forward_gated_delta_net_one_chunk, ggml-cpu/ops.cpp) applies op_sigmoid's own
+// formula to it internally, in the same per-(head,token) sweep that already reads this value,
+// instead of the caller having to materialize a separate sigmoid(beta) node. Bit-identical to
+// calling ggml_gated_delta_net_ext() with an explicit ggml_sigmoid(beta_raw) node: same formula,
+// same per-element float32 rounding, same evaluation order -- see
+// tests/test-aidev-smallfolds.cpp for the standalone proof. Not currently called from any model
+// (src/models/*.cpp still builds the explicit sigmoid node everywhere); kept as a proven, ready
+// building block rather than wired into qwen4exp.cpp this round, since doing so would change what
+// every OTHER backend's own GATED_DELTA_NET kernel (CUDA/Vulkan/Metal/SYCL/WebGPU) is handed for
+// src[4], and none of them were taught about op_params[4] in this round (CPU-only, round 9 item 4.4;
+// GPU work is explicitly out of scope, round9_instruction.md section 5).
+struct ggml_tensor * ggml_gated_delta_net_ext_raw_beta(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta_raw,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * pend_k,
+        struct ggml_tensor  * pend_v,
+        struct ggml_tensor  * pend_gb,
+        struct ggml_tensor  * n_rep,
+        bool                  keep) {
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta_raw, state, pend_k, pend_v, pend_gb, n_rep, 1, keep, true);
 }
 
 struct ggml_tensor * ggml_gated_delta_net(
@@ -6651,7 +6687,7 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
         int64_t               K) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false, false);
 }
 
 // ggml_lightning_indexer

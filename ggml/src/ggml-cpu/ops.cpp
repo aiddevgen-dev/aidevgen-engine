@@ -4236,6 +4236,10 @@ void ggml_compute_forward_norm(
 enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
+    // aidevgenengine (piece folds, item 2a, AIDEV_SMALLFOLDS): build_gdn_l2_norm's trailing
+    // ggml_scale (src/models/models.h) -- a single scalar multiplier (SCALE's own op_params[0]),
+    // not a per-element weight tensor like MUL above.
+    GGML_RMS_NORM_FUSE_OP_SCALE,
 };
 
 template <ggml_rms_norm_fuse_op FUSE_OP>
@@ -4248,9 +4252,19 @@ static void ggml_compute_forward_rms_norm_f32(
     const ggml_tensor * src1 = nullptr;
     ggml_tensor       * dst  = dst_rms_norm;
 
+    float post_scale = 0.0f; // only read/used by GGML_RMS_NORM_FUSE_OP_SCALE below
+
     if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
         src1 = (dst_fused->src[0] == dst_rms_norm) ? dst_fused->src[1] : dst_fused->src[0];
         dst  = dst_fused;
+    } else if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_SCALE) {
+        // aidevgenengine (piece folds, item 2a): dst_fused is the trailing ggml_scale node from
+        // build_gdn_l2_norm; its scale constant lives in op_params[0], exactly like any other
+        // GGML_OP_SCALE node (see ggml_compute_forward_scale_f32 above) -- the matcher in
+        // ggml_cpu_try_fuse_ops() (ggml-cpu.c) already checked op_params[1] (bias) == 0.0f before
+        // calling here, so only the scale factor itself is needed.
+        memcpy(&post_scale, dst_fused->op_params, sizeof(float));
+        dst = dst_fused;
     }
 
     GGML_ASSERT(ggml_are_same_shape(src0, dst));
@@ -4304,6 +4318,16 @@ static void ggml_compute_forward_rms_norm_f32(
 
             for (int64_t i00 = 0; i00 < ne00; i00++) {
                 y[i00] = x[i00] * scale * w[i00];
+            }
+        } else if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_SCALE) {
+            // aidevgenengine (piece folds, item 2a): the exact two sequential multiplies
+            // build_gdn_l2_norm's separate RMS_NORM + SCALE nodes perform today --
+            // x[i]*scale (the rms_norm op's own result, via ggml_vec_scale_f32 in the `else` branch
+            // below) then that result times post_scale (the trailing ggml_scale op, also via
+            // ggml_vec_scale_f32 with its bias 0.0f) -- in the same left-to-right order, each its
+            // own IEEE-754 float32 multiply, so this is bit-identical to running both ops unfused.
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale * post_scale;
             }
         } else {
             memcpy(y, x, ne00 * sizeof(float));
@@ -4400,6 +4424,44 @@ void ggml_compute_forward_rms_norm_mul_fused(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// aidevgenengine (piece folds, item 2a, AIDEV_SMALLFOLDS): proof-of-execution, one-time stderr line.
+static std::atomic<int> g_aidev_smallfolds_l2norm_logged{0};
+
+static void aidev_smallfolds_l2norm_log_once() {
+    if (g_aidev_smallfolds_l2norm_logged.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_SMALLFOLDS path ran (l2norm_scale)\n");
+    }
+}
+
+// Fused RMS_NORM + SCALE: computes dst = rms_norm(src0) * s in a single pass, where s is
+// dst_scale's own scale constant (op_params[0], bias must be 0.0f -- enforced by the matcher in
+// ggml_cpu_try_fuse_ops(), ggml-cpu.c). This is build_gdn_l2_norm's shape
+// (src/models/models.h: `ggml_scale(ggml_rms_norm(x, eps/n), 1/sqrt(n))`), the same opportunity as
+// the MUL fusion above with a constant multiplier instead of a per-element weight tensor.
+void ggml_compute_forward_rms_norm_scale_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_scale) {
+
+    GGML_ASSERT(dst_scale != nullptr);
+    GGML_ASSERT(dst_scale->src[0] == dst_rms_norm);
+
+    const ggml_tensor * src0 = dst_rms_norm->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_rms_norm_f32<GGML_RMS_NORM_FUSE_OP_SCALE>(params, dst_rms_norm, dst_scale);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+
+    aidev_smallfolds_l2norm_log_once();
 }
 
 static void ggml_compute_forward_rms_norm_back_f32(
@@ -11669,6 +11731,15 @@ static void aidev_gdn_state_direct_log_nokeep_once(int32_t n_skip) {
     }
 }
 
+// aidevgenengine (piece folds, item 2b, AIDEV_SMALLFOLDS): proof-of-execution, one-time stderr line.
+static std::atomic<int> g_aidev_smallfolds_beta_logged{0};
+
+static void aidev_smallfolds_beta_sigmoid_log_once() {
+    if (g_aidev_smallfolds_beta_logged.exchange(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: AIDEV_SMALLFOLDS path ran (beta_sigmoid)\n");
+    }
+}
+
 static void aidev_gdn_state_direct_log_keep_once(int32_t n_skip) {
     if (g_aidev_gdn_state_direct_keep_logged.exchange(1, std::memory_order_relaxed) == 0) {
         fprintf(stderr, "aidev: AIDEV_GDN_STATE_DIRECT path ran (keep=true, replay commit redirected, skipped=%d nodes)\n", n_skip);
@@ -11744,6 +11815,17 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int32_t aidev_state_direct_skip = ggml_get_op_params_i32(dst, 3);
     const bool aidev_state_direct = aidev_state_direct_skip != 0;
     GGML_ASSERT(!aidev_state_direct || (!state_is_f16 && K == 1));
+
+    // aidevgenengine (piece folds, item 2b, AIDEV_SMALLFOLDS): op_params[4] != 0 means src_beta
+    // (src[4]) holds the PRE-sigmoid value instead of the already-sigmoided one every existing
+    // caller passes -- set only by ggml_gated_delta_net_ext_raw_beta() (ggml.c), never by
+    // ggml_gated_delta_net_ext()/ggml_gated_delta_net(), so unset/0 is the only possibility for any
+    // graph built before this piece, and stays that way unless a caller opts in explicitly. When
+    // set, the "new tokens" loop below (not the rs_replay pending-token loop above, which reads its
+    // own packed beta out of src_pgb) applies op_sigmoid's own formula
+    // (ggml-cpu/unary-ops.cpp: `1.f / (1.f + expf(-x))`) inline, in the same per-(head,token) sweep
+    // that already reads this value, instead of requiring a separate sigmoid(beta) node + barrier.
+    const bool aidev_beta_raw = ggml_get_op_params_i32(dst, 4) != 0;
 
     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
     const ggml_tensor * src_pk    = dst->src[6];
@@ -11942,7 +12024,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
 
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            const float beta_raw_or_sig = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            // aidevgenengine (piece folds, item 2b): exactly op_sigmoid's formula (unary-ops.cpp),
+            // applied inline instead of requiring a separate GGML_OP_UNARY(SIGMOID) node upstream.
+            const float beta_val = aidev_beta_raw ? (1.0f / (1.0f + expf(-beta_raw_or_sig))) : beta_raw_or_sig;
+            if (aidev_beta_raw) {
+                aidev_smallfolds_beta_sigmoid_log_once();
+            }
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
 
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
