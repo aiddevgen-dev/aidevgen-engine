@@ -40,6 +40,41 @@
 //   test-aidev-gdncpy --bench            decode-size (n_tokens=1) microbenchmark, 8 threads,
 //                                        prints average ns/iter for whatever AIDEV_GDN_STATE_DIRECT
 //                                        is set to in this process's environment.
+//
+// aidevgenengine (k1exact, round 7 follow-up): this file doubles as the AIDEV_FUSED_GDN (K1)
+// exactness check -- the non-replay cases[] loop and the rs_replay matrix below both already cover
+// exactly the shapes k1fix_notes.md asks for (S_v=128, H=32, n_tokens in {1,2}, with and without
+// replay inputs, keep in {false,true}), and the dump_path mechanism above already dumps both pos.
+// dest and pos.attn_out for every one of them -- IMPORTANT that this includes the non-replay
+// cases[] loop too: round 7's real-model measurement found the approximate kernel wrong even
+// OUTSIDE replay (the no-drafter check differed from base 6/8 times), so this is not just a replay
+// check. To check K1 bit-exactness (see ggml_compute_forward_gated_delta_net_exact_token,
+// ggml/src/ggml-cpu/ops.cpp): run this binary four times with AIDEV_FUSED_GDN unset/0, =1, =2, and
+// =3 (same AIDEV_GDN_STATE_DIRECT setting each time -- it is orthogonal), each to its own dump
+// file, then `cmp` the scalar (0) dump against the =1/=2/=3 dumps.
+//   - =1 and =2 (aliases) route every case where S_v % GGML_F32_STEP == 0 (true for S_v=128, every
+//     case in this file) through ggml_compute_forward_gated_delta_net_exact_token, replay or not --
+//     dump0 vs dump1 and dump0 vs dump2 must come out IDENTICAL on EVERY case, not just the replay
+//     ones, or the exactness claim is not confirmed.
+//   - =3 is the validation-only level that forces the OLD approximate kernel everywhere (replay or
+//     not) -- it exists so this comparison has a NEGATIVE CONTROL: dump0 vs dump3 is expected to
+//     DIFFER on at least one case (ideally both a non-replay and a replay one, matching round 7's
+//     finding that the approximate kernel is wrong in both), proving this dump-and-cmp methodology
+//     actually detects a real difference when one exists, rather than e.g. some case silently not
+//     exercising the fast path at all (which would make every level look "identical" for the wrong
+//     reason). If dump0 and dump3 come out identical too, that is a red flag: say so, do not treat
+//     it as a second exactness win.
+// The stderr lines from aidev_fused_gdn_log_once ("aidev: AIDEV_FUSED_GDN path ran
+// (replay_inputs_present=..., kernel=...)") are each guarded by their OWN process-wide atomic, one
+// per replay_inputs_present value (round 7 fix #3 -- an earlier single-guard version could only
+// ever report the first call site hit across the whole process, which could never actually prove a
+// REPLAY call reached the fast path, since the non-replay cases[] loop always runs first in
+// main()). So a single run can now print up to two lines, and they are a precise per-level check,
+// not just "did it engage at all": level 0 -> neither line; level 1 or 2 -> both lines, every one
+// with kernel=exact; level 3 -> both lines, every one with kernel=approx. Any other combination
+// (e.g. a level-1 run missing the replay_inputs_present=yes line, or showing kernel=approx) means
+// this proof-of-execution check itself failed and the cmp results below should not be trusted
+// without investigating why first.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -246,6 +281,14 @@ static bool env_is_set(const char * name) {
     return e && atoi(e);
 }
 
+// aidevgenengine (k1exact): AIDEV_FUSED_GDN is now a level (0/1/2, see ops.cpp's aidev_fused_gdn_
+// enabled()), not just on/off -- report the real value so a dump's filename/log line can be tied
+// unambiguously back to which level produced it.
+static int env_level(const char * name) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : 0;
+}
+
 static void dump_floats(std::ofstream & out, const std::vector<float> & v) {
     out.write((const char *) v.data(), (std::streamsize) (v.size() * sizeof(float)));
 }
@@ -315,14 +358,14 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const bool flag_on = env_is_set("AIDEV_GDN_STATE_DIRECT");
-    const bool avx2_on = env_is_set("AIDEV_FUSED_GDN");
+    const bool flag_on   = env_is_set("AIDEV_GDN_STATE_DIRECT");
+    const int  gdn_level = env_level("AIDEV_FUSED_GDN"); // 0/1/2, see the k1exact comment above
 
     if (bench_mode) {
         const gdn_case decode_case = { 128, 32, 1, 1 }; // decode size: single new token
         const double ns = bench_one(decode_case, 8, 2000);
         printf("bench: AIDEV_GDN_STATE_DIRECT=%d AIDEV_FUSED_GDN=%d S_v=128 H=32 n_tokens=1 n_seqs=1 "
-               "threads=8: %.1f ns/iter (op+cpy)\n", flag_on ? 1 : 0, avx2_on ? 1 : 0, ns);
+               "threads=8: %.1f ns/iter (op+cpy)\n", flag_on ? 1 : 0, gdn_level, ns);
         return 0;
     }
 
@@ -421,10 +464,10 @@ int main(int argc, char ** argv) {
 
     if (fails == 0) {
         printf("all gdncpy checks passed (AIDEV_GDN_STATE_DIRECT=%d AIDEV_FUSED_GDN=%d)\n",
-                flag_on ? 1 : 0, avx2_on ? 1 : 0);
+                flag_on ? 1 : 0, gdn_level);
     } else {
         printf("%d gdncpy checks FAILED (AIDEV_GDN_STATE_DIRECT=%d AIDEV_FUSED_GDN=%d)\n",
-                fails, flag_on ? 1 : 0, avx2_on ? 1 : 0);
+                fails, flag_on ? 1 : 0, gdn_level);
     }
     return fails == 0 ? 0 : 1;
 }
