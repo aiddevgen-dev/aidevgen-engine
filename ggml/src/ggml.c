@@ -6796,12 +6796,20 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
 
 // ggml_dsv4_hc_post
 
-struct ggml_tensor * ggml_dsv4_hc_post(
+// aidevgenengine (hcops): shared by ggml_dsv4_hc_post and ggml_dsv4_hc_post_gated, same split as
+// ggml_dsv4_hc_pre_impl just above. `gated` and `gate_scale` are stored as op_params[1] (i32) and
+// op_params[0] (f32); the plain (ungated) constructor sets gate_scale to 0.0f, which is never read
+// by the kernel since it first checks the gated flag -- the non-gated tensor's byte image differs
+// from before only in those two previously-unset-but-already-zero op_params slots, so nothing
+// about the existing (today's) code path changes.
+static struct ggml_tensor * ggml_dsv4_hc_post_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
         struct ggml_tensor  * residual,
         struct ggml_tensor  * post,
-        struct ggml_tensor  * comb) {
+        struct ggml_tensor  * comb,
+        float                 gate_scale,
+        bool                  gated) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
     GGML_ASSERT(post->type == GGML_TYPE_F32);
@@ -6833,6 +6841,9 @@ struct ggml_tensor * ggml_dsv4_hc_post(
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
 
+    ggml_set_op_params_f32(result, 0, gate_scale);
+    ggml_set_op_params_i32(result, 1, gated ? 1 : 0);
+
     result->op     = GGML_OP_DSV4_HC_POST;
     result->src[0] = x;
     result->src[1] = residual;
@@ -6840,6 +6851,25 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[3] = comb;
 
     return result;
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        struct ggml_tensor  * comb) {
+    return ggml_dsv4_hc_post_impl(ctx, x, residual, post, comb, 0.0f, false);
+}
+
+struct ggml_tensor * ggml_dsv4_hc_post_gated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * post,
+        struct ggml_tensor  * comb,
+        float                 gate_scale) {
+    return ggml_dsv4_hc_post_impl(ctx, x, residual, post, comb, gate_scale, true);
 }
 
 // ggml_top_k_mask
