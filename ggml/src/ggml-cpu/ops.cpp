@@ -11414,11 +11414,11 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 // ggml_compute_forward_gated_delta_net
 
 // aidevgenengine (K1): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's scalar
-// code path below, byte-for-byte unchanged. 1 or 2 = the fused AVX2 path (ggml_compute_forward_
-// gated_delta_net_fast_token), used only where it is applicable (see use_fast_gdn below); every
-// configuration it cannot handle falls back to the unchanged scalar code in the same function.
-// aidevgenengine (k1guard, round 7 fix): the level (not just on/off) matters -- see use_fast_gdn's
-// comment for why 1 and 2 differ under rs_replay (replay_review_notes.md).
+// code path below, byte-for-byte unchanged. 1 or 2 = the fused AVX2 EXACT kernel (ggml_compute_
+// forward_gated_delta_net_exact_token) whenever its shape requirements are met, else scalar; 3 =
+// the OLD approximate kernel (ggml_compute_forward_gated_delta_net_fast_token), validation-only,
+// never production -- see use_fast_gdn's comment (round 7 fix #2) for the full level table and why
+// there is no longer a level that uses the approximate kernel in production.
 static int aidev_fused_gdn_enabled() {
     static int v = -1;
     if (v < 0) {
@@ -11429,8 +11429,9 @@ static int aidev_fused_gdn_enabled() {
 }
 
 // aidevgenengine: proof-of-execution logging (round 7). One-time stderr line, fired the first time
-// the fused AVX2 kernel (ggml_compute_forward_gated_delta_net_fast_token below) actually runs for a
-// token, i.e. use_fast_gdn was true at the call site. replay_inputs_present reports whether this call
+// a fused AVX2 kernel (ggml_compute_forward_gated_delta_net_exact_token or, at the validation-only
+// level 3, _fast_token below) actually runs for a token, i.e. use_fast_gdn was true at the call
+// site. replay_inputs_present reports whether this call
 // had rs_replay pending-token inputs (src_pk != NULL) -- in production MTP decode always sets
 // rs_replay, so src_pk is non-NULL on every GATED_DELTA_NET call; this line is the proof of that.
 // Guarded by a static std::atomic<int> with a relaxed exchange: one predictable branch per token
@@ -11572,8 +11573,8 @@ static void ggml_compute_forward_gated_delta_net_fast_token(
 // no macro to inherit from and so needed their own empirically-checked gate.
 #define AIDEV_K1_MULADD(acc, a, b) ((acc) = GGML_F32_VEC_FMA((acc), (a), (b)))
 
-// Eligibility (see use_fast_gdn's exact_shape check): requires S_v % GGML_F32_STEP == 0 in addition
-// to S_v % 8 == 0, so the main loop below exactly covers all S_v elements with no scalar leftover
+// Eligibility (see use_fast_gdn's aidev_gdn_exact_fits check): requires S_v % GGML_F32_STEP == 0 in
+// addition to S_v % 8 == 0, so the main loop below exactly covers all S_v elements with no scalar leftover
 // tail -- ggml_vec_dot_f32's own leftover loop ("sumf += x[i]*y[i]", vec.cpp) is a source-level
 // statement subject to the same clang-contracts/MSVC-does-not split AIDEV_HC_MULADD exists for, and
 // replicating it exactly was out of scope for this pass. S_v=128 (qwen4exp's only shape) satisfies
@@ -11748,45 +11749,44 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // on *every* call regardless of whether any tokens are actually pending -- see n_r below and
     // the gdncpy commit notes).
     //
-    // aidevgenengine (k1guard, round 7 fix): dbdbc00 (gdncpy) dropped the old "!src_pk" condition
-    // above, which let this fast path run under rs_replay (MTP decode's verify/greedy-accept path)
-    // for the first time. That is unsafe: the fast kernel is only float-tolerance-close to the
-    // scalar path it replaces (see the derivation comment above ggml_compute_forward_gated_delta_
-    // net_fast_token -- different summation order, max_abs_diff 4.768e-07, not bit-for-bit), and
-    // under replay this result feeds a greedy accept/reject decision whose correctness is exactly
-    // what is being measured; the Gated DeltaNet state is also a true recurrent state (mutated in
-    // place every step for the life of the sequence, never frozen like a KV-cache row), so that
-    // ~1e-7 deviation compounds across every later decode step instead of washing out. The read-only
-    // round-7 review (wt-logs/replay_review_notes.md) names AIDEV_FUSED_GDN as the top suspect for
-    // MTP draft acceptance falling 0.731 -> 0.431 with six flags on, specifically because of this.
-    // So: level 1 restores the pre-dbdbc00 gate (fast path only off the replay path, src_pk ==
-    // NULL -- ordinary decode/prefill, unaffected by any accept/reject decision, keeps the full
-    // speedup there); level 2 keeps today's (dbdbc00) behavior, fast path under replay too, for
-    // experiments that want the speed and can tolerate the drop -- NOT safe for production MTP.
+    // aidevgenengine (k1guard, round 7 fix #1): dbdbc00 (gdncpy) dropped the old "!src_pk"
+    // condition above, which let this fast path run under rs_replay (MTP decode's verify/
+    // greedy-accept path) for the first time. The fast kernel (ggml_compute_forward_gated_delta_
+    // net_fast_token below) is only float-tolerance-close to the scalar path it replaces (see its
+    // own derivation comment -- different summation order, max_abs_diff 4.768e-07, not
+    // bit-for-bit), so that was flagged unsafe under replay (replay_review_notes.md).
     //
-    // aidevgenengine (k1exact): the restriction above is only needed for the APPROXIMATE kernel
-    // (ggml_compute_forward_gated_delta_net_fast_token). ggml_compute_forward_gated_delta_net_
-    // exact_token (below it, same file) is bit-identical to the scalar path it replaces (see its
-    // own header comment for the derivation/proof sketch; memcmp evidence is pending the test slot,
-    // see k1fix_notes.md) for any shape with S_v % GGML_F32_STEP == 0, which S_v=128 (qwen4exp's
-    // only configuration) satisfies -- so for that shape there is nothing an accept/reject decision
-    // under replay could be made unsafe by, and level 1 is allowed to use it under replay too,
-    // same as level 2. Shapes the exact kernel does not cover (S_v % 8 == 0 but not % 32) still fall
-    // back to the approximate kernel under the k1guard restriction above (or to the scalar path
-    // entirely at level 1 under replay).
+    // aidevgenengine (round 7 fix #2, after the real round-7 measurement): round 7 ran the
+    // approximate kernel (AIDEV_FUSED_GDN=1, pre-k1exact) against base and found it differs from
+    // base in the no-drafter check (6/8 differ, 2 near_tie) AND in all 32 MTP-path prompts, with
+    // acceptance barely moved (0.816 vs 0.805) -- i.e. the approximate kernel was NOT the cause of
+    // the acceptance drop that round found (that was AIDEV_GDN_STATE_DIRECT), but it IS wrong in
+    // general, including OUTSIDE replay where k1guard's fix #1 above assumed it was harmless (no
+    // accept/reject decision rides on it there, but the judged output still differs). Its speed
+    // (+1.17%) was within noise. Conclusion: there is no case where the approximate kernel should
+    // run in production -- only the exact kernel (ggml_compute_forward_gated_delta_net_exact_token
+    // below, bit-identical to the scalar path for any shape with S_v % GGML_F32_STEP == 0, which
+    // S_v=128, qwen4exp's only configuration, satisfies) or the scalar path should.
     //
-    // Level 3 is a validation-only escape hatch, never a production setting: it forces the OLD
-    // approximate kernel under replay even for shapes the exact kernel covers (see the dispatch
-    // below), so a test can diff "scalar vs level-3" against "scalar vs level-1/2" and confirm the
-    // comparison methodology itself still detects a real difference -- without it, level 2 would
-    // use the now-exact kernel for S_v=128 same as level 1, and a test that expected level 2 to
-    // still differ from scalar (the pre-k1exact behavior) would wrongly look broken instead of
-    // showing the fix working.
+    // Levels, final:
+    //  0: off, scalar path, unchanged.
+    //  1: the exact kernel whenever the shape fits (replay or not); the scalar path otherwise --
+    //     NEVER the approximate kernel, under replay or not.
+    //  2: alias of 1 (kept so an existing AIDEV_FUSED_GDN=2 config does not silently regress to
+    //     scalar-only; there is nothing left for a separate level 2 to mean once the fast path no
+    //     longer has an unsafe case to gate against).
+    //  3: validation/negative-control only, never a production setting -- forces the OLD
+    //     approximate kernel everywhere (replay or not, any shape S_v % 8 == 0), so a test can diff
+    //     "scalar vs level 3" against "scalar vs level 1" and confirm the comparison methodology
+    //     still detects a real difference when one exists (see the dispatch below and
+    //     k1fix_notes.md).
 #if defined(__AVX2__) && defined(__FMA__)
-    const int  aidev_gdn_level       = aidev_fused_gdn_enabled();
-    const bool aidev_gdn_exact_shape = S_v % GGML_F32_STEP == 0; // see ggml_compute_forward_gated_delta_net_exact_token
-    const bool use_fast_gdn = aidev_gdn_level > 0 && !kda && K == 1 && S_v % 8 == 0 &&
-                              (aidev_gdn_exact_shape || aidev_gdn_level >= 2 || !src_pk);
+    const int  aidev_gdn_level      = aidev_fused_gdn_enabled();
+    const bool aidev_gdn_shape_ok   = !kda && K == 1 && S_v % 8 == 0; // ggml_compute_forward_gated_delta_net_{fast,exact}_token's own shape requirements
+    const bool aidev_gdn_exact_fits = S_v % GGML_F32_STEP == 0; // see ggml_compute_forward_gated_delta_net_exact_token
+    const bool aidev_gdn_use_exact  = (aidev_gdn_level == 1 || aidev_gdn_level == 2) && aidev_gdn_exact_fits;
+    const bool aidev_gdn_use_approx = aidev_gdn_level == 3; // validation-only, see the comment above
+    const bool use_fast_gdn = aidev_gdn_shape_ok && (aidev_gdn_use_exact || aidev_gdn_use_approx);
 #else
     const bool use_fast_gdn = false;
 #endif
@@ -11936,18 +11936,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             if (use_fast_gdn) {
                 aidev_fused_gdn_log_once(src_pk != nullptr);
                 const float decay = expf(g_d[0]);
-                // aidevgenengine (k1exact): prefer the bit-exact kernel whenever this shape supports
-                // it (see aidev_gdn_exact_shape above and ggml_compute_forward_gated_delta_net_
-                // exact_token's header comment) -- safe under replay regardless of level. Only a
-                // shape it does not cover (S_v % 8 == 0 but not % 32, which k1guard's own
-                // "aidev_gdn_level >= 2 || !src_pk" check already made safe to reach here) falls
-                // back to the approximate kernel (ggml_compute_forward_gated_delta_net_fast_token,
-                // its derivation comment above it, same delta[j]/attn_data[j] formulas as the
-                // scalar branch below, computed from one read of the old state instead of two --
-                // only float-tolerance-close to it, not bit-for-bit). Level 3 (validation-only, see
-                // the comment above use_fast_gdn) forces this approximate kernel even for a shape
-                // the exact one covers.
-                if (aidev_gdn_exact_shape && aidev_gdn_level != 3) {
+                // aidevgenengine (k1exact): use_fast_gdn already decided which kernel is eligible
+                // (see its comment) -- aidev_gdn_use_exact (levels 1/2, shape fits) always picks the
+                // bit-exact kernel, bit-identical to the scalar branch below for both replay and
+                // non-replay calls (round 7 found the approximate kernel wrong in both). The only
+                // other way to reach this branch is aidev_gdn_use_approx (level 3, validation-only),
+                // which always picks the OLD approximate kernel (ggml_compute_forward_gated_delta_
+                // net_fast_token, its derivation comment above it -- only float-tolerance-close to
+                // the scalar branch, not bit-for-bit) -- never both at once, since use_fast_gdn is
+                // only true for one or the other.
+                if (aidev_gdn_use_exact) {
                     ggml_compute_forward_gated_delta_net_exact_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);
                 } else {
                     ggml_compute_forward_gated_delta_net_fast_token(s_out, k_d, q_d, v_d, decay, beta_val, scale, S_v, delta, attn_data);

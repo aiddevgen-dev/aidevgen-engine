@@ -45,24 +45,30 @@
 // exactness check -- the non-replay cases[] loop and the rs_replay matrix below both already cover
 // exactly the shapes k1fix_notes.md asks for (S_v=128, H=32, n_tokens in {1,2}, with and without
 // replay inputs, keep in {false,true}), and the dump_path mechanism above already dumps both pos.
-// dest and pos.attn_out for every one of them. To check K1 bit-exactness (see ggml_compute_forward_
-// gated_delta_net_exact_token, ggml/src/ggml-cpu/ops.cpp): run this binary four times with
-// AIDEV_FUSED_GDN unset/0, =1, =2, and =3 (same AIDEV_GDN_STATE_DIRECT setting each time -- it is
-// orthogonal), each to its own dump file, then `cmp` the scalar (0) dump against the =1/=2/=3
-// dumps. On the k1exact branch, =1 and =2 both route S_v=128 through ggml_compute_forward_gated_
-// delta_net_exact_token even for the replay cases (level 1 no longer excludes replay once the shape
-// is bit-exact -- see use_fast_gdn's k1exact comment); IDENTICAL there is the exactness proof.
-// =3 is the validation-only level that forces the OLD approximate kernel under replay even for this
-// shape (same code path replay used to take before k1exact, i.e. what =2 used to do) -- it exists
-// so this comparison has a NEGATIVE CONTROL: dump0 vs dump3 is expected to DIFFER on at least one
-// replay case (the approximate kernel's known ~1e-7 deviation), proving this dump-and-cmp
-// methodology actually detects a real difference when one exists, rather than e.g. the replay cases
-// silently not exercising the fast path at all (which would make every level look "identical" for
-// the wrong reason). If dump0 and dump3 come out identical too, that is a red flag: say so, do not
-// treat it as a second exactness win.
+// dest and pos.attn_out for every one of them -- IMPORTANT that this includes the non-replay
+// cases[] loop too: round 7's real-model measurement found the approximate kernel wrong even
+// OUTSIDE replay (the no-drafter check differed from base 6/8 times), so this is not just a replay
+// check. To check K1 bit-exactness (see ggml_compute_forward_gated_delta_net_exact_token,
+// ggml/src/ggml-cpu/ops.cpp): run this binary four times with AIDEV_FUSED_GDN unset/0, =1, =2, and
+// =3 (same AIDEV_GDN_STATE_DIRECT setting each time -- it is orthogonal), each to its own dump
+// file, then `cmp` the scalar (0) dump against the =1/=2/=3 dumps.
+//   - =1 and =2 (aliases) route every case where S_v % GGML_F32_STEP == 0 (true for S_v=128, every
+//     case in this file) through ggml_compute_forward_gated_delta_net_exact_token, replay or not --
+//     dump0 vs dump1 and dump0 vs dump2 must come out IDENTICAL on EVERY case, not just the replay
+//     ones, or the exactness claim is not confirmed.
+//   - =3 is the validation-only level that forces the OLD approximate kernel everywhere (replay or
+//     not) -- it exists so this comparison has a NEGATIVE CONTROL: dump0 vs dump3 is expected to
+//     DIFFER on at least one case (ideally both a non-replay and a replay one, matching round 7's
+//     finding that the approximate kernel is wrong in both), proving this dump-and-cmp methodology
+//     actually detects a real difference when one exists, rather than e.g. some case silently not
+//     exercising the fast path at all (which would make every level look "identical" for the wrong
+//     reason). If dump0 and dump3 come out identical too, that is a red flag: say so, do not treat
+//     it as a second exactness win.
 // The stderr line from aidev_fused_gdn_log_once ("aidev: AIDEV_FUSED_GDN path ran
 // (replay_inputs_present=...)") should appear at least once per run when the flag is nonzero,
-// confirming the fast/exact/approximate kernel actually executed rather than silently falling back.
+// confirming the exact/approximate kernel actually executed rather than silently falling back --
+// and, across a run's lines, with replay_inputs_present=no for the non-replay cases[] loop and
+// =yes for the rs_replay matrix, confirming both loops actually reached the fast path.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
