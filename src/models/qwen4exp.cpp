@@ -860,11 +860,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
     rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+    // mean over the members: rows is contiguous [idx_dim, kpool, n_new], so each block's kpool member keys lie back
+    // to back in one row of the view below, and ggml_multi_add sums them left to right in one op (bit-identical
+    // to the slice loop below: cont(member 0) + member 1 + ... + member kpool-1, one f32 rounding per add)
+    // aidevgenengine: ported from ik_llama.cpp src/graphs/build_qwen4exp.cpp:353-357 (MIT), changed: our names
+    // (rows/n_new/kpool for ik's members/n_win/r), and only when the cache is in host memory: ggml_multi_add is
+    // CPU-only here, so a GPU-resident cache keeps the slice loop rather than gaining a GPU->CPU->GPU split per
+    // QSA layer
     ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+    if (kpool_cache.is_host()) {
+        GGML_ASSERT(ggml_is_contiguous(rows));
+        pooled_new = ggml_multi_add(ctx0, ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], 0), (int) kpool);
+    } else {
+        // kpool is small, so summing slices beats a transpose plus sum_rows
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
     }
     pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);

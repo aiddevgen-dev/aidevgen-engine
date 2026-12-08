@@ -609,6 +609,11 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+bool llama_memory_hybrid_idx_context::kpool_access::is_host() const {
+    const ggml_tensor * k = key_gate->view_src ? key_gate->view_src : key_gate;
+    return k->buffer != nullptr && ggml_backend_buffer_is_host(k->buffer);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
