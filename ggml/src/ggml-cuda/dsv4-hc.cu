@@ -286,12 +286,23 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * comb     = dst->src[3];
 
-    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
-    const bool          gated = gate_scale_in != nullptr;
-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
+    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain.
+    // aidevgenengine (hcops): a second, independent way to reach the same "gated" kernel: the op
+    // itself can carry the gate as an op_param (ggml_dsv4_hc_post_gated, ggml.c), used by
+    // qwen4exp's AIDEV_HC_FAST path, which builds dst->src[2] as the raw pre-sigmoid tensor
+    // directly (no SCALE -> SIGMOID -> SCALE chain for ggml_cuda_can_fuse to find, since those
+    // nodes were never built) -- without this, dst->src[2] would be read as an already-gated
+    // post weight and the result would be wrong on this backend. gate_scale_in/out (the fusion.cu
+    // pattern match) take priority when both are somehow present; they are mutually exclusive in
+    // practice (op_params-gated tensors are never fed through a SCALE -> SIGMOID -> SCALE chain).
+    const bool          fused_gated = gate_scale_in != nullptr;
+    const bool          param_gated = !fused_gated && ggml_get_op_params_i32(dst, 1) != 0;
+    const bool          gated       = fused_gated || param_gated;
+    const ggml_tensor * post        = fused_gated ? gate_scale_in->src[0] : dst->src[2];
 
-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
-    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+    const float gate_in  = fused_gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+    const float gate_out = fused_gated ? ggml_get_op_params_f32(gate_scale_out, 0) :
+                            param_gated ? ggml_get_op_params_f32(dst, 0) : 1.0f;
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);

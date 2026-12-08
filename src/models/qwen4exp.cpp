@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib> // aidevgenengine (hcops): getenv/atoi for AIDEV_HC_FAST
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -437,6 +438,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
     return { mixed, inject };
 }
 
+// aidevgenengine (hcops): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's
+// code path below (two extra graph nodes: ggml_sigmoid then ggml_scale(2.0f), feeding the
+// fused DSV4_HC_POST as a plain "post" tensor). Set to 1 = fold that sigmoid+scale into the
+// DSV4_HC_POST op itself via ggml_dsv4_hc_post_gated (see ggml_dsv4_hc_post_impl, ggml.c and
+// ggml_compute_forward_dsv4_hc_post_f32, ggml-cpu/ops.cpp), saving two graph nodes per call;
+// only takes effect on the cparams.fused_dsv4_hc_post && il >= 0 path -- the unfused path below
+// is untouched either way.
+static int aidev_hc_fast_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_HC_FAST");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         ggml_tensor * residual,
         ggml_tensor * block_out,
@@ -445,16 +462,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
-    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
-    w = ggml_scale(ctx0, w, 2.0f);
-
     ggml_tensor * cur = nullptr;
-    if (cparams.fused_dsv4_hc_post && il >= 0) {
+    if (cparams.fused_dsv4_hc_post && il >= 0 && aidev_hc_fast_enabled()) {
+        // AIDEV_HC_FAST: `inject` is the raw pre-sigmoid tensor (already carrying the 1/hc scale
+        // applied in build_hc_mix); the kernel applies 2*sigmoid(inject) internally in place of
+        // the two nodes built below, same expf-based sigmoid and the same *2.0f order (see
+        // ggml_compute_forward_dsv4_hc_post_f32's gated branch).
+        cur = ggml_dsv4_hc_post_gated(ctx0, block_out, residual, inject, nullptr, 2.0f);
+        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+    } else if (cparams.fused_dsv4_hc_post && il >= 0) {
+        // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+        ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+        w = ggml_scale(ctx0, w, 2.0f);
+
         // identity comb: every stream adds the same block output, scaled by its own weight
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
     } else {
+        // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+        ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+        w = ggml_scale(ctx0, w, 2.0f);
+
         w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
 
         ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);

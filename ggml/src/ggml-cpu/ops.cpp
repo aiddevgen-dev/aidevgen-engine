@@ -9,7 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
-#include <atomic> // aidevgenengine: std::atomic<int> one-time "path ran" stderr guards (round 7 pathlogs)
+#include <atomic> // aidevgenengine: std::atomic<int> one-time "path ran" stderr guards (pathlogs, hcops)
 #include <cfloat>
 #include <cmath>
 #include <cstdio>  // aidevgenengine: fprintf(stderr, ...) for the AIDEV_* one-time "path ran" lines (round 7)
@@ -12044,6 +12044,74 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
+// aidevgenengine (hcops): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's
+// per-element code path in both ggml_compute_forward_dsv4_hc_pre_f32 and _post_f32 below
+// (recomputes i0/idst/it with %//on every element, no SIMD), taken verbatim, byte-for-byte
+// unchanged. Set to 1 = hoist that index math to once per contiguous run of i0 (fixed it, or
+// fixed idst+it for hc_post) instead of once per element, and run the per-run embedding-dimension
+// arithmetic with AVX2 when the tensors involved are float-contiguous over i0. Also lets
+// qwen4exp's build_hc_combine (src/models/qwen4exp.cpp) build the DSV4_HC_POST node with
+// ggml_dsv4_hc_post_gated instead of two extra ggml_sigmoid/ggml_scale nodes; the gated branch in
+// ggml_compute_forward_dsv4_hc_post_f32's fast path below folds that sigmoid*scale in, bit-
+// identical to the two-node graph it replaces (see the comment there).
+static int aidev_hc_fast_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_HC_FAST");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
+// aidevgenengine (hcops): coordinator-requested proof that the AIDEV_HC_FAST path actually ran a
+// kernel (not just that the env var was read) -- one line per op the first time its fast branch
+// executes, plain fprintf(stderr) (not GGML_LOG_DEBUG, which normal server logs hide), guarded by
+// a relaxed atomic exchange so repeated decode-time calls only print once per process per op.
+// Flag off: this is never called, so nothing prints and behaviour is unaffected either way.
+static void aidev_hc_fast_log_once(std::atomic<bool> & logged, const char * detail) {
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "aidev: AIDEV_HC_FAST path ran (%s)\n", detail);
+    }
+}
+
+// aidevgenengine (hcops): cap for a small stack buffer hoisting ggml_dsv4_hc_post's per-run comb
+// row (see its AIDEV_HC_FAST path below) -- NOT a VLA (ggml/src/ggml-cpu/ops.cpp's
+// expertchunk piece hit a real MSVC VLA-rejection bug; this avoids the same class of bug). Every
+// model wired to GGML_OP_DSV4_HC_POST asserts a small hc (glm5-next.cpp/xing4-0.cpp: ==4;
+// raon1-mini.cpp: in [2,8]); if some future model exceeds this, the AVX2 comb path below simply
+// falls back to the always-correct generic scalar run (checked at runtime, never aborts).
+#define AIDEV_HC_MAX_HC 16
+
+#if defined(__AVX2__)
+// aidevgenengine (hcops): AIDEV_HC_MULADD(a,b,c) must compute a*b+c with the SAME number of
+// roundings as the scalar `sum += a*b;` single-statement reductions in the two kernels' slow path
+// below (ggml_compute_forward_dsv4_hc_pre_f32's `sum += xv * wv;` and _post_f32's `sum += rv *
+// cv;" inside the comb branch), in the ACTIVE build, so the AIDEV_HC_FAST path stays bit-identical
+// to it. This does NOT apply to _post_f32's non-comb branch (`sum = xv * pv; sum += residual;`):
+// that second statement has no multiply in it, so it is never an FMA candidate either way, and
+// the AVX2 code for it always uses a plain separate mul+add regardless of this macro.
+//
+// Checked by disassembling the real compiled object for each tree (see
+// D:\newmodeltesting\engine\wt-logs\hcops_notes.md for the evidence):
+//  - clang (cpu-clang tree, -O3 -march=native, no -ffp-contract override in this project):
+//    CONFIRMED by disassembling a probe TU built with the pinned clang 22.1.8 at these exact
+//    flags -- `sum += a*b;` compiles to vfmadd132ss/vfmadd231ss (18 FMA instructions for the two
+//    probe functions combined, 0 separate mulss+addss pairs for that reduction). Clang's default
+//    -ffp-contract=on permits fusing a*b+c within one statement even without -ffast-math, and
+//    that is exactly what happened here.
+//  - MSVC (cpu tree): default /fp:precise (the project passes neither /fp:fast nor any /fp:
+//    override, and /arch:AVX2 does not imply /fp:fast) never contracts a*b+c into one
+//    instruction regardless of /arch: -- documented MSVC /fp:precise behavior: every
+//    floating-point operation is rounded as written, which FMA contraction would violate. So
+//    `sum += a*b` always compiles to separate mulss+addss on the MSVC tree.
+#define AIDEV_HC_CLANG_CONTRACTS 1 // aidevgenengine (hcops): confirmed, see hcops_notes.md
+#if defined(__clang__) && defined(__FMA__) && AIDEV_HC_CLANG_CONTRACTS
+    #define AIDEV_HC_MULADD(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+    #define AIDEV_HC_MULADD(a, b, c) _mm256_add_ps((c), _mm256_mul_ps((a), (b)))
+#endif
+#endif // __AVX2__
+
 static void ggml_compute_forward_dsv4_hc_pre_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12084,24 +12152,102 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
-        const int64_t it = ir / n_embd;
+    if (!aidev_hc_fast_enabled()) {
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i0 = ir % n_embd;
+            const int64_t it = ir / n_embd;
 
-        float sum = 0.0f;
-        for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
-            float wv;
-            if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
-                wv = 1.0f / (1.0f + expf(-gv));
-            } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+                float wv;
+                if (gated) {
+                    const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
+                    wv = 1.0f / (1.0f + expf(-gv));
+                } else {
+                    wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                }
+                sum += xv * wv;
             }
-            sum += xv * wv;
+
+            *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        }
+        return;
+    }
+
+    // AIDEV_HC_FAST: identical per-element formula and op order to the loop above (see the
+    // AIDEV_HC_MULADD comment above for the FMA-contraction matching), just computed once per
+    // contiguous run of i0 (fixed it) instead of recomputing i0 = ir % n_embd / it = ir / n_embd
+    // on every element, and vectorized across i0 with AVX2 when x (and, if gated, the per-element
+    // gate) are float-contiguous there. The sigmoid itself is still a per-lane scalar expf() call,
+    // never a vectorized exp approximation.
+    {
+        static std::atomic<bool> logged{false};
+        char detail[64];
+        snprintf(detail, sizeof(detail), "dsv4_hc_pre n_embd=%lld hc=%lld n_tokens=%lld",
+                 (long long) n_embd, (long long) hc, (long long) n_tokens);
+        aidev_hc_fast_log_once(logged, detail);
+    }
+
+    GGML_ASSERT(nbd0 == sizeof(float)); // dst is a freshly allocated tensor: always contiguous
+    const bool x_contig = (nbx0 == sizeof(float));
+    const bool w_contig = (nbw0 == sizeof(float));
+
+    int64_t ir = ir0;
+    while (ir < ir1) {
+        const int64_t it       = ir / n_embd;
+        const int64_t i0_begin = ir % n_embd;
+        const int64_t i0_end   = MIN(n_embd, i0_begin + (ir1 - ir));
+
+        const char * x_it = (const char *) x->data       + it*nbx2;
+        const char * w_it = (const char *) weights->data + (gated ? it*nbw2 : it*nbw1);
+        float      * d_it = (float *) ((char *) dst->data + it*nbd1);
+
+        int64_t i0 = i0_begin;
+#if defined(__AVX2__)
+        if (x_contig && (!gated || w_contig)) {
+            for (; i0 + 8 <= i0_end; i0 += 8) {
+                __m256 vsum = _mm256_setzero_ps();
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const __m256 xv = _mm256_loadu_ps((const float *) (x_it + ih*nbx1) + i0);
+                    __m256 wv;
+                    if (gated) {
+                        // same scalar expf() sigmoid as the slow path above, one call per lane,
+                        // not a vectorized exp approximation (see the AIDEV_HC_MULADD comment).
+                        const float * gp = (const float *) (w_it + ih*nbw1) + i0;
+                        float gbuf[8];
+                        for (int lane = 0; lane < 8; ++lane) {
+                            gbuf[lane] = 1.0f / (1.0f + expf(-gp[lane]));
+                        }
+                        wv = _mm256_loadu_ps(gbuf);
+                    } else {
+                        const float wv_scalar = *(const float *) (w_it + ih*nbw0);
+                        wv = _mm256_set1_ps(wv_scalar);
+                    }
+                    vsum = AIDEV_HC_MULADD(xv, wv, vsum);
+                }
+                vsum = _mm256_mul_ps(vsum, _mm256_set1_ps(scale));
+                _mm256_storeu_ps(d_it + i0, vsum);
+            }
+        }
+#endif
+        for (; i0 < i0_end; ++i0) {
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = *(const float *) (x_it + ih*nbx1 + i0*nbx0);
+                float wv;
+                if (gated) {
+                    const float gv = *(const float *) (w_it + ih*nbw1 + i0*nbw0);
+                    wv = 1.0f / (1.0f + expf(-gv));
+                } else {
+                    wv = *(const float *) (w_it + ih*nbw0);
+                }
+                sum += xv * wv;
+            }
+            d_it[i0] = scale * sum;
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        ir += (i0_end - i0_begin);
     }
 }
 
@@ -12176,26 +12322,138 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
+    // aidevgenengine (hcops): read unconditionally, in BOTH the slow and fast paths below --
+    // op_params alone determine this op's semantics (whether `post` is raw and needs
+    // gate_scale*sigmoid applied), independently of AIDEV_HC_FAST, which only chooses the
+    // index-math/AVX2 restructuring of the arithmetic. ggml_dsv4_hc_post (today's plain
+    // constructor) always sets gated=false, so `pv` below is untouched (= today's exact byte
+    // image) for every tensor that exists when AIDEV_HC_FAST is off in qwen4exp.cpp (the only
+    // caller that can build a gated tensor there gates its own choice on the same flag) -- this
+    // check only matters for a gated tensor (ggml_dsv4_hc_post_gated) reaching this kernel, which
+    // must be computed correctly regardless of this process's AIDEV_HC_FAST setting.
+    const float gate_scale = ggml_get_op_params_f32(dst, 0);
+    const bool  gated      = ggml_get_op_params_i32(dst, 1) != 0;
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+    if (!aidev_hc_fast_enabled()) {
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i0     = ir % n_embd;
+            const int64_t idst   = (ir / n_embd) % hc;
+            const int64_t it     = ir / (n_embd * hc);
 
-        float sum = xv * pv;
-        if (comb) {
-            for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
-                sum += rv * cv;
+            const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
+            float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+            if (gated) {
+                pv = gate_scale * (1.0f / (1.0f + expf(-pv)));
             }
-        } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+
+            float sum = xv * pv;
+            if (comb) {
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
+                    const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                    sum += rv * cv;
+                }
+            } else {
+                sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            }
+
+            *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        }
+        return;
+    }
+
+    // AIDEV_HC_FAST: identical per-element formula and op order to the loop above (see the
+    // AIDEV_HC_MULADD comment above ggml_compute_forward_dsv4_hc_pre_f32 for the FMA-contraction
+    // matching, which applies to the comb branch's `sum += rv * cv;` below), just computed once
+    // per contiguous run of i0 (fixed idst, it) instead of recomputing i0/idst/it with %// on
+    // every element. `pv` and (when comb is non-null) the whole hc-length comb row for this
+    // (idst, it) do not depend on i0 at all, so they are read/computed exactly once per run
+    // instead of once per element. When this tensor was built by ggml_dsv4_hc_post_gated
+    // (op_params[1] != 0, qwen4exp's build_hc_combine under AIDEV_HC_FAST), `pv` additionally
+    // gets gate_scale*sigmoid(pv) applied here -- same scalar expf()-based sigmoid, same *scale
+    // order (float multiplication is exactly commutative, so gate_scale*sigmoid(x) and
+    // sigmoid(x)*gate_scale round identically) as the ggml_sigmoid + ggml_scale(2.0f) node pair
+    // this folds, computed once per run instead of being two whole extra graph nodes over
+    // [n_embd, hc, n_tokens]. The i0-wise arithmetic runs with AVX2 when x/residual are
+    // float-contiguous there (dst always is); the non-comb branch's `sum += residual_value;` has
+    // no multiply in it (never an FMA candidate either way, see the AIDEV_HC_MULADD comment), so
+    // its AVX2 form always uses a plain separate mul+add regardless of that macro.
+    // (gate_scale/gated already read above, shared with the slow path.)
+
+    {
+        static std::atomic<bool> logged{false};
+        char detail[96];
+        snprintf(detail, sizeof(detail), "dsv4_hc_post n_embd=%lld hc=%lld n_tokens=%lld gated=%d comb=%d",
+                 (long long) n_embd, (long long) hc, (long long) n_tokens, gated ? 1 : 0, comb ? 1 : 0);
+        aidev_hc_fast_log_once(logged, detail);
+    }
+
+    GGML_ASSERT(nbd0 == sizeof(float)); // dst is a freshly allocated tensor: always contiguous
+    const bool x_contig = (nbx0 == sizeof(float));
+    const bool r_contig = (nbr0 == sizeof(float));
+
+    int64_t ir = ir0;
+    while (ir < ir1) {
+        const int64_t it       = ir / (n_embd * hc);
+        const int64_t idst     = (ir / n_embd) % hc;
+        const int64_t i0_begin = ir % n_embd;
+        const int64_t i0_end   = MIN(n_embd, i0_begin + (ir1 - ir));
+
+        float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        if (gated) {
+            pv = gate_scale * (1.0f / (1.0f + expf(-pv)));
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        const char * x_it = (const char *) x->data + it*nbx1;
+        float      * d_it = (float *) ((char *) dst->data + idst*nbd1 + it*nbd2);
+
+        int64_t i0 = i0_begin;
+#if defined(__AVX2__)
+        if (x_contig && r_contig && (!comb || hc <= AIDEV_HC_MAX_HC)) {
+            const __m256 vpv = _mm256_set1_ps(pv);
+            if (comb) {
+                // hoist the hc-length comb row for this (idst, it): none of it depends on i0
+                float combv[AIDEV_HC_MAX_HC];
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    combv[isrc] = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                }
+                const char * r_it = (const char *) residual->data + it*nbr2;
+                for (; i0 + 8 <= i0_end; i0 += 8) {
+                    __m256 vsum = _mm256_mul_ps(_mm256_loadu_ps((const float *) x_it + i0), vpv);
+                    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                        const __m256 rv = _mm256_loadu_ps((const float *) (r_it + isrc*nbr1) + i0);
+                        const __m256 cv = _mm256_set1_ps(combv[isrc]);
+                        vsum = AIDEV_HC_MULADD(rv, cv, vsum);
+                    }
+                    _mm256_storeu_ps(d_it + i0, vsum);
+                }
+            } else {
+                const char * r_it = (const char *) residual->data + idst*nbr1 + it*nbr2;
+                for (; i0 + 8 <= i0_end; i0 += 8) {
+                    const __m256 xv   = _mm256_loadu_ps((const float *) x_it + i0);
+                    const __m256 rv   = _mm256_loadu_ps((const float *) r_it + i0);
+                    const __m256 vsum = _mm256_add_ps(_mm256_mul_ps(xv, vpv), rv);
+                    _mm256_storeu_ps(d_it + i0, vsum);
+                }
+            }
+        }
+#endif
+        for (; i0 < i0_end; ++i0) {
+            const float xv = *(const float *) (x_it + i0*nbx0);
+            float sum = xv * pv;
+            if (comb) {
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
+                    const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                    sum += rv * cv;
+                }
+            } else {
+                sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            }
+            d_it[i0] = sum;
+        }
+
+        ir += (i0_end - i0_begin);
     }
 }
 
