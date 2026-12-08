@@ -144,14 +144,21 @@ public:
         // the CPU backend (a CPU-only op such as ggml_multi_add then adds no backend split)
         bool is_host() const;
 
+        // aidevgenengine idxcache: true when the pooled keys have a tensor of their own (the indexer cache's V,
+        // qwen4exp), so a K row is the per-token key alone and cpy_k takes the projection as it is;
+        // false for the merged [per-token | pooled] K rows, which cpy_k must receive whole
+        bool pooled_separate() const { return pooled_sep; }
+
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        // v: the cache's V storage, null for the merged K-only layout
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * v, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        bool           pooled_sep;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
