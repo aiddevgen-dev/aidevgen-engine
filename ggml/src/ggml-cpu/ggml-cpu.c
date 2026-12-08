@@ -1690,6 +1690,61 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+// aidevgenengine: AIDEV_EXPERT_CHUNK -- global (expert, row-chunk) work queue for
+// ggml_compute_forward_mul_mat_id(), modeled on ik_llama.cpp's GGML_EXPERT_CHUNKING
+// (ggml/src/ggml.c ~19614-19689, MIT). ik's version dispatches each chunk into its own
+// iqk_mul_mat_moe microkernel library (not linked into this engine); what we take from it is
+// the *scheduling* idea -- one global queue of (expert, row-chunk) units served by a single
+// shared atomic counter, so any thread can pick up the next unit from ANY active expert,
+// instead of each expert's work being split statically 1/nth-per-thread (today's fallback
+// below when nchunk0*nchunk1 < nth*4, which is the common case at decode batch size 1-2: with
+// only 8 experts active and 1-2 tokens per expert, every expert's chunk count collapses to
+// exactly nth chunks assigned one-for-one to thread ids, so a thread that is slow on one
+// expert cannot be helped by a thread that finished its own chunk early -- the fast thread
+// just moves on to its own static share of the next expert instead).
+//
+// Exactness: this is pure scheduling. Every chunk's (ir0_start, ir0_end, ir1_start, ir1_end)
+// is computed by ggml_mul_mat_id_chunk_plan() below, the IDENTICAL formula the existing
+// per-expert fallback uses (same chunk_size/nchunk0/nchunk1/dr0/dr1, same disable_chunking
+// NUMA check), so ggml_compute_forward_mul_mat_id_one_chunk() is called with exactly the same
+// arguments -- same vec_dot calls, same inputs, same per-output accumulation (a single
+// vec_dot call per output element; there is no cross-chunk partial-sum accumulation to
+// reorder) -- either way. Only which thread executes which chunk, and when, changes.
+static int ggml_aidev_expert_chunk_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_EXPERT_CHUNK");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+// Factored out of ggml_compute_forward_mul_mat_id()'s per-expert fallback below so the
+// global queue (which needs the same formula twice: once to size the queue, once to
+// re-derive a drawn chunk's bounds) can't drift from it. nr0 is ne01 (the same for every
+// expert); nr1 is the expert's routed-row count (matrix_row_counts[cur_a]).
+static void ggml_mul_mat_id_chunk_plan(
+        int64_t nr0, int64_t nr1, int nth, bool disable_chunking,
+        int64_t * nchunk0, int64_t * nchunk1, int64_t * dr0, int64_t * dr1) {
+    int chunk_size = 16;
+    if (nr0 == 1 || nr1 == 1) {
+        chunk_size = 64;
+    }
+
+    int64_t nc0 = (nr0 + chunk_size - 1) / chunk_size;
+    int64_t nc1 = (nr1 + chunk_size - 1) / chunk_size;
+
+    if (nc0 * nc1 < nth * 4 || disable_chunking) {
+        nc0 = nr0 > nr1 ? nth : 1;
+        nc1 = nr0 > nr1 ? 1 : nth;
+    }
+
+    *nchunk0 = nc0;
+    *nchunk1 = nc1;
+    *dr0 = (nr0 + nc0 - 1) / nc0;
+    *dr1 = (nr1 + nc1 - 1) / nc1;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1741,6 +1796,12 @@ static void ggml_compute_forward_mul_mat_id(
 
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
+
+    // aidevgenengine: AIDEV_EXPERT_CHUNK global queue counter -- one shared atomic_int,
+    // cache-line padded like atomic_current_chunk above so it doesn't share a line with
+    // other threads' writes. Reserved unconditionally (one extra cache line per
+    // MUL_MAT_ID node, negligible) so wsize doesn't depend on the env var's runtime value.
+    char * global_chunk_ctr_mem = incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE, CACHE_LINE_SIZE);
 
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
@@ -1817,10 +1878,25 @@ static void ggml_compute_forward_mul_mat_id(
         *current_chunk_ctr = nth;
     }
 
+    if (ith == 0) {
+        *(atomic_int *) global_chunk_ctr_mem = nth;
+    }
+
     ggml_barrier(params->threadpool);
+
+    // AIDEV_EXPERT_CHUNK (see the comment above ggml_aidev_expert_chunk_enabled()): which
+    // experts the tiled path already fully handled, needed below to size/walk the global
+    // queue without calling ggml_compute_forward_mul_mat_id_tiled() a second time (it would
+    // recompute, and rewrite, that expert's output -- harmless since deterministic, but it
+    // would double the work). tiled()'s true/false decision is a deterministic function of
+    // (cne1, src0/src1 type, params->use_ref), so every thread computes the same values here
+    // independently; no extra barrier or shared storage is needed for it.
+    const int aidev_expert_chunk = ggml_aidev_expert_chunk_enabled();
+    bool tiled_done[n_as];
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
+        tiled_done[cur_a] = false;
 
         if (cne1 == 0) {
             continue;
@@ -1828,6 +1904,12 @@ static void ggml_compute_forward_mul_mat_id(
 
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+            tiled_done[cur_a] = true;
+            continue;
+        }
+
+        if (aidev_expert_chunk) {
+            // deferred to the global queue after this loop
             continue;
         }
 
@@ -1882,6 +1964,85 @@ static void ggml_compute_forward_mul_mat_id(
             }
 
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+        }
+    }
+
+    if (aidev_expert_chunk) {
+        // AIDEV_EXPERT_CHUNK phase 2: flatten every active, non-tiled expert's
+        // (nchunk0 x nchunk1) chunks (same ggml_mul_mat_id_chunk_plan() as the fallback
+        // above) into one global queue, served by a single shared atomic counter.
+        const bool disable_chunking = ggml_is_numa();
+        const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+
+        int64_t total_chunks = 0;
+        for (int a = 0; a < n_as; ++a) {
+            const int64_t cne1_a = matrix_row_counts[a];
+            if (cne1_a == 0 || tiled_done[a]) {
+                continue;
+            }
+            int64_t nc0, nc1, d0, d1;
+            ggml_mul_mat_id_chunk_plan(ne01, cne1_a, nth, disable_chunking, &nc0, &nc1, &d0, &d1);
+            total_chunks += nc0 * nc1;
+        }
+
+        atomic_int * global_chunk_ctr = (atomic_int *) global_chunk_ctr_mem;
+        int64_t chunk_id = ith;
+
+        while (chunk_id < total_chunks) {
+            // Map the global chunk id to (expert, local chunk index): linear scan over the
+            // (typically <= n_expert_used, worst case n_as) active experts. Cheap relative to
+            // the matmul work it's about to dispatch; see ik's reference, which does the same
+            // kind of scan for the same reason.
+            int64_t acc = 0;
+            int cur_a = -1;
+            int64_t local_chunk = 0;
+            // nchunk1 isn't needed below: ith1's ir1 bounds only need dr1/nr1, not the
+            // expert's chunk-grid width in the nr1 direction.
+            int64_t nchunk0 = 0, dr0 = 0, dr1 = 0;
+
+            for (int a = 0; a < n_as; ++a) {
+                const int64_t cne1_a = matrix_row_counts[a];
+                if (cne1_a == 0 || tiled_done[a]) {
+                    continue;
+                }
+                int64_t nc0, nc1, d0, d1;
+                ggml_mul_mat_id_chunk_plan(ne01, cne1_a, nth, disable_chunking, &nc0, &nc1, &d0, &d1);
+                const int64_t chunks_a = nc0 * nc1;
+                if (chunk_id < acc + chunks_a) {
+                    cur_a = a;
+                    local_chunk = chunk_id - acc;
+                    nchunk0 = nc0; dr0 = d0; dr1 = d1;
+                    break;
+                }
+                acc += chunks_a;
+            }
+
+            if (cur_a < 0) {
+                // total_chunks accounting above guarantees a match; defensive only.
+                break;
+            }
+
+            const int64_t nr1 = matrix_row_counts[cur_a];
+
+            const int64_t ith0 = local_chunk % nchunk0;
+            const int64_t ith1 = local_chunk / nchunk0;
+
+            const int64_t ir0_start = dr0 * ith0;
+            const int64_t ir0_end   = MIN(ir0_start + dr0, ne01);
+
+            const int64_t ir1_start = dr1 * ith1;
+            const int64_t ir1_end   = MIN(ir1_start + dr1, nr1);
+
+            const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+
+            ggml_compute_forward_mul_mat_id_one_chunk(
+                dst, src0, src1, ids, cur_a,
+                ir0_start, ir0_end, ir1_start, ir1_end,
+                src0_cur, matrix_rows, row_size_mm, src1_cont, wdata_mm
+            );
+
+            chunk_id = atomic_fetch_add_explicit(global_chunk_ctr, 1, memory_order_relaxed);
         }
     }
 
@@ -3394,6 +3555,9 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        // aidevgenengine: AIDEV_EXPERT_CHUNK global queue counter (one cache
+                        // line, reserved unconditionally -- see ggml_compute_forward_mul_mat_id())
+                        cur += CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
