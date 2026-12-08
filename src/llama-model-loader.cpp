@@ -32,6 +32,23 @@ static bool aidev_drop_pages_enabled() {
     return v != 0;
 }
 
+// aidevgenengine piece repackhead, env AIDEV_HEAD_NOREPACK. Off by default: unset or 0 keeps today's
+// behaviour byte-for-byte, including with weight repacking enabled (the output head may land in a
+// CPU extra buffer, e.g. CPU_REPACK, exactly as it does today). Set to 1 to additionally force the
+// output head ("output.weight", or the tied token_embd duplicate used as the output) into a plain,
+// host-readable CPU buffer even when repack is otherwise enabled, so llama_model::set_draft_vocab()
+// (the W8 MTP draft-vocab shortlist, src/llama-model.cpp) can keep reading it row by row without
+// requiring --no-repack. See buft_for_tensor() in llama_model_loader::create_tensor() below for where
+// this is applied; every other tensor (including other CPU_REPACK-eligible weights) is unaffected.
+static bool aidev_head_norepack_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_HEAD_NOREPACK");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v != 0;
+}
+
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
         case GGUF_FILE_VERSION_V1: return "GGUF V1 (support until nov 2023)";
@@ -1440,6 +1457,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
+            }
+        }
+
+        // aidevgenengine repackhead (AIDEV_HEAD_NOREPACK): the output head is read back row by row by
+        // llama_model::set_draft_vocab() for the MTP draft-vocab shortlist, which only works on a host
+        // buffer; a CPU extra buffer type (CPU_REPACK, AMX, KleidiAI, ...) keeps the weight in its own
+        // packed layout and refuses that. Swap it for the plain CPU buffer type of the same device --
+        // the same substitution already applied above for a cached matmul scale tensor (the
+        // is_matmul_scale branch) and in llama_model_base::load_tensors_hadamard() in llama-model.cpp.
+        // This runs for both the override path and the default select_weight_buft() path above, and for the
+        // tied token_embd-as-output duplicate (tn_tensor is remapped to LLM_TENSOR_OUTPUT for that
+        // case too), so an existing `-ot output\.weight=CPU` override now also gets a truly plain
+        // buffer instead of silently picking CPU_REPACK again.
+        if (aidev_head_norepack_enabled() && tn_tensor == LLM_TENSOR_OUTPUT && is_matmul_weight) {
+            ggml_backend_dev_t head_dev = ggml_backend_buft_get_device(buft);
+            if (head_dev && ggml_backend_dev_type(head_dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+                buft = ggml_backend_dev_buffer_type(head_dev);
             }
         }
 
