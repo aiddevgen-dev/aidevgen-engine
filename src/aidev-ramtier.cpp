@@ -421,6 +421,18 @@ private:
 
         tracker_.init(n_layer_total, n_expert, n_expert_used_max);
         tracker_.set_budget_bytes(compute_budget_bytes());
+        // Follow-up (not implemented here): ideally we'd also warn right here if the
+        // always-resident floor (dense/attention/output-head/MTP weights, ~1.7 GB for the
+        // current qwen4 dense_mixB file per engine/tools/bytes_by_group.py) already exceeds
+        // the budget this line just computed, instead of waiting for the first harvest() to
+        // (silently, before this patch) discover the budget can never be met. Not added now:
+        // that floor is a property of the loaded GGUF's tensor layout, not something this class
+        // (or ram_tier, its only caller) tracks or is handed anywhere in this file -- only
+        // routed-expert tensors are ever registered with tracker_ (see register_layer() above
+        // and aidev-ramtier-residency.h's own header comment). Computing that floor here would
+        // mean adding a new dependency (something like engine/tools/bytes_by_group.py's logic,
+        // ported to C++, or a new plumb-through from the model loader) purely for a log line,
+        // which the task that added the warning below explicitly said not to do speculatively.
         start_pool();
     }
 

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace aidev_ramtier {
@@ -201,6 +202,23 @@ public:
                 }
             }
             if (!have) {
+                // Observability only -- do NOT force an eviction here: everything still hot at
+                // this point was touched in the current harvest, so evicting it anyway could
+                // drop an expert this very step still needs (a correctness risk), not just a
+                // performance one. We only make the otherwise-silent overrun visible once; see
+                // this file's header comment / the AIDEV_* one-time proof-line convention used
+                // elsewhere in this codebase (e.g. ggml-cpu.c's ggml_aidev_rangekern_log_once()).
+                // Not per-call: resident_bytes_ stays over budget_bytes_ on every later call too
+                // (same root cause), and a line per harvest would just be log spam.
+                static bool warned_cannot_evict = false;
+                if (!warned_cannot_evict) {
+                    fprintf(stderr,
+                            "aidev: AIDEV_RAM_TIER WARNING: resident bytes (%zu) exceed budget "
+                            "(%zu) and nothing in the current harvest can be evicted -- budget is "
+                            "not being enforced\n",
+                            resident_bytes_, budget_bytes_);
+                    warned_cannot_evict = true;
+                }
                 break;
             }
             const size_t ky = key(victim_il, victim_e);
