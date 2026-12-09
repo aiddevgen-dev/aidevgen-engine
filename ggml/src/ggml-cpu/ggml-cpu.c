@@ -1304,6 +1304,12 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 // each weight superblock once for all columns. Output is bit-identical to the vec_dot path (see the kernels in
 // arch/x86/quants.c). Read once and cached; unset/0 = today's path, unchanged (rk == NULL below).
 #if defined(GGML_CPU_AIDEV_RANGEKERN)
+// aidevgenengine (piece isafix): forward declaration -- ggml_cpu_has_avx2()/ggml_cpu_has_fma() are
+// defined later in this same file (~line 5473/5529) and this file does not include ggml-cpu.h, so a
+// local extern is needed to call them from the dispatcher below (see kernel_isa_safety.md).
+extern int ggml_cpu_has_avx2(void);
+extern int ggml_cpu_has_fma(void);
+
 static int ggml_aidev_rangekern_enabled(void) {
     static int v = -1;
     if (v < 0) {
@@ -1322,6 +1328,8 @@ static int ggml_aidev_rangekern_enabled(void) {
 //    exists at 2-4 columns (MTP verify batches), so this is the one that proves that case occurred.
 static atomic_int ggml_aidev_rangekern_logged       = 0;
 static atomic_int ggml_aidev_rangekern_multi_logged = 0;
+// aidevgenengine (piece isafix): one-time proof that the runtime AVX2/FMA guard below actually ran.
+static atomic_int ggml_aidev_isafix_rangekern_logged = 0;
 
 static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
     if (atomic_exchange_explicit(&ggml_aidev_rangekern_logged, 1, memory_order_relaxed) == 0) {
@@ -1333,10 +1341,18 @@ static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
 }
 #endif
 
-// the per-range kernel for this weight type, or NULL (flag off, reference mode, type/arch not covered)
+// the per-range kernel for this weight type, or NULL (flag off, reference mode, type/arch not
+// covered, or -- aidevgenengine (piece isafix) -- the running CPU lacks AVX2/FMA, which this
+// single-variant -march=native build cannot otherwise detect; see
+// engine/wt-logs/hardening_prep/kernel_isa_safety.md)
 static ggml_rangekern_t ggml_aidev_rangekern_get(const struct ggml_compute_params * params, enum ggml_type type) {
 #if defined(GGML_CPU_AIDEV_RANGEKERN)
-    if (params->use_ref || !ggml_aidev_rangekern_enabled() || type_traits_cpu[type].vec_dot_type != GGML_TYPE_Q8_K) {
+    if (atomic_exchange_explicit(&ggml_aidev_isafix_rangekern_logged, 1, memory_order_relaxed) == 0) {
+        fprintf(stderr, "aidev: ISAFIX RANGEKERN guard active (avx2=%d fma=%d)\n", ggml_cpu_has_avx2(), ggml_cpu_has_fma());
+    }
+    if (params->use_ref || !ggml_aidev_rangekern_enabled() ||
+        !ggml_cpu_has_avx2() || !ggml_cpu_has_fma() ||
+        type_traits_cpu[type].vec_dot_type != GGML_TYPE_Q8_K) {
         return NULL;
     }
     switch (type) {

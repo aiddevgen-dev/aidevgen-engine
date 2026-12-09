@@ -12334,6 +12334,16 @@ static void aidev_hc_fast_log_once(std::atomic<bool> & logged, const char * deta
     }
 }
 
+// aidevgenengine (piece isafix): one-time proof, per guard site, that the runtime AVX2 check added
+// to each #if defined(__AVX2__) block below actually ran, same relaxed-exchange discipline as
+// aidev_hc_fast_log_once above. See engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+static void aidev_isafix_hc_fast_log_once(std::atomic<bool> & logged, const char * which) {
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "aidev: ISAFIX HC_FAST guard active (%s, avx2=%d fma=%d)\n",
+                which, ggml_cpu_has_avx2(), ggml_cpu_has_fma());
+    }
+}
+
 // aidevgenengine (hcops): cap for a small stack buffer hoisting ggml_dsv4_hc_post's per-run comb
 // row (see its AIDEV_HC_FAST path below) -- NOT a VLA (ggml/src/ggml-cpu/ops.cpp's
 // expertchunk piece hit a real MSVC VLA-rejection bug; this avoids the same class of bug). Every
@@ -12465,7 +12475,16 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
 
         int64_t i0 = i0_begin;
 #if defined(__AVX2__)
-        if (x_contig && (!gated || w_contig)) {
+        // aidevgenengine (piece isafix): runtime guard -- this single-variant -march=native build
+        // bakes __AVX2__ in from the BUILD machine, so without this check the AVX2 block below would
+        // run unconditionally even on an end-user CPU without AVX2 (SIGILL). The scalar loop right
+        // after already handles the full range correctly when this is false. See
+        // engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+        {
+            static std::atomic<bool> isafix_logged{false};
+            aidev_isafix_hc_fast_log_once(isafix_logged, "dsv4_hc_pre");
+        }
+        if (ggml_cpu_has_avx2() && x_contig && (!gated || w_contig)) {
             for (; i0 + 8 <= i0_end; i0 += 8) {
                 __m256 vsum = _mm256_setzero_ps();
                 for (int64_t ih = 0; ih < hc; ++ih) {
@@ -12669,7 +12688,14 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 
         int64_t i0 = i0_begin;
 #if defined(__AVX2__)
-        if (x_contig && r_contig && (!comb || hc <= AIDEV_HC_MAX_HC)) {
+        // aidevgenengine (piece isafix): runtime guard, same reasoning as dsv4_hc_pre's AVX2 block
+        // above -- the scalar loop right after already handles the full range correctly when this
+        // is false. See engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+        {
+            static std::atomic<bool> isafix_logged{false};
+            aidev_isafix_hc_fast_log_once(isafix_logged, "dsv4_hc_post");
+        }
+        if (ggml_cpu_has_avx2() && x_contig && r_contig && (!comb || hc <= AIDEV_HC_MAX_HC)) {
             const __m256 vpv = _mm256_set1_ps(pv);
             if (comb) {
                 // hoist the hc-length comb row for this (idst, it): none of it depends on i0
