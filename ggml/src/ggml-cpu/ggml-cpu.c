@@ -1347,11 +1347,13 @@ static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
 // engine/wt-logs/hardening_prep/kernel_isa_safety.md)
 static ggml_rangekern_t ggml_aidev_rangekern_get(const struct ggml_compute_params * params, enum ggml_type type) {
 #if defined(GGML_CPU_AIDEV_RANGEKERN)
+    if (params->use_ref || !ggml_aidev_rangekern_enabled()) {
+        return NULL;
+    }
     if (atomic_exchange_explicit(&ggml_aidev_isafix_rangekern_logged, 1, memory_order_relaxed) == 0) {
         fprintf(stderr, "aidev: ISAFIX RANGEKERN guard active (avx2=%d fma=%d)\n", ggml_cpu_has_avx2(), ggml_cpu_has_fma());
     }
-    if (params->use_ref || !ggml_aidev_rangekern_enabled() ||
-        !ggml_cpu_has_avx2() || !ggml_cpu_has_fma() ||
+    if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() ||
         type_traits_cpu[type].vec_dot_type != GGML_TYPE_Q8_K) {
         return NULL;
     }
