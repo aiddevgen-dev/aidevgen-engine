@@ -6,9 +6,10 @@
 // clear message on stderr and exit(1) instead of letting the first such instruction raise
 // SIGILL (0xC000001D on Windows) with no useful diagnostic.
 //
-// Gated by the AIDEV_ISA_CHECK env var, read once and cached; unset or 0 (default): this
-// function returns immediately, today's behaviour (crash-on-illegal-instruction on too old a
-// CPU) is unchanged.
+// Gated by the AIDEV_ISA_CHECK env var, read once and cached; unset now defaults to
+// enabled (flipped 2026-12-09 -- off-by-default meant this guard protected nobody in an
+// unmodified distribution, see engine/wt-logs/hardening_prep/ggml_native_portability.md,
+// "Gap 1"); AIDEV_ISA_CHECK=0 still explicitly disables it.
 //
 // Implemented in aidev-isa-check.cpp, a translation unit of its own on purpose: src/
 // (the `llama` CMake target) is never given the elevated architecture flags
