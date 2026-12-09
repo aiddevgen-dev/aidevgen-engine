@@ -4,7 +4,9 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <atomic> // aidevgenengine (qsahoist): one-time stderr proof-line guard for AIDEV_QSAHOIST
 #include <cinttypes>
+#include <cstdio>  // aidevgenengine (qsahoist): fprintf for the AIDEV_QSAHOIST one-time proof line
 #include <cstdlib> // aidevgenengine (hcops): getenv/atoi for AIDEV_HC_FAST
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -844,12 +846,48 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
+    // aidevgenengine (AIDEV_QSAHOIST, piece qsahoist): build_qsa_sel's lightning-indexer weights-scale
+    // constant and fused_top_k_mask keep-mask constant are per-ubatch-invariant (same hparams/cparams-only
+    // shape and value for every QSA layer sharing this kpool input), not per-layer, so AIDEV_QSAHOIST=1
+    // builds each once here -- alongside the other per-ubatch kpool inputs above -- instead of
+    // build_qsa_sel calling ggml_fill() fresh every layer. nullptr (default, AIDEV_QSAHOIST unset/0)
+    // means build_qsa_sel keeps its original per-layer ggml_fill() calls, byte-for-byte unchanged.
+    ggml_tensor * idx_weights = nullptr; // F32 [n_idx_h, n_tokens], filled with 1/sqrt(idx_dim)
+    ggml_tensor * sel_keep    = nullptr; // [n_kv] (type_mask), filled with 0.0f; built only when fused_top_k_mask
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
 };
+
+// aidevgenengine (piece qsahoist): read once and cached, see BRIEF.md rule 1. 0/unset (default) =
+// today's code path, byte-for-byte unchanged (build_qsa_sel calls ggml_fill() fresh every QSA layer
+// to build the indexer weights-scale constant and, on the fused_top_k_mask path, the keep-mask
+// constant). 1 = build_inp_kpool() builds both once per ubatch instead, and every qualifying layer
+// reuses the same tensor by reference -- same shape, same constant value, N ggml_fill() nodes
+// becoming 1 (see node_diff_and_elision_scope.md).
+static bool aidev_qsahoist_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_QSAHOIST");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v == 1;
+}
+
+// aidevgenengine (piece qsahoist): coordinator-requested proof the hoisted path actually ran (not
+// just that the env var was read) -- one line, the first ubatch whose kpool input is built with the
+// flag on, plain fprintf(stderr) (as every other AIDEV_* proof line in this project), guarded by a
+// relaxed atomic exchange so it prints at most once per process. Flag off: never called, nothing
+// prints, behaviour unaffected.
+static void aidev_qsahoist_log_once() {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "aidev: AIDEV_QSAHOIST path ran (indexer weights/keep hoisted once per ubatch)\n");
+    }
+}
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
@@ -880,6 +918,28 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+
+    if (aidev_qsahoist_enabled()) {
+        // aidevgenengine (AIDEV_QSAHOIST): hoist build_qsa_sel's two per-layer ggml_fill() constants
+        // here, built once per ubatch instead of once per QSA layer -- see the comment on
+        // llm_graph_input_kpool::idx_weights/sel_keep above. Same shape and value build_qsa_sel's own
+        // fresh ggml_fill() calls would produce; only the node COUNT changes (N -> 1), not the content.
+        const int64_t idx_dim = hparams.indexer_head_size;
+        const int64_t n_idx_h = hparams.indexer_n_head;
+
+        inp->idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens),
+                1.0f/sqrtf((float) idx_dim));
+        ggml_build_forward_expand(gf, inp->idx_weights);
+
+        if (cparams.fused_top_k_mask) {
+            // flash attention requires an f16 mask, matching build_qsa_sel's own type_mask choice
+            const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            inp->sel_keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp->n_kv), 0.0f);
+            ggml_build_forward_expand(gf, inp->sel_keep);
+        }
+
+        aidev_qsahoist_log_once();
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -980,7 +1040,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    // aidevgenengine (AIDEV_QSAHOIST): reuse the once-per-ubatch constant build_inp_kpool() built
+    // (same shape/value) when hoisted; nullptr (flag off) falls back to the original per-layer fill
+    ggml_tensor * weights = inp_kpool->idx_weights ? inp_kpool->idx_weights
+        : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
@@ -996,7 +1059,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        // aidevgenengine (AIDEV_QSAHOIST): reuse the once-per-ubatch constant build_inp_kpool() built
+        // (same shape/value) when hoisted; nullptr (flag off) falls back to the original per-layer fill
+        ggml_tensor * keep = inp_kpool->sel_keep ? inp_kpool->sel_keep
+            : ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
