@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "aidev_resume_sweep.h" // aidevgenengine piece O4 (resume) hardening: orphaned temp-file sweep
 
 #include "build-info.h"
 #include "common.h"
@@ -101,6 +102,18 @@ inline state & g() {
     return s;
 }
 
+// hardening (round 10 prep, continuous_uptime_scope.md section 1b): run the orphaned-temp-file
+// sweep (aidev_resume_sweep.h) once, at the point the resume directory is first opened, and log
+// a one-line summary if anything was removed. The scan/removal logic itself lives in that header,
+// extracted out so it can be unit-tested on its own without pulling in the rest of the server.
+inline void sweep_orphaned_tmp_and_log(const std::string & dir) {
+    const sweep_result r = sweep_orphaned_tmp(dir);
+    if (r.n_removed > 0) {
+        SRV_INF("resume: startup sweep removed %llu orphaned temp file(s) (%.2f MiB freed)\n",
+                (unsigned long long) r.n_removed, r.bytes_removed / (1024.0 * 1024.0));
+    }
+}
+
 // AIDEV_RESUME_DIR=<dir>: feature on when set and non-empty (rule: env var read once and cached)
 inline bool enabled() {
     auto & s = g();
@@ -113,6 +126,7 @@ inline bool enabled() {
             if (!ec) {
                 s.dir = d;
                 s.on  = 1;
+                sweep_orphaned_tmp_and_log(s.dir);
             }
         }
         const char * m = getenv("AIDEV_RESUME_MAX_GB");
