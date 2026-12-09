@@ -133,7 +133,12 @@ void aidev_isa_check() {
     static int enabled = -1;
     if (enabled < 0) {
         const char * e = getenv("AIDEV_ISA_CHECK");
-        enabled = e && atoi(e) ? 1 : 0;
+        // AIDEV_ISA_CHECK (hardening, 2026-12-09): default flipped from off to on --
+        // unset used to mean disabled, so this guard protected nobody in an unmodified
+        // distribution (engine/wt-logs/hardening_prep/ggml_native_portability.md, "Gap
+        // 1"); unset now means enabled, AIDEV_ISA_CHECK=0 still explicitly disables it,
+        // and any other explicitly-set value keeps its prior on/off meaning unchanged.
+        enabled = e ? (atoi(e) ? 1 : 0) : 1;
     }
     if (!enabled) {
         return;
