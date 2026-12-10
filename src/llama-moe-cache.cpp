@@ -505,7 +505,13 @@ struct llama_moe_cache::impl {
         const bool split_by_free = tensor_split == nullptr ||
             std::all_of(tensor_split, tensor_split + model.n_devices(), [](float x) { return x == 0.0f; });
         double split_sum = 0.0;
-        for (device & d : devices) {
+        // per-device free VRAM as queried below, kept aside (unaffected by the split_sum==0 equal-split
+        // fallback further down) so the pre-flight check right after this loop always compares against
+        // the real queried value, never the post-fallback placeholder ratio.
+        std::vector<size_t> dev_free(devices.size(), 0);
+        std::vector<bool>   dev_free_known(devices.size(), false);
+        for (size_t i = 0; i < devices.size(); ++i) {
+            device & d = devices[i];
             if (d.host_bytes == 0) {
                 continue;
             }
@@ -515,12 +521,57 @@ struct llama_moe_cache::impl {
                 size_t total;
                 ggml_backend_dev_memory(dev, &free, &total);
                 d.split = (double) free;
+                // (0, 0) means the backend could not report memory info (e.g. cudaMemGetInfo failed), not
+                // that the device genuinely has zero free bytes -- do not treat that as real data below.
+                if (free != 0 || total != 0) {
+                    dev_free[i]       = free;
+                    dev_free_known[i] = true;
+                }
             } else {
                 const auto it = std::find_if(model.devices.begin(), model.devices.end(), [&](const llama_device & ld) { return ld.dev == dev; });
                 GGML_ASSERT(it != model.devices.end());
                 d.split = (double) tensor_split[it - model.devices.begin()];
             }
             split_sum += d.split;
+        }
+        // Pre-flight VRAM check: --moe-cache-mib is a fixed, user/launcher-supplied size that is otherwise
+        // only validated deep into this constructor (the per-group budget check and the global "too small"
+        // throw below, plus the actual GPU buffer allocation further down, all of which run after the model's
+        // dense weights and KV cache are already resident on this device). Warn here instead, right where the
+        // real ggml_backend_dev_memory() query above already happens, so an undersized value is reported as
+        // early as this call order allows -- before the per-group bank setup and the real allocation attempt.
+        //
+        // Caveat: "free" here already accounts for the model weights and KV cache allocated on this device
+        // earlier in llama_context::impl's constructor, but NOT for the ggml_backend_sched compute graph
+        // buffers, which are reserved only after this MoE cache constructor returns (sched_reserve() in
+        // llama-context.cpp runs after the `moe_cache = std::make_unique<...>` call). So this is an optimistic
+        // upper bound on the headroom actually available once the compute buffers are also in place; the
+        // 90% threshold below leaves some margin for that rather than warning only at the exact limit.
+        //
+        // This is advisory only (LLAMA_LOG_WARN, not a throw): the existing per-group/global checks already
+        // degrade gracefully or throw a clear exception when the cache truly does not fit, and this estimate
+        // can be optimistic (see caveat above), so turning it into a hard failure here could reject configs
+        // that the existing logic would have accepted. Only runs for the default free-memory split (not when
+        // --tensor-split pins explicit ratios, which does not query free memory at all) and only when the
+        // device actually reported usable memory info.
+        if (split_by_free && split_sum > 0.0) {
+            constexpr double k_moe_cache_vram_warn_frac = 0.90;
+            for (size_t i = 0; i < devices.size(); ++i) {
+                if (!dev_free_known[i]) {
+                    continue;
+                }
+                const double share_bytes = (double) size * devices[i].split / split_sum;
+                const double free_bytes  = (double) dev_free[i];
+                if (share_bytes > k_moe_cache_vram_warn_frac * free_bytes) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(devices[i].backend);
+                    LLAMA_LOG_WARN(
+                        "%s: MoE cache share for device %s would be %.0f MiB, but only %.0f MiB of VRAM is "
+                        "free there right now (before the compute graph buffers are allocated) -- this is "
+                        "likely too large for this device and may fail to allocate later in startup; "
+                        "consider lowering --moe-cache-mib\n",
+                        __func__, ggml_backend_dev_name(dev), share_bytes/1024.0/1024.0, free_bytes/1024.0/1024.0);
+                }
+            }
         }
         if (split_sum == 0.0) {
             // the devices do not report their free memory
