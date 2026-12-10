@@ -174,8 +174,7 @@ json server_slot_stats::to_json() const {
 std::string random_string() {
     static const std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
 
-    std::random_device rd;
-    std::mt19937 generator(rd());
+    static thread_local std::mt19937 generator(std::random_device{}());
 
     std::string result(32, ' ');
 
