@@ -2011,6 +2011,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
+    // aidevgenengine: RAM tier floor (piece "ramfloor"). done_getting_tensors() just above is this
+    // loader's hard sync point: every create_tensor() call for this load has already happened (it
+    // asserts/accounts for n_created vs the declared tensor count), so every tensor in
+    // ml.weights_map now has its final name, type and shape -- enough for ggml_nbytes(), even
+    // though actual tensor DATA has not been read yet (irrelevant here: byte counting only needs
+    // shape+type).
+    //
+    // This must run here, not later near this function's `return true` (where it was first
+    // placed, and measured wrong): added stderr instrumentation at both the old spot and inside
+    // ram_tier::register_layer()'s first call showed register_layer() -- which reads the floor via
+    // compute_budget_bytes() -- actually fires from a measurement/calibration graph build that
+    // happens during load_tensors() itself, well before load_all_data()/load_tensors_hadamard() or
+    // this function's end are reached. A hook placed after that point commits the floor too late:
+    // compute_budget_bytes() would already have read (and, via its one-time-per-process nature,
+    // permanently locked in the consequences of) a floor of zero. This point, immediately after
+    // done_getting_tensors(), is the earliest moment every tensor's size is known, which empirical
+    // re-measurement confirmed precedes that first register_layer() call. All three calls are
+    // no-ops when AIDEV_RAM_TIER is unset (rule 1 in BRIEF.md).
+    aidev_ramtier::begin_model_floor();
+    for (const auto & [name, w] : ml.weights_map) {
+        aidev_ramtier::note_model_tensor_for_floor(name.c_str(), ggml_nbytes(w.tensor));
+    }
+    aidev_ramtier::commit_model_floor();
+
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 

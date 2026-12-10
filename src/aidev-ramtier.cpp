@@ -59,6 +59,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -183,21 +184,84 @@ size_t free_ram_bytes() {
 #endif
 }
 
+// ---------------------------------------------------------------------------------------------
+// model floor: bytes of the loaded GGUF's own tensors that register_layer() never sees (so this
+// tracker can neither account for nor evict them), sized once per model load and subtracted from
+// compute_budget_bytes()'s result below. See aidev-ramtier.h's comment on begin_model_floor() /
+// note_model_tensor_for_floor() / commit_model_floor() for the call sequence and why; llama-
+// model.cpp's load_tensors() is the call site.
+//
+// g_floor_pending accumulates while llama-model.cpp loops over this load's tensors; g_floor_bytes
+// is the last committed total compute_budget_bytes() actually reads. Both are only ever written
+// by the model-loading thread, and strictly before that same model's first register_layer() call
+// (load_tensors() must return before the graph that calls register_layer() can be built), so a
+// relaxed store/load is enough -- no concurrent writer, and the one reader that matters
+// (compute_budget_bytes(), called from ensure_capacity()/harvest() under ram_tier's own mutex)
+// only runs after commit_model_floor() has already happened-before it on the same thread of
+// execution that drove the load.
+// ---------------------------------------------------------------------------------------------
+
+std::atomic<size_t> g_floor_pending{0};
+std::atomic<size_t> g_floor_bytes{0};
+
+bool name_ends_with(const char * s, const char * suffix) {
+    const size_t ls = strlen(s);
+    const size_t lf = strlen(suffix);
+    return ls >= lf && strcmp(s + (ls - lf), suffix) == 0;
+}
+
+// Port of engine/tools/bytes_by_group.py's RE_EXPERTS / classify(): the ONLY tensors
+// register_layer() ever hands this tracker are a layer's routed-expert weight tensors (see that
+// function above and aidev-ramtier-residency.h's own header comment) -- every other tensor
+// (what the Python script buckets as dense / mtp_layer / output_head / other) is floor, and the
+// floor only needs their combined total, not the per-bucket breakdown, so this collapses straight
+// to the one predicate that matters.
+bool is_routed_expert_tensor(const char * name) {
+    return name_ends_with(name, ".ffn_gate_exps.weight")   ||
+           name_ends_with(name, ".ffn_up_exps.weight")     ||
+           name_ends_with(name, ".ffn_down_exps.weight")   ||
+           name_ends_with(name, ".ffn_gate_up_exps.weight");
+}
+
+// Never lets the floor alone (or noise/rounding around it) starve expert residency down to
+// nothing: if the floor would consume the whole naive budget (e.g. AIDEV_RAM_TIER=<small GiB> on
+// a box too small for this model), leave this much room for experts rather than clamping to 0,
+// which evict_if_over_budget() would otherwise treat as "evict everything, forever."
+constexpr size_t MIN_EXPERT_BUDGET_BYTES = 256ull << 20; // 256 MiB
+
+size_t subtract_model_floor(size_t budget) {
+    if (budget == SIZE_MAX) {
+        return budget; // unbounded (fail-open) budget stays unbounded
+    }
+    const size_t floor = g_floor_bytes.load(std::memory_order_relaxed);
+    if (floor == 0) {
+        return budget; // not committed yet (or genuinely zero) -- unchanged, same as before this patch
+    }
+    return budget > floor + MIN_EXPERT_BUDGET_BYTES ? budget - floor : MIN_EXPERT_BUDGET_BYTES;
+}
+
 // Recomputed once per process (not per token): RAM tiering targets the steady-state working
 // set, not a number that should jitter as the OS reclaims/returns pages mid-conversation.
 size_t compute_budget_bytes() {
     const env_config & cfg = get_env_config();
     if (cfg.mode == mode_t::fixed_gib) {
         const double bytes = cfg.fixed_gib * (double) (1ull << 30);
-        return bytes >= (double) SIZE_MAX ? SIZE_MAX : (size_t) bytes;
+        const size_t budget = bytes >= (double) SIZE_MAX ? SIZE_MAX : (size_t) bytes;
+        return subtract_model_floor(budget);
     }
     const size_t rss = process_rss_bytes();
     const size_t free_ram = free_ram_bytes();
     if (free_ram == 0) {
         return SIZE_MAX; // unknown: fail open to today's unmanaged-mmap behaviour
     }
-    const double budget = (double) rss + (double) free_ram * 0.88;
-    return budget >= (double) SIZE_MAX ? SIZE_MAX : (size_t) budget;
+    const double raw = (double) rss + (double) free_ram * 0.88;
+    const size_t budget = raw >= (double) SIZE_MAX ? SIZE_MAX : (size_t) raw;
+    // rss above already includes the floor (this model's always-resident tensors are loaded
+    // long before compute_budget_bytes() is first called -- see the call site comment), but
+    // resident_bytes_ in aidev-ramtier-residency.h, what this budget is actually compared
+    // against, counts only hot *expert* bytes. Subtracting the floor here cancels its
+    // contribution back out of rss, leaving what is genuinely left over for expert residency.
+    return subtract_model_floor(budget);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -420,19 +484,15 @@ private:
         layers_.assign((size_t) n_layer_, layer_experts{});
 
         tracker_.init(n_layer_total, n_expert, n_expert_used_max);
+        // compute_budget_bytes() now subtracts the always-resident floor (dense/attention/
+        // output-head/MTP weights -- everything except the routed-expert tensors registered
+        // above) before returning, via g_floor_bytes, committed once per model load by
+        // llama-model.cpp's load_tensors() through begin_model_floor()/
+        // note_model_tensor_for_floor()/commit_model_floor() (see aidev-ramtier.h). That call
+        // always completes before this ensure_capacity() call (register_layer() -> here only
+        // runs from graph build, which starts after the model has fully loaded), so the floor
+        // is already committed by the time this line reads it.
         tracker_.set_budget_bytes(compute_budget_bytes());
-        // Follow-up (not implemented here): ideally we'd also warn right here if the
-        // always-resident floor (dense/attention/output-head/MTP weights, ~1.7 GB for the
-        // current qwen4 dense_mixB file per engine/tools/bytes_by_group.py) already exceeds
-        // the budget this line just computed, instead of waiting for the first harvest() to
-        // (silently, before this patch) discover the budget can never be met. Not added now:
-        // that floor is a property of the loaded GGUF's tensor layout, not something this class
-        // (or ram_tier, its only caller) tracks or is handed anywhere in this file -- only
-        // routed-expert tensors are ever registered with tracker_ (see register_layer() above
-        // and aidev-ramtier-residency.h's own header comment). Computing that floor here would
-        // mean adding a new dependency (something like engine/tools/bytes_by_group.py's logic,
-        // ported to C++, or a new plumb-through from the model loader) purely for a log line,
-        // which the task that added the warning below explicitly said not to do speculatively.
         start_pool();
     }
 
@@ -602,6 +662,29 @@ bool prefetch_enabled() {
 
 bool force_mmap() {
     return enabled();
+}
+
+void begin_model_floor() {
+    if (!enabled()) {
+        return;
+    }
+    g_floor_pending.store(0, std::memory_order_relaxed);
+}
+
+void note_model_tensor_for_floor(const char * name, size_t n_bytes) {
+    if (!enabled() || !name) {
+        return;
+    }
+    if (!is_routed_expert_tensor(name)) {
+        g_floor_pending.fetch_add(n_bytes, std::memory_order_relaxed);
+    }
+}
+
+void commit_model_floor() {
+    if (!enabled()) {
+        return;
+    }
+    g_floor_bytes.store(g_floor_pending.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void register_layer(int il, int64_t n_expert, int n_expert_used_max, int n_layer_total,
