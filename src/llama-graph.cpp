@@ -19,6 +19,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cinttypes>
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -595,7 +597,25 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
-        GGML_ASSERT(n_rep <= n_pend);
+
+        // n_rep is live per-sequence bookkeeping (how many tokens of the recurrent state this
+        // sequence has pending replay), not a fixed config constant like n_pend (cparams.n_rs_seq + 1,
+        // baked into the graph at build time). A mismatch here means the pending-replay buffers
+        // (rep_n, rep_cols, and the pk/pv/pgb views sized by n_pend in build_recurrent_attn_replay())
+        // would be read/written out of bounds downstream -- aidevgenengine (mtpcrash): this used to be
+        // GGML_ASSERT, which is abort()/SIGABRT and takes down the whole process (and every other
+        // slot's in-flight request with it) instead of just this one. Throwing here instead lets the
+        // existing decode()-failure path in tools/server/server-context.cpp catch it, log it, and
+        // cleanly error out just the slots batched into this decode step via abort_all_slots() ->
+        // send_error(ERROR_TYPE_SERVER), the same pattern already used for every other mid-decode
+        // failure (OOM, backend errors, etc.) -- the process keeps serving new requests.
+        if (n_rep > n_pend) {
+            throw std::runtime_error(format(
+                    "llm_graph_input_rs::set_input_rep: seq %" PRId64 " has %" PRId64 " recurrent-state "
+                    "tokens pending replay, more than this graph's capacity of %" PRId64 " (n_rs_seq + 1); "
+                    "refusing to read/write past the pending-replay buffers",
+                    s, n_rep, n_pend));
+        }
 
         reps[s] = n_rep;
 

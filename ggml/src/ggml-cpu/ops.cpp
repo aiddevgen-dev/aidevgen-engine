@@ -11963,6 +11963,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+            // aidevgenengine (mtpcrash): src_n_rep's only producer, llm_graph_input_rs::set_input_rep()
+            // (src/llama-graph.cpp), now rejects an out-of-range value with a thrown exception before it
+            // is ever written here, so this should be unreachable from a request; kept as a cheap,
+            // genuinely internal sanity check (not converted to a throw -- this runs per-thread inside the
+            // CPU compute dispatch, where a C++ exception can't safely cross back to the caller).
             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
 
             const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
