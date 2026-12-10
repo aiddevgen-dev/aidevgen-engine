@@ -43,6 +43,35 @@ bool prefetch_enabled();
 // page in/out of; a model loaded fully into anonymous RAM gives us nothing to release.
 bool force_mmap();
 
+// llama-model.cpp load_tensors(), right after ml.done_getting_tensors() (every tensor this load
+// created now has its final name and final ggml_nbytes, even though data has not been read yet --
+// see the call site for why it must be this early and not later, e.g. near this function's
+// `return true`): three calls that size this model's "floor" -- the bytes of every tensor
+// register_layer() below
+// never sees (dense/attention/token-embedding/MTP/output-head weights; everything except the
+// routed-expert tensors, the only kind register_layer() hands this tracker) -- so
+// compute_budget_bytes() can subtract it from the naive RSS+free-RAM budget. Without this, that
+// budget is compared against resident_bytes_ (expert-only, aidev-ramtier-residency.h) while
+// itself measuring the whole process's allowance, silently assuming the floor is free to spend on
+// experts too.
+//   begin_model_floor()                    resets the accumulator (call first, once per load).
+//   note_model_tensor_for_floor(name, n)   call once per tensor this load created; classifies by
+//                                           the same name-pattern rule as engine/tools/
+//                                           bytes_by_group.py's classify()/RE_EXPERTS and adds n
+//                                           to the running total unless the name is a routed-
+//                                           expert tensor.
+//   commit_model_floor()                   commits the running total as this model's floor (call
+//                                           last, once per load). A later model's three calls
+//                                           replace the previous floor, not add to it, and always
+//                                           finish (load_tensors() runs to completion) before that
+//                                           model's first register_layer() call, so there is no
+//                                           window where a stale floor from a different model is
+//                                           in effect.
+// All three are no-ops when disabled.
+void begin_model_floor();
+void note_model_tensor_for_floor(const char * name, size_t n_bytes);
+void commit_model_floor();
+
 // llama-graph.cpp build_moe_ffn, near build_lookup: registers layer il's expert weight tensors
 // (any pointer may be null if that layout is not used for this model) so later prefetch/eviction
 // can compute per-expert byte ranges from tensor->data and tensor->nb[2]. n_expert is the pool
