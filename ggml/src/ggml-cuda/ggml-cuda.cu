@@ -225,6 +225,99 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
     return err;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// AIDEV_GPU_CC_CHECK (GPU analog of src/aidev-isa-check.cpp's CPU ISA guard; see
+// src/aidev-gpu-cc-check.h for the full rationale and the llama_backend_init() call site that
+// reaches this code through the backend registry). Restricted to plain NVIDIA CUDA builds:
+// HIP (ROCm) and MUSA identify architectures by a completely different scheme (gcnArchName
+// target IDs / their own GGML_CUDA_CC_OFFSET_* namespaces, see ggml_cuda_parse_id() below and
+// common.cuh) and are not affected by CMAKE_CUDA_ARCHITECTURES=native the way plain CUDA is.
+//
+// Trivial no-op kernel: its only purpose is to be launched on a real device so
+// cudaGetLastError()/cudaDeviceSynchronize() below can report cudaErrorNoKernelImageForDevice
+// if this binary has no device code covering that device's compute capability. A real kernel
+// launch is used rather than a static comparison against __CUDA_ARCH_LIST__ (also read below,
+// but only to name what the binary targets in the error message) because a build that embeds
+// PTX alongside SASS can sometimes run, via driver JIT, on an architecture newer than anything
+// literally listed in __CUDA_ARCH_LIST__ -- only the driver itself can say for certain whether
+// a given device is actually covered. Verified end-to-end against this project's own RTX 3060
+// (compute capability 8.6): a build compiled with only `-gencode arch=compute_75,code=sm_75`
+// (SASS-only, no embedded PTX) correctly reports cudaErrorNoKernelImageForDevice when this
+// kernel is launched on that real GPU, and a build compiled for `-gencode
+// arch=compute_86,code=sm_86` (matching it) does not -- see this task's report for the
+// standalone test file.
+static __global__ void aidev_gpu_cc_probe_kernel() {}
+
+// Probes one physical device; returns true if it is supported (or if some unrelated error
+// occurred -- not this check's concern, existing CUDA_CHECK call sites elsewhere will catch
+// that on their own), false only for a confirmed cudaErrorNoKernelImageForDevice, with
+// *message filled in (always NUL-terminated, truncated if message_size is too small).
+static bool aidev_gpu_cc_check_one_device(int physical_device_id, char * message, size_t message_size) {
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, physical_device_id) != cudaSuccess) {
+        return true; // can't even query it here; other CUDA_CHECK call sites will catch this
+    }
+
+    // Raw cudaGetDevice()/cudaSetDevice() on purpose, not the ggml_cuda_set_device() wrapper
+    // above: that wrapper takes a (possibly virtual) ggml-level device index and translates it
+    // through info.devices[].physical_device, whereas physical_device_id here (and the value
+    // cudaGetDevice() returns) are already real CUDA runtime device ordinals -- the same space
+    // ggml_cuda_init()'s own per-physical-device loop above queries directly for the same
+    // reason (see its "for (int id = 0; id < info.physical_device_count; ++id)" loop).
+    int prev_device = 0;
+    CUDA_CHECK(cudaGetDevice(&prev_device));
+    CUDA_CHECK(cudaSetDevice(physical_device_id));
+
+    (void) cudaGetLastError(); // clear any unrelated pending error before the probe
+    aidev_gpu_cc_probe_kernel<<<1, 1>>>();
+    cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) {
+        err = cudaDeviceSynchronize();
+    }
+
+    CUDA_CHECK(cudaSetDevice(prev_device));
+
+    if (err != cudaErrorNoKernelImageForDevice) {
+        return true;
+    }
+
+#ifdef __CUDA_ARCH_LIST__
+#define AIDEV_GPU_CC_STR2(x) #x
+#define AIDEV_GPU_CC_STR(x) AIDEV_GPU_CC_STR2(x)
+    const char * archs = AIDEV_GPU_CC_STR(__CUDA_ARCH_LIST__);
+#undef AIDEV_GPU_CC_STR
+#undef AIDEV_GPU_CC_STR2
+#else
+    const char * archs = "unknown (this build was not given a multi-architecture list)";
+#endif
+
+    snprintf(message, message_size,
+             GGML_CUDA_NAME " error: GPU %d (%s, compute capability %d.%d) is not covered by "
+             "this build, which only has device code for architecture(s): %s. The CUDA driver "
+             "has no kernel image to load for this device (cudaErrorNoKernelImageForDevice), "
+             "so every GPU operation would fail here. Rebuild with CMAKE_CUDA_ARCHITECTURES "
+             "including compute capability %d%d, or run the CPU build instead. Set "
+             "AIDEV_GPU_CC_CHECK=0 to skip this check.\n",
+             physical_device_id, prop.name, prop.major, prop.minor, archs, prop.major, prop.minor);
+    return false;
+}
+
+// Exposed to common (non-CUDA) code through ggml_backend_reg_get_proc_address() under the
+// name "ggml_backend_cuda_check_compute_capability" -- see
+// ggml_backend_cuda_reg_get_proc_address() below; src/aidev-gpu-cc-check.cpp is the only
+// caller. Checks every physical device actually present; a machine with no CUDA device at all
+// has physical_device_count == 0, so the loop (and the whole check) is a no-op.
+static bool ggml_backend_cuda_check_compute_capability(char * message, size_t message_size) {
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    for (int id = 0; id < info.physical_device_count; ++id) {
+        if (!aidev_gpu_cc_check_one_device(id, message, message_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #if defined(GGML_USE_HIP)
 static int ggml_cuda_parse_id(const char * devName) {
     // A list of possible Target IDs can be found under the rocclr/clr repo in device.cpp
@@ -4883,6 +4976,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // AIDEV_GPU_CC_CHECK: see the definition above (~line 228) and src/aidev-gpu-cc-check.cpp,
+    // its only caller, reached from llama_backend_init() via this same get_proc_address path.
+    if (strcmp(name, "ggml_backend_cuda_check_compute_capability") == 0) {
+        return (void *)ggml_backend_cuda_check_compute_capability;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return nullptr;
 }
 

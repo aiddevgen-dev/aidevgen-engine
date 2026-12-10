@@ -1,6 +1,7 @@
 #include "llama.h"
 
 #include "aidev-isa-check.h"
+#include "aidev-gpu-cc-check.h"
 #include "llama-impl.h"
 #include "llama-version.h"
 
@@ -140,6 +141,17 @@ void llama_backend_init(void) {
     if (!ggml_backend_reg_count()) {
         ggml_backend_load_all();
     }
+
+    // AIDEV_GPU_CC_CHECK: GPU analog of aidev_isa_check() above -- fail-closed guard against
+    // running a CUDA build on a GPU whose compute capability isn't covered by this binary
+    // (see aidev-gpu-cc-check.h/.cpp). It cannot sit literally next to aidev_isa_check() at
+    // the top of this function: backends (including the CUDA one, if this build has it)
+    // aren't registered until ggml_backend_load_all() above runs, so there is no device to
+    // query before that point. It is still that same guard's GPU counterpart, added here for
+    // the same reason and sharing its default-on / env-var-escape posture (AIDEV_GPU_CC_CHECK
+    // instead of AIDEV_ISA_CHECK). A no-op on a CPU-only build or on a CUDA-capable build run
+    // without a CUDA device present.
+    aidev_gpu_cc_check();
 }
 
 void llama_numa_init(enum ggml_numa_strategy numa) {
