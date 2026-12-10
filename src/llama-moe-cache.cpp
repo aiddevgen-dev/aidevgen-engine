@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -402,7 +403,11 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
-    FILE * trace = nullptr;
+    // unique_ptr so the handle is closed by RAII on every exit path, including a throw later in the
+    // constructor (e.g. the "too small" / "failed to create" checks below) -- a constructor that
+    // throws never runs ~impl(), so a raw FILE* here would leak the open handle for the rest of the
+    // process's lifetime if the caller catches the exception and keeps running.
+    std::unique_ptr<FILE, decltype(&fclose)> trace{nullptr, &fclose};
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -584,10 +589,11 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
+            FILE * f = fopen(path, "wb");
+            if (f == nullptr) {
                 throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
             }
+            trace.reset(f);
             write_trace_header(split_sum);
         }
         std::vector<size_t> n_tensors(devices.size(), 0);
@@ -791,10 +797,10 @@ struct llama_moe_cache::impl {
     //            u32 n_tensors, the bytes of one expert of each tensor (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
     void write_trace_header(double split_sum) {
-        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        fwrite("MCT1", 1, 4, trace.get());
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -820,15 +826,13 @@ struct llama_moe_cache::impl {
 
     void write_trace(int32_t il, int32_t n_used) {
         const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
-        fwrite(rec, sizeof(int32_t), 3, trace);
-        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+        fwrite(rec, sizeof(int32_t), 3, trace.get());
+        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace.get());
     }
 
     ~impl() {
         log_stats();
-        if (trace != nullptr) {
-            fclose(trace);
-        }
+        // trace is closed automatically by its unique_ptr deleter (no-op if never opened).
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
