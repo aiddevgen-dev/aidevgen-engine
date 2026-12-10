@@ -2938,10 +2938,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // and ggml_multi_add sums them in one op instead of n_expert_used_il-1 ggml_add nodes - bit-identical to
     // the loop below (block 0 copied, not summed with itself, matching cur_experts[0]'s old role; see
     // ggml-cpu.c ggml_compute_forward_multi_add_f32). ggml_multi_add is CPU-only (no GPU kernel and no
-    // supports_op entry on any other backend), so this only applies when down_exps - and therefore `experts`,
-    // which the scheduler places on whichever backend owns the down-projection weights - is host-resident;
-    // a GPU-offloaded MoE layer keeps the original per-expert ggml_add loop unchanged.
-    if (down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer)) {
+    // supports_op entry on any other backend), so this must only apply when `experts` itself is
+    // host-resident; a GPU-offloaded MoE layer keeps the original per-expert ggml_add loop unchanged.
+    //
+    // aidevgenengine (piece moemultiaddfix): the check below used to read down_exps->buffer directly,
+    // on the assumption that the scheduler always places `experts` on whichever backend owns the
+    // down-projection weights. That holds with no MoE cache (`experts` is a direct
+    // mul_mat_id(down_exps, ...) and inherits down_exps's backend), but not with one (-cmoe):
+    // down_exps is always host-resident there by design (see common/arg.cpp's
+    // --moe-cache-cpu-share help text), even when every cache-miss expert is uploaded to and
+    // computed on the GPU (--moe-cache-cpu-share 0) -- down_exps's own residency then says
+    // nothing about where `experts` (built from the cache's device bank, see
+    // llama_moe_cache::get_experts/build_experts) actually ends up. `experts` has no buffer of
+    // its own yet at this point in graph construction (it is allocated later, by the scheduler),
+    // but the cache's bank tensor for this weight is a persistent, already-allocated tensor whose
+    // backend IS known here, and is the backend `experts` is actually built from when the cache is
+    // active -- so use that instead whenever this layer reads the cache.
+    const ggml_tensor * down_exps_resident = cache.slots != nullptr ? moe_cache->get_experts(down_exps) : down_exps;
+    const bool down_proj_host = down_exps_resident != nullptr && down_exps_resident->buffer != nullptr &&
+        ggml_backend_buffer_is_host(down_exps_resident->buffer);
+    if (down_proj_host) {
         ggml_tensor * rows = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0);
         moe_out = ggml_multi_add(ctx0, rows, (int) n_expert_used_il);
     } else {
