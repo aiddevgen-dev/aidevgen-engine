@@ -735,6 +735,27 @@ llama_model_loader::llama_model_loader(
                 if (idx_gguf != idx) {
                     throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
                 }
+
+                // aidevgenengine piece shardcheck: the check above only validates this shard's declared
+                // POSITION in the split sequence (split.no). It says nothing about whether this shard's
+                // own split.count agrees with the primary shard's n_split, so a shard accidentally pulled
+                // from a *different* split run of the same architecture -- e.g. a leftover "part 2" from
+                // another quantization pass of the same model -- would sail through as long as its
+                // split.no happened to match the expected position. Both of this project's own GGUF split
+                // writers (tools/gguf-split and gguf-py's GGUFWriter.add_shard_kv_data) stamp a correct,
+                // consistent split.count on *every* shard they write, not just the first, so this is a
+                // zero-risk, zero-behavior-change check for any genuinely matched split set.
+                const int kid_count = gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+                if (kid_count >= 0 && gguf_get_kv_type(ctx_gguf.get(), kid_count) == GGUF_TYPE_UINT16) {
+                    const uint16_t n_split_gguf = gguf_get_val_u16(ctx_gguf.get(), kid_count);
+                    if (n_split_gguf != n_split) {
+                        throw std::runtime_error(format(
+                            "invalid split file: %s declares split.count=%u but expected %u "
+                            "(this shard may belong to a different split set)",
+                            fname_split, (unsigned) n_split_gguf, (unsigned) n_split));
+                    }
+                }
+
                 if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {
                     LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n", __func__, fname_split);
                     n_skipped++;
@@ -798,6 +819,68 @@ llama_model_loader::llama_model_loader(
         }
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
+
+            // aidevgenengine piece shardcheck: advisory-only scan for a mismatched shard pair that the
+            // checks above (split.no, split.count, and later check_tensor_dims()) cannot see. Those all
+            // validate *position* and *shape*; none of them ever look at a tensor's quantization type,
+            // and GGUF tensor shape is independent of dtype. A shard accidentally pulled from a
+            // *different* conversion/quantization run of the same architecture (same tensor names and
+            // shapes, different dtypes) would pass every one of them silently.
+            //
+            // Signal used here: within one legitimate conversion, every in-tree quantizer picks a
+            // tensor's type by its *role* -- the tensor name with the layer index stripped, e.g.
+            // "attn_q.weight" or "ffn_down.weight" -- and applies that choice uniformly to every layer of
+            // that role, regardless of which output shard a given layer ends up in (shard boundaries are
+            // decided purely by size/tensor-count bookkeeping, strictly after quantization is decided).
+            // So if the *same role* is internally consistent within each shard that has it, but two
+            // different shards disagree on which type that role uses, that is a real anomaly: either an
+            // unusual intentional per-shard/per-layer precision scheme (hence WARN, not a throw -- this
+            // project has not audited every such scheme in the wild), or -- the realistic failure this
+            // guards against -- a shard swapped in from an unrelated quantization run. Intentional mixed
+            // quantization *within* one run (e.g. output.weight or attn_v bumped to a higher-precision
+            // type than the bulk of the model) is untouched by this check, because that is a difference
+            // *between* roles, not a disagreement about one role *within* a shard vs. another.
+            static const std::regex re_blk_role(R"(^blk\.\d+\.(.+)$)");
+            std::unordered_map<std::string, std::map<uint16_t, std::set<ggml_type>>> role_shard_types;
+            for (const auto & it : weights_map) {
+                std::smatch m;
+                if (std::regex_match(it.first, m, re_blk_role)) {
+                    role_shard_types[m[1].str()][it.second.idx].insert(it.second.tensor->type);
+                }
+            }
+            for (const auto & role_it : role_shard_types) {
+                const auto & per_shard = role_it.second;
+                // only compare shards where this role's type is unambiguous; a shard that itself mixes
+                // types for this role is not usable as evidence either way and is simply left out
+                std::map<uint16_t, ggml_type> clean_shards;
+                for (const auto & s : per_shard) {
+                    if (s.second.size() == 1) {
+                        clean_shards[s.first] = *s.second.begin();
+                    }
+                }
+                if (clean_shards.size() < 2) {
+                    continue;
+                }
+                const ggml_type first_type = clean_shards.begin()->second;
+                bool disagreement = false;
+                for (const auto & s : clean_shards) {
+                    if (s.second != first_type) {
+                        disagreement = true;
+                        break;
+                    }
+                }
+                if (disagreement) {
+                    std::string detail;
+                    for (const auto & s : clean_shards) {
+                        detail += format(" shard %u=%s", (unsigned) s.first, ggml_type_name(s.second));
+                    }
+                    LLAMA_LOG_WARN(
+                        "%s: tensor role '%s' uses different quantization types across shards (%s) -- "
+                        "normal mixed quantization keeps one type per role across every layer, so this "
+                        "may indicate shards from two different conversion runs were paired together\n",
+                        __func__, role_it.first.c_str(), detail.c_str());
+                }
+            }
         }
     } else if (file != nullptr) {
         struct ggml_context * ctx = NULL;
