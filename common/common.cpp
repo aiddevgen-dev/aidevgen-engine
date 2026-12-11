@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include "aidev-topology.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -546,18 +547,57 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
         if (role_model != nullptr) {
             cpuparams = *role_model;
         } else {
-            // AIDEV_THREAD_PROBE (C3): read once and cached, rule 1 pattern. Only reached
-            // when the user gave no -t (cpuparams.n_threads < 0); an explicit -t always
-            // wins, since this whole branch is skipped then. Unset or 0: common_cpu_get_num_math(),
-            // today's path, byte-for-byte unchanged.
-            static int aidev_thread_probe = -1;
-            if (aidev_thread_probe < 0) {
-                const char * e = getenv("AIDEV_THREAD_PROBE");
-                aidev_thread_probe = e && atoi(e) ? 1 : 0;
+            // AIDEV_AUTO_TOPOLOGY ("topopin"): read once and cached, rule 1 pattern. Generalizes
+            // the machine-specific "T2" thread-mask setting (round 9/10 thread screening,
+            // engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-aware
+            // auto-pinning mechanism -- see common/aidev-topology.h for the full design and the
+            // real-hardware findings it is grounded in. Only reached when the user gave no -t;
+            // additionally requires no explicit --cpu-mask/--cpu-range either (!mask_valid --
+            // never override a placement the user chose themselves). Unset or 0, or the
+            // detector/planner coming back with nothing usable (plan.n_threads == 0): falls
+            // through to the existing AIDEV_THREAD_PROBE / common_cpu_get_num_math() path below,
+            // byte-for-byte unchanged.
+            static int aidev_auto_topology = -1;
+            if (aidev_auto_topology < 0) {
+                const char * e = getenv("AIDEV_AUTO_TOPOLOGY");
+                aidev_auto_topology = e && atoi(e) ? 1 : 0;
             }
-            cpuparams.n_threads = aidev_thread_probe
-                ? aidev_thread_probe_default_threads()
-                : common_cpu_get_num_math();
+            bool applied_topology = false;
+            if (aidev_auto_topology && !cpuparams.mask_valid) {
+                const aidev_topology_info info = aidev_topology_detect();
+                const aidev_topology_plan plan = aidev_topology_plan_from_info(info);
+                if (plan.n_threads > 0) {
+                    cpuparams.n_threads = plan.n_threads;
+                    if (plan.use_mask) {
+                        for (int32_t id : plan.cpu_ids) {
+                            if (id >= 0 && id < GGML_MAX_N_THREADS) {
+                                cpuparams.cpumask[id] = true;
+                            }
+                        }
+                        cpuparams.mask_valid = true;
+                        cpuparams.strict_cpu = plan.strict;
+                    }
+                    COM_INF("AIDEV_AUTO_TOPOLOGY: %s\n", plan.reason.c_str());
+                    applied_topology = true;
+                } else {
+                    COM_INF("AIDEV_AUTO_TOPOLOGY: %s -- falling back to existing thread-count default\n",
+                        plan.reason.c_str());
+                }
+            }
+            if (!applied_topology) {
+                // AIDEV_THREAD_PROBE (C3): read once and cached, rule 1 pattern. Only reached
+                // when the user gave no -t (cpuparams.n_threads < 0); an explicit -t always
+                // wins, since this whole branch is skipped then. Unset or 0: common_cpu_get_num_math(),
+                // today's path, byte-for-byte unchanged.
+                static int aidev_thread_probe = -1;
+                if (aidev_thread_probe < 0) {
+                    const char * e = getenv("AIDEV_THREAD_PROBE");
+                    aidev_thread_probe = e && atoi(e) ? 1 : 0;
+                }
+                cpuparams.n_threads = aidev_thread_probe
+                    ? aidev_thread_probe_default_threads()
+                    : common_cpu_get_num_math();
+            }
         }
     }
 
