@@ -2492,27 +2492,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 if (i == 0) {
-                    aidev_gate_p0[seq_id] = cur_p->data[0].p; // AIDEV_SPEC_GATE: remember for pos >= 1 below
+                    aidev_gate_p0[seq_id] = cur_p->data[0].p; // AIDEV_SPEC_GATE: position 0's own confidence
                 }
 
                 // only collect very high-confidence draft tokens (today's rule, position 0 included,
                 // unaffected by AIDEV_SPEC_GATE)
                 bool aidev_stop = cur_p->data[0].p < aidev_p_min_eff[seq_id];
-
-                // AIDEV_SPEC_GATE / AIDEV_SPEC_GATE_C (K5, R4): a draft beyond position 0 is only
-                // worth attempting when position 0's own token was confident. Gated on p0 captured
-                // at i==0 above, not on this position's own probability - that is unknown before
-                // this position is drafted, so it cannot be the decision input. Additive to the
-                // p_min check above (AND), so position 0's behaviour and any explicit p_min are both
-                // preserved; only an additional reason to stop is introduced.
-                if (!aidev_stop && i >= 1 && aidev_spec_gate_enabled()) {
-                    const float c = aidev_spec_gate_c();
-                    if (aidev_gate_p0[seq_id] < c) {
-                        SPC_DBG("spec_gate seq_id=%d pos=%d p0=%.4f c*=%.4f -> stop\n",
-                                (int) seq_id, i, (double) aidev_gate_p0[seq_id], (double) c);
-                        aidev_stop = true;
-                    }
-                }
 
                 if (aidev_stop) {
                     drafting[seq_id] = false;
@@ -2536,6 +2521,44 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
+                }
+
+                // AIDEV_SPEC_GATE / AIDEV_SPEC_GATE_C (K5, R4; bug fix, round 10 piece k5fix): a draft
+                // beyond position 0 is only worth attempting when position 0's own token was confident.
+                // This decision is made HERE, right after position 0's own token has already been
+                // accepted into `result` above (so AIDEV_SPEC_GATE never discards position 0's own
+                // token - it only decides whether to keep drafting) and BEFORE this sequence is added to
+                // the batch built below for the *next* position - i.e. before the next, costly
+                // llama_process() call for that position is ever issued on the loop's next iteration.
+                //
+                // Fixed defect (previously, see decisions_log / mtp_depth_reconsider.md section 4.3):
+                // this same check used to live after the next position's llama_process() call had
+                // already run (guarded by `i >= 1`, evaluated once per subsequent position using this
+                // same fixed p0/c* comparison) - so it only discarded an already-computed token instead
+                // of skipping the compute that produced it. Gating on `i == 0` here instead evaluates the
+                // identical comparison exactly once, as early as the information (p0) exists, which is
+                // provably before any position-1 compute has been issued. Since aidev_gate_p0[seq_id] and
+                // c* never change for this draft() call, this is the same decision the old `i >= 1` check
+                // would eventually have made (same stop point, same final `result` contents) - only the
+                // timing relative to the costly llama_process() call differs, which is the whole fix.
+                if (i == 0 && aidev_spec_gate_enabled()) {
+                    const float c = aidev_spec_gate_c();
+                    if (aidev_gate_p0[seq_id] < c) {
+                        static bool aidev_gate_fire_logged = false;
+                        if (!aidev_gate_fire_logged) {
+                            aidev_gate_fire_logged = true;
+                            SPC_WRN("spec_gate ACTIVE: seq_id=%d p0=%.4f c*=%.4f -> skipping the 2nd MTP "
+                                    "draft llama_process() call before it runs (first fire this process; "
+                                    "further fires logged at _DBG level)\n",
+                                    (int) seq_id, (double) aidev_gate_p0[seq_id], (double) c);
+                        }
+                        SPC_DBG("spec_gate seq_id=%d p0=%.4f c*=%.4f -> stop before drafting pos 1\n",
+                                (int) seq_id, (double) aidev_gate_p0[seq_id], (double) c);
+
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
                 }
 
                 if (chain_heads) {
