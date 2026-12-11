@@ -399,31 +399,57 @@ public:
         if (batch.empty()) {
             return;
         }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (tracker_.budget_bytes() == 0) {
-            tracker_.set_budget_bytes(compute_budget_bytes());
-        }
-        int ids[EL_RANKS];
-        for (const auto & c : batch) {
-            if (!c.selected_experts || c.il < 0 || (size_t) c.il >= layers_.size()) {
-                continue;
+
+        // Review-fix: lock-scope only, see this piece's commit message for the full report.
+        // mu_ must stay held for every tracker_ mutation below (touch/resolve/
+        // evict_if_over_budget), exactly as before -- but NOT for the OS syscalls that act on
+        // the outcome (VirtualLock/VirtualUnlock on Windows, madvise on POSIX), because
+        // worker_loop() (the prefetch pool, see below) needs mu_ twice per job and must not be
+        // blocked for however long those syscalls take. So: snapshot the tensor ranges for every
+        // promoted/evicted (il, e) pair while still locked, release the lock, then run the
+        // syscalls unlocked off the snapshot. This changes only *when* the syscalls run, never
+        // *what* tracker_ decided -- lock_newly_promoted()/release_tensor_ranges() are pure
+        // syscall wrappers with no feedback into tracker_'s state.
+        std::vector<std::pair<layer_experts, int>> to_lock;
+        std::vector<std::pair<layer_experts, int>> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (tracker_.budget_bytes() == 0) {
+                tracker_.set_budget_bytes(compute_budget_bytes());
             }
-            const int k = clamp_k(c.n_expert_used);
-            const int64_t n_tokens = c.selected_experts->ne[1];
-            for (int64_t t = 0; t < n_tokens; ++t) {
-                read_row(c.selected_experts, t, k, ids);
-                const std::vector<int> promoted = tracker_.touch(c.il, ids, k);
-                for (int e : promoted) {
-                    lock_newly_promoted(c.il, e);
+            int ids[EL_RANKS];
+            for (const auto & c : batch) {
+                if (!c.selected_experts || c.il < 0 || (size_t) c.il >= layers_.size()) {
+                    continue;
                 }
-                if (t == n_tokens - 1) {
-                    tracker_.resolve(c.il, ids, k);
+                const int k = clamp_k(c.n_expert_used);
+                const int64_t n_tokens = c.selected_experts->ne[1];
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    read_row(c.selected_experts, t, k, ids);
+                    const std::vector<int> promoted = tracker_.touch(c.il, ids, k);
+                    for (int e : promoted) {
+                        to_lock.emplace_back(layers_[c.il], e);
+                    }
+                    if (t == n_tokens - 1) {
+                        tracker_.resolve(c.il, ids, k);
+                    }
                 }
             }
+            const std::vector<evicted_key> evicted = tracker_.evict_if_over_budget();
+            for (const auto & ev : evicted) {
+                if (ev.il < 0 || (size_t) ev.il >= layers_.size()) {
+                    continue; // matches release_tensor_ranges()'s own prior bounds check
+                }
+                to_release.emplace_back(layers_[ev.il], ev.e);
+            }
         }
-        const std::vector<evicted_key> evicted = tracker_.evict_if_over_budget();
-        for (const auto & ev : evicted) {
-            release_tensor_ranges(ev.il, ev.e);
+        // Unlocked from here: the snapshots above are local copies, so no access to
+        // layers_/tracker_ below -- safe to run with mu_ released.
+        for (const auto & p : to_lock) {
+            lock_newly_promoted(p.first, p.second);
+        }
+        for (const auto & r : to_release) {
+            release_tensor_ranges(r.first, r.second);
         }
     }
 
@@ -533,26 +559,21 @@ private:
         return r.base ? (void *) ((uint8_t *) r.base + (size_t) e * r.stride) : nullptr;
     }
 
-    // Called (under mu_, from harvest()) for every expert residency_tracker::touch() reports as
-    // a fresh cold -> hot transition this harvest.
-    void lock_newly_promoted(int il, int e) {
-        if (il < 0 || (size_t) il >= layers_.size()) {
-            return;
-        }
-        const layer_experts & l = layers_[il];
+    // Called (NOT under mu_, from harvest()) for every expert residency_tracker::touch()
+    // reported as a fresh cold -> hot transition this harvest. Takes the layer's tensor-range
+    // snapshot by value (copied under mu_ by the caller) instead of (il, e) + a layers_ lookup,
+    // so this never touches layers_ and is safe to call unlocked -- see harvest()'s comment.
+    void lock_newly_promoted(const layer_experts & l, int e) {
         lock_range_best_effort(expert_ptr(l.up, e), l.up.stride);
         lock_range_best_effort(expert_ptr(l.gate, e), l.gate.stride);
         lock_range_best_effort(expert_ptr(l.down, e), l.down.stride);
         lock_range_best_effort(expert_ptr(l.gate_up, e), l.gate_up.stride);
     }
 
-    // Called (under mu_, from harvest()) for every (layer, expert) residency_tracker::
-    // evict_if_over_budget() decided to demote this harvest.
-    void release_tensor_ranges(int il, int e) {
-        if (il < 0 || (size_t) il >= layers_.size()) {
-            return;
-        }
-        const layer_experts & l = layers_[il];
+    // Called (NOT under mu_, from harvest()) for every (layer, expert) residency_tracker::
+    // evict_if_over_budget() decided to demote this harvest. Same snapshot-by-value shape as
+    // lock_newly_promoted() above, for the same reason.
+    void release_tensor_ranges(const layer_experts & l, int e) {
         release_range(expert_ptr(l.up, e), l.up.stride);
         release_range(expert_ptr(l.gate, e), l.gate.stride);
         release_range(expert_ptr(l.down, e), l.down.stride);
