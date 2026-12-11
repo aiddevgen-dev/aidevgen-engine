@@ -68,6 +68,12 @@ public:
         // must agree with hot_ from the start.
         hot_.assign(n_keys, 0);
         last_used_.assign(n_keys, 0);
+        // hot_keys_/hot_pos_: see evict_if_over_budget()'s header comment -- these keep an
+        // O(|hot set|) index over the currently-resident keys so eviction never has to rescan
+        // every registered (layer, expert) pair.
+        hot_pos_.assign(n_keys, 0);
+        hot_keys_.clear();
+        hot_keys_.reserve(n_keys);
         resident_bytes_ = 0;
 
         aidev_qcp_init(&policy_, n_keys, /*age_interval=*/64);
@@ -92,6 +98,8 @@ public:
         layer_registered_.clear();
         hot_.clear();
         last_used_.clear();
+        hot_pos_.clear();
+        hot_keys_.clear();
         clock_ = 0;
         budget_bytes_ = 0;
         resident_bytes_ = 0;
@@ -139,9 +147,9 @@ public:
             ++clock_;
             last_used_[ky] = clock_;
             if (!hot_[ky]) {
-                hot_[ky] = 1;
                 resident_bytes_ += layer_bytes_per_expert_[il];
                 promoted.push_back(e);
+                promote_hot(ky);
             }
         }
         return promoted;
@@ -160,8 +168,8 @@ public:
         if (hot_[ky]) {
             return false;
         }
-        hot_[ky] = 1;
         resident_bytes_ += layer_bytes_per_expert_[il];
+        promote_hot(ky);
         return true;
     }
 
@@ -173,6 +181,20 @@ public:
     // repeatedly evicts the globally coldest hot key not touched since the clock's current value
     // (i.e. not touched in this harvest pass), until back under budget or nothing eligible
     // remains. Returns every (layer, expert) evicted, for the caller's release_range step.
+    //
+    // Complexity note: the candidate search below scans only hot_keys_ (the currently-resident
+    // keys), not every registered (layer, expert) pair. On a RAM-constrained tier the resident
+    // set is a small fraction of the full key space (that is the point of eviction), so this is
+    // O(|hot set|) per victim instead of O(n_layer * n_expert); promote_hot()/demote_hot() keep
+    // hot_keys_/hot_pos_ in sync with hot_ on every cold<->hot transition (touch(),
+    // mark_prefetched(), and the eviction below).
+    //
+    // This does not change which victim gets picked: the tie-break below is a strict
+    // lexicographic order on (score, last_used), and last_used_ values handed out by touch() are
+    // globally unique (clock_ strictly increases and each tick is written to exactly one key), so
+    // no two distinct hot keys can tie on both fields. The minimum under a total order is the
+    // same regardless of scan order, so iterating hot_keys_ (insertion order) instead of the
+    // original (layer, expert) nested loop cannot change the result.
     std::vector<evicted_key> evict_if_over_budget() {
         std::vector<evicted_key> evicted;
         if (budget_bytes_ == SIZE_MAX) {
@@ -184,21 +206,21 @@ public:
             uint32_t victim_score = 0;
             uint64_t victim_used = 0;
             bool have = false;
-            for (int il = 0; il < n_layer_; ++il) {
-                if (!layer_registered_[il]) {
-                    continue;
+            for (size_t idx = 0; idx < hot_keys_.size(); ++idx) {
+                const size_t ky = hot_keys_[idx];
+                if (last_used_[ky] == clock_) {
+                    continue; // just used this harvest: never the victim
                 }
-                for (int64_t e = 0; e < n_expert_; ++e) {
-                    const size_t ky = key(il, (int) e);
-                    if (!hot_[ky] || last_used_[ky] == clock_) {
-                        continue; // not resident, or just used this harvest: never the victim
-                    }
-                    const uint32_t score = aidev_qcp_score(&policy_, ky);
-                    const uint64_t used = last_used_[ky];
-                    if (!have || score < victim_score || (score == victim_score && used < victim_used)) {
-                        have = true;
-                        victim_il = il; victim_e = (int) e; victim_score = score; victim_used = used;
-                    }
+                const int il = (int) (ky / (size_t) n_expert_);
+                if (!layer_registered_[il]) {
+                    continue; // matches the original scan: unregistered layers are never victims
+                }
+                const int e = (int) (ky % (size_t) n_expert_);
+                const uint32_t score = aidev_qcp_score(&policy_, ky);
+                const uint64_t used = last_used_[ky];
+                if (!have || score < victim_score || (score == victim_score && used < victim_used)) {
+                    have = true;
+                    victim_il = il; victim_e = e; victim_score = score; victim_used = used;
                 }
             }
             if (!have) {
@@ -222,7 +244,7 @@ public:
                 break;
             }
             const size_t ky = key(victim_il, victim_e);
-            hot_[ky] = 0;
+            demote_hot(ky);
             resident_bytes_ -= std::min(resident_bytes_, layer_bytes_per_expert_[victim_il]);
             evicted.push_back({ victim_il, victim_e });
         }
@@ -247,12 +269,39 @@ public:
 private:
     size_t key(int il, int e) const { return (size_t) il * (size_t) n_expert_ + (size_t) e; }
 
+    // Marks ky hot and appends it to hot_keys_ (O(1)); pairs with demote_hot(). Every cold -> hot
+    // transition (touch(), mark_prefetched()) must go through this so hot_keys_/hot_pos_ stay in
+    // sync with hot_ -- see evict_if_over_budget()'s header comment for why that sync is what
+    // makes the eviction scan O(|hot set|) instead of O(n_layer * n_expert).
+    void promote_hot(size_t ky) {
+        hot_[ky] = 1;
+        hot_pos_[ky] = hot_keys_.size();
+        hot_keys_.push_back(ky);
+    }
+
+    // Marks ky cold and removes it from hot_keys_ via swap-with-last (O(1)); pairs with
+    // promote_hot(). Only called on a key currently in hot_keys_ (every evict_if_over_budget()
+    // victim comes from that list).
+    void demote_hot(size_t ky) {
+        hot_[ky] = 0;
+        const size_t pos     = hot_pos_[ky];
+        const size_t last_ky = hot_keys_.back();
+        hot_keys_[pos]    = last_ky;
+        hot_pos_[last_ky] = pos;
+        hot_keys_.pop_back();
+    }
+
     int     n_layer_  = 0;
     int64_t n_expert_ = 0;
     std::vector<size_t>   layer_bytes_per_expert_;
     std::vector<uint8_t>  layer_registered_;
     std::vector<uint8_t>  hot_;
     std::vector<uint64_t> last_used_;
+    // hot_keys_: currently-hot keys in insertion order (not iteration-order-sensitive -- see
+    // evict_if_over_budget()). hot_pos_[ky]: ky's index into hot_keys_, valid only while
+    // hot_[ky] is set; kept the same size as hot_/last_used_ (one entry per (layer, expert) key).
+    std::vector<size_t> hot_keys_;
+    std::vector<size_t> hot_pos_;
     uint64_t clock_ = 0;
     AidevQcpPolicy policy_{};
     ExpertLedger   ledger_{};
