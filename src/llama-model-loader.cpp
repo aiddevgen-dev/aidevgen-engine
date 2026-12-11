@@ -700,6 +700,10 @@ llama_model_loader::llama_model_loader(
         size_t n_skipped = 0;
         size_t n_backbone_files = 1;
         int n_backbone_tensors = gguf_get_n_tensors(metadata);
+
+        // aidevgenengine piece shardhash: check if primary shard has split.count for consistency validation
+        const bool primary_has_split_count = gguf_find_key(metadata, llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0;
+
         for (size_t idx = 1; idx < paths.size(); idx++) {
             const char * fname_split = paths[idx].c_str();
             if (skip_shard_order_validation && idx < n_backbone) {
@@ -745,8 +749,23 @@ llama_model_loader::llama_model_loader(
                 // writers (tools/gguf-split and gguf-py's GGUFWriter.add_shard_kv_data) stamp a correct,
                 // consistent split.count on *every* shard they write, not just the first, so this is a
                 // zero-risk, zero-behavior-change check for any genuinely matched split set.
+                //
+                // aidevgenengine piece shardhash: strengthen the check: if the primary shard has split.count,
+                // then ALL backbone shards must have it too and it must match. This prevents silent mixing
+                // of shards from different quantization runs.
                 const int kid_count = gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str());
-                if (kid_count >= 0 && gguf_get_kv_type(ctx_gguf.get(), kid_count) == GGUF_TYPE_UINT16) {
+
+                if (kid_count < 0) {
+                    // split.count missing on this shard
+                    if (primary_has_split_count) {
+                        throw std::runtime_error(format(
+                            "invalid split file: %s is missing split.count key "
+                            "(primary shard has split.count, all backbone shards must have it for safety verification)",
+                            fname_split));
+                    }
+                } else if (gguf_get_kv_type(ctx_gguf.get(), kid_count) != GGUF_TYPE_UINT16) {
+                    throw std::runtime_error(format("invalid type for %s in GGUF split %s", llm_kv(LLM_KV_SPLIT_COUNT).c_str(), fname_split));
+                } else {
                     const uint16_t n_split_gguf = gguf_get_val_u16(ctx_gguf.get(), kid_count);
                     if (n_split_gguf != n_split) {
                         throw std::runtime_error(format(
