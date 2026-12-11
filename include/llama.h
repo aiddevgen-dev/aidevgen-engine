@@ -1023,6 +1023,11 @@ extern "C" {
     //    1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
     //    2 - aborted     (processed ubatches will remain in the context's memory)
     //   -1 - invalid input batch
+    //   -4 - internal error: a C++ exception was thrown while processing the batch and was caught
+    //        here, at the C-ABI boundary, instead of being allowed to propagate out of this
+    //        function -- letting it do so would be undefined behavior for a caller with no C++
+    //        frames of its own to unwind through (e.g. a direct FFI/non-C++ binding). See the log
+    //        output for the original exception message. Treat like any other fatal error below.
     // < -1 - fatal error (processed ubatches will remain in the context's memory)
     DEPRECATED(LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,

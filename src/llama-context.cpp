@@ -5268,7 +5268,22 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
-    const int ret = ctx->decode(batch);
+    int ret;
+    try {
+        ret = ctx->decode(batch);
+    } catch (const std::exception & err) {
+        // aidevgenengine (ffiboundary): llama_decode()/llama_process() are declared extern "C" in
+        // llama.h and are the real public boundary for a non-C++ FFI caller (e.g. a Node.js/koffi
+        // binding) calling directly into this library with no C++ frames of its own to unwind
+        // through. Letting a C++ exception (e.g. the mtpcrash MTP replay-pending overflow thrown
+        // from llm_graph_input_rs::set_input_rep()) cross that boundary is undefined behavior for
+        // such a caller. Catch anything ctx->decode() throws here and report it through the
+        // existing negative-error-code channel instead (see llama.h doc comment, code -4).
+        LLAMA_LOG_ERROR("%s: caught exception, returning error code instead of propagating it across "
+                         "the C-ABI boundary: %s\n", __func__, err.what());
+        ret = -4;
+    }
+
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
@@ -5343,11 +5358,20 @@ void llama_opt_epoch(
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
-    switch (type) {
-        case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
-        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+    // aidevgenengine (ffiboundary): see llama_decode() above -- this is the other extern "C" entry
+    // point a direct FFI caller can reach with no C++ frames above it, so a C++ exception thrown
+    // anywhere inside encode()/decode() must not be allowed to cross this boundary either.
+    try {
+        switch (type) {
+            case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
+            case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        }
+        return -1;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: caught exception, returning error code instead of propagating it across "
+                         "the C-ABI boundary: %s\n", __func__, err.what());
+        return -4;
     }
-    return -1;
 }
 
 //

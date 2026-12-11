@@ -233,6 +233,12 @@ endif()
 # math, no model/ggml/mmap dependency, so it needs no gating and no non-exported llama symbols.
 llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
 
+# aidevgenengine: "ffiboundary" piece. Standalone harness with NO try/catch anywhere in its own
+# call chain, proving that llama_decode()/llama_process() never let a C++ exception cross their
+# extern "C" C-ABI boundary (see llama.h). Built, but not auto-run as a ctest: it needs a path to
+# a generated model (see test-llama-archs -a qwen4exp -s 1 -o <dir>) passed as argv[1].
+llama_build(test-aidev-ffiboundary.cpp LINK llama)
+
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)

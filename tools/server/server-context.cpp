@@ -5498,7 +5498,21 @@ private:
                     err = "Invalid input batch.";
                 }
 
-                if (ret < -1) {
+                // aidevgenengine (ffiboundary): llama_process()/llama_decode() now catch any C++
+                // exception thrown while decoding (e.g. the mtpcrash MTP replay-pending overflow
+                // from llm_graph_input_rs::set_input_rep()) at the C-ABI boundary and report it via
+                // this dedicated code instead of letting it propagate -- see llama.h. Before that
+                // boundary fix, this exact condition reached us as an uncaught std::exception from
+                // the llama_process() call above, handled by this function's caller via
+                // catch (const std::exception &) -> abort_all_slots() in process_slots(). Give it
+                // its own message (checked before the generic "ret < -1" bucket below, since -4
+                // also satisfies that) and reach the same recovery (per-slot error + release, then
+                // abort_all_slots() again via the throw below, now a no-op) through this code path.
+                if (ret == -4) {
+                    err = "Internal error (exception caught at the llama_process() C-ABI boundary; see server log for detail).";
+                }
+
+                if (ret < -1 && ret != -4) {
                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                     err = "Compute error.";
                 }
