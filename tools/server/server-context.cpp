@@ -7059,6 +7059,7 @@ void server_routes::init_routes() {
         // client events are read on this thread, the transcript is sent from the thread below
         std::atomic<bool> input_ended{false};
         std::thread reader([&]() {
+          try {
             int                        input_rate = model_rate;
             mtmd_helper::resampler_ptr resampler; // input_rate -> model_rate
             std::string msg;
@@ -7152,39 +7153,74 @@ void server_routes::init_routes() {
             }
             // the result loop waits on the socket, nobody reads it from here on
             conn.close();
+          } catch (const std::exception & e) {
+            // an exception escaping a thread's top-level function calls std::terminate() and
+            // kills the whole process -- never let that happen, do the same cleanup the normal
+            // exit path above does and let the thread end quietly.
+            SRV_ERR("transcription reader thread: unhandled exception: %s\n", e.what());
+            try {
+                if (!input_ended.exchange(true)) {
+                    post_control(SERVER_CONTROL_ACTION_AUDIO_END, {});
+                }
+                conn.close();
+            } catch (...) {
+                // best-effort cleanup only; never let a second exception escape this thread
+            }
+          } catch (...) {
+            SRV_ERR("%s\n", "transcription reader thread: unhandled non-standard exception");
+            try {
+                if (!input_ended.exchange(true)) {
+                    post_control(SERVER_CONTROL_ACTION_AUDIO_END, {});
+                }
+                conn.close();
+            } catch (...) {
+                // best-effort cleanup only; never let a second exception escape this thread
+            }
+          }
         });
 
-        while (true) {
-            auto result = rd.next([&conn]() { return !conn.is_open(); });
-            if (!result) {
-                break; // connection closed
-            }
-            if (result->is_error()) {
-                send_error_event(json_value(result->to_json(), "message", std::string("server error")), "server_error");
-                break;
-            }
-            if (auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get())) {
-                if (partial->audio_commit_drained) {
-                    // complete the committed item and open the next one
+        try {
+            while (true) {
+                auto result = rd.next([&conn]() { return !conn.is_open(); });
+                if (!result) {
+                    break; // connection closed
+                }
+                if (result->is_error()) {
+                    send_error_event(json_value(result->to_json(), "message", std::string("server error")), "server_error");
+                    break;
+                }
+                if (auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get())) {
+                    if (partial->audio_commit_drained) {
+                        // complete the committed item and open the next one
+                        std::lock_guard<std::mutex> lock(mutex_item);
+                        send_completed();
+                        item_prev = item_id;
+                        item_id   = "item_" + random_string();
+                    } else if (!partial->content.text.empty()) {
+                        std::lock_guard<std::mutex> lock(mutex_item);
+                        item_text += partial->content.text;
+                        send_event(json {
+                            {"type",          "conversation.item.input_audio_transcription.delta"},
+                            {"item_id",       item_id},
+                            {"content_index", 0},
+                            {"delta",         partial->content.text},
+                        });
+                    }
+                } else if (result->is_stop()) {
                     std::lock_guard<std::mutex> lock(mutex_item);
                     send_completed();
-                    item_prev = item_id;
-                    item_id   = "item_" + random_string();
-                } else if (!partial->content.text.empty()) {
-                    std::lock_guard<std::mutex> lock(mutex_item);
-                    item_text += partial->content.text;
-                    send_event(json {
-                        {"type",          "conversation.item.input_audio_transcription.delta"},
-                        {"item_id",       item_id},
-                        {"content_index", 0},
-                        {"delta",         partial->content.text},
-                    });
+                    break;
                 }
-            } else if (result->is_stop()) {
-                std::lock_guard<std::mutex> lock(mutex_item);
-                send_completed();
-                break;
             }
+        } catch (...) {
+            // guarantee reader.join() runs even if the main loop above throws -- destroying a
+            // still-joinable std::thread (e.g. via stack unwinding reaching `reader`'s scope end)
+            // also calls std::terminate() per the C++ standard, independent of the reader
+            // thread's own exception safety.
+            input_ended = true;
+            conn.close();
+            reader.join();
+            throw;
         }
 
         input_ended = true;
