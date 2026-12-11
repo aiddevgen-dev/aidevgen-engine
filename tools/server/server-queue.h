@@ -31,6 +31,11 @@ private:
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): token-bucket state for check_admission()
+    // below, guarded by mutex_tasks like everything else in this class
+    double  rl_tokens         = 0.0;
+    int64_t rl_last_refill_ms = 0;
+
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
@@ -55,6 +60,24 @@ public:
 
     // multi-task version of post()
     int post(std::vector<server_task> && tasks, bool front = false);
+
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): admission control for ordinary
+    // (front=false) task submissions - rejects a request before it is posted when the
+    // configured queue-depth limit or rate limit would be exceeded. Returns an empty string if
+    // the request may proceed, otherwise a human-readable rejection reason. Called from
+    // server_response_reader::post_task()/post_tasks() (see server-queue.cpp), never for
+    // front=true control/admin tasks (health, metrics, /slots, cancel), so monitoring and
+    // cleanup keep working even while the queue is saturated or rate-limited.
+    //
+    // Config is read once (lazily cached) from env vars, matching this project's existing
+    // AIDEV_* convention (see common/speculative.cpp's AIDEV_SPEC_GATE): unset/0 = disabled,
+    // today's behavior, byte-for-byte unchanged.
+    //   AIDEV_QUEUE_MAX_DEPTH    - max combined queue_tasks + queue_tasks_deferred size; 0/unset
+    //                              = unlimited.
+    //   AIDEV_RATE_LIMIT_RPS     - token-bucket refill rate in requests/sec; 0/unset = disabled.
+    //   AIDEV_RATE_LIMIT_BURST   - bucket capacity; defaults to max(4, 2 * RPS) when unset.
+    // Thread-safe; cheap enough to call on every request.
+    std::string check_admission();
 
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);

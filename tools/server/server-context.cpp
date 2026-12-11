@@ -513,6 +513,45 @@ static void aidev_ledger_server_step(size_t n_pos, size_t n_emit, int64_t t_step
     }
 }
 
+// ============================================================================================
+// aidevgenengine piece slotswatchdog (round 10 session 2, phase 5): a slot that is_processing()
+// but has made no forward progress for a long time (stuck on some blocking call, a hung
+// dependency, a bug) looks identical to a normal, busy slot to both /slots and to the rest of
+// this server - there is nothing that times a slot's current task out. update_slots()'s
+// check_slot_watchdog() (further below) periodically compares ggml_time_us() against each
+// processing slot's t_processing_started (set once, in launch_slot_with_task() below, when a
+// slot takes on a new task - see its own comment for why t_last_used cannot serve this purpose)
+// and aborts/releases any slot stuck past AIDEV_SLOT_WATCHDOG_SEC, using the same
+// send_error()+slot.release() pair already used by every other per-slot failure path in this
+// file (abort_all_slots() etc.).
+//
+// Off by default (AIDEV_SLOT_WATCHDOG_SEC unset/0): byte-identical to before this piece. Set it
+// to a generous multiple of this deployment's longest expected request (e.g. 10x) to catch only
+// genuine hangs, not slow-but-healthy long generations.
+// ============================================================================================
+
+static double aidev_slot_watchdog_threshold_sec() {
+    static double v = -1.0;
+    if (v < 0.0) {
+        const char * e = getenv("AIDEV_SLOT_WATCHDOG_SEC");
+        const double parsed = e ? atof(e) : 0.0;
+        v = parsed > 0.0 ? parsed : 0.0;
+    }
+    return v;
+}
+
+// how often check_slot_watchdog() actually re-scans the slots, independent of how often
+// update_slots() itself runs (which can be every loop iteration while any slot is busy)
+static double aidev_slot_watchdog_interval_sec() {
+    static double v = -1.0;
+    if (v < 0.0) {
+        const char * e = getenv("AIDEV_SLOT_WATCHDOG_INTERVAL_SEC");
+        const double parsed = e ? atof(e) : 5.0;
+        v = parsed > 0.0 ? parsed : 5.0;
+    }
+    return v;
+}
+
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -696,6 +735,26 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): wall-clock time (ggml_time_us()) this slot
+    // began processing its current task, -1 when idle. t_last_used (above) only marks when a
+    // slot goes *idle*, so on its own it cannot tell how long a *currently processing* slot has
+    // been stuck - this is what check_slot_watchdog() (further below) compares against. Set in
+    // launch_slot_with_task(), cleared in release().
+    int64_t t_processing_started = -1;
+
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): sticky error flag + message. `mutable`
+    // because send_error(const server_slot &, ...) (further below) is the single chokepoint for
+    // every per-slot error in this file and several of its callers (send_embedding(),
+    // send_decision(), send_rerank()) only ever see the slot by const reference - these two
+    // fields are diagnostic/reporting metadata, not part of the slot's logical FSM state, so
+    // writing them through a const reference is the right fit for `mutable` here. They survive
+    // release()/reset() (which must still put the slot back to SLOT_STATE_IDLE so the scheduler
+    // can reuse it) so that a client polling /slots can tell an errored-out slot apart from a
+    // plain idle one, until the slot is handed its next task (cleared in
+    // launch_slot_with_task()). See to_json()'s state_to_str() below.
+    mutable bool        had_error = false;
+    mutable std::string last_error_msg;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1074,6 +1133,11 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            // aidevgenengine piece slotswatchdog: no longer processing anything, so there is no
+            // "started" timestamp for the watchdog to compare against (had_error/last_error_msg
+            // are intentionally left alone here, see their declaration above)
+            t_processing_started = -1;
+
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -1222,6 +1286,26 @@ struct server_slot {
         common_speculative_print_stats(spec);
     }
 
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): textual state for /slots. "error" is a
+    // sticky condition (had_error) layered on top of the live FSM `state` below, not a member of
+    // enum slot_state itself - a slot must still report SLOT_STATE_IDLE internally once
+    // release() runs so the scheduler (server_slot_sched, is_processing()) can reuse it; only
+    // this /slots-facing text says "error" until the slot's next task clears had_error.
+    const char * state_to_str() const {
+        if (had_error) {
+            return "error";
+        }
+        switch (state) {
+            case SLOT_STATE_IDLE:              return "idle";
+            case SLOT_STATE_WAIT_OTHER:        return "wait_other";
+            case SLOT_STATE_STARTED:           return "started";
+            case SLOT_STATE_PROCESSING_PROMPT: return "processing_prompt";
+            case SLOT_STATE_DONE_PROMPT:       return "done_prompt";
+            case SLOT_STATE_GENERATING:        return "generating";
+        }
+        return "unknown";
+    }
+
     json to_json(bool only_metrics = false) const {
         json res;
 
@@ -1230,7 +1314,15 @@ struct server_slot {
             {"n_ctx",         n_ctx},
             {"speculative",   can_speculate()},
             {"is_processing", is_processing()},
+            {"state",         state_to_str()},
+            {"has_error",     had_error},
         };
+
+        // aidevgenengine piece slotswatchdog (R10 S2 P5): only present once a slot has actually
+        // errored, so /slots stays unchanged for every slot that never has
+        if (had_error) {
+            res["last_error"] = last_error_msg;
+        }
 
         const auto & ptask = task ? task : task_prev;
 
@@ -2480,6 +2572,15 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // aidevgenengine piece slotswatchdog (R10 S2 P5): this is the single place a slot is
+        // handed a new task (see the grep that found only this one `slot.task = make_unique`
+        // assignment) - mark exactly when processing started for the watchdog, and clear any
+        // sticky error reported for this slot's *previous* task now that it is taking on new
+        // work.
+        slot.t_processing_started = ggml_time_us();
+        slot.had_error            = false;
+        slot.last_error_msg.clear();
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -2708,6 +2809,15 @@ private:
     }
 
     void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        // aidevgenengine piece slotswatchdog (R10 S2 P5): single chokepoint for every per-slot
+        // error in this file (every call site immediately follows this with slot.release(), see
+        // iterate()/abort_all_slots()/check_slot_watchdog() etc.) - mark the sticky error flag
+        // here instead of at each of the ~20 call sites. had_error/last_error_msg are `mutable`
+        // (see their declaration on server_slot) precisely so this still works through the
+        // const reference some callers (send_embedding(), send_decision(), send_rerank()) pass.
+        slot.had_error      = true;
+        slot.last_error_msg = error;
+
         send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
     }
 
@@ -4207,6 +4317,52 @@ private:
         }
     }
 
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): throttle for check_slot_watchdog() below,
+    // so the actual scan only runs every aidev_slot_watchdog_interval_sec() even though
+    // update_slots() itself may be called every loop iteration while any slot is busy.
+    int64_t t_watchdog_last_check_us = 0;
+
+    // Periodically scans every slot and aborts/releases any that has been is_processing() for
+    // longer than AIDEV_SLOT_WATCHDOG_SEC since launch_slot_with_task() set
+    // t_processing_started, using the same send_error()+slot.release() pair as abort_all_slots()
+    // above. No-op (and does not even touch ggml_time_us()'s caller-visible cost beyond one
+    // call) when AIDEV_SLOT_WATCHDOG_SEC is unset/0, which is the default.
+    void check_slot_watchdog() {
+        const double threshold_sec = aidev_slot_watchdog_threshold_sec();
+        if (threshold_sec <= 0.0) {
+            return;
+        }
+
+        const int64_t now_us = ggml_time_us();
+
+        const int64_t interval_us = (int64_t) (aidev_slot_watchdog_interval_sec() * 1e6);
+        if (t_watchdog_last_check_us != 0 && now_us - t_watchdog_last_check_us < interval_us) {
+            return;
+        }
+        t_watchdog_last_check_us = now_us;
+
+        const int64_t threshold_us = (int64_t) (threshold_sec * 1e6);
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || slot.t_processing_started < 0) {
+                continue;
+            }
+
+            const int64_t elapsed_us = now_us - slot.t_processing_started;
+            if (elapsed_us < threshold_us) {
+                continue;
+            }
+
+            SLT_ERR(slot, "watchdog: stuck processing for %.1fs (limit %.1fs set by "
+                           "AIDEV_SLOT_WATCHDOG_SEC), aborting\n",
+                    elapsed_us / 1e6, threshold_sec);
+
+            send_error(slot, "request aborted by slot watchdog: processing exceeded " +
+                              std::to_string((int64_t) threshold_sec) + "s", ERROR_TYPE_SERVER);
+            slot.release();
+        }
+    }
+
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
@@ -4312,6 +4468,10 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        // aidevgenengine piece slotswatchdog (R10 S2 P5): self-throttled, no-op unless
+        // AIDEV_SLOT_WATCHDOG_SEC is set - see check_slot_watchdog() above
+        check_slot_watchdog();
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
