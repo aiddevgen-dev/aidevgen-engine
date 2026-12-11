@@ -20,11 +20,13 @@
 // tests/test-aidev-topology.cpp exercises directly with fabricated topologies.
 // ---------------------------------------------------------------------------------------------
 
-aidev_topology_plan aidev_topology_plan_from_info(const aidev_topology_info & info) {
+aidev_topology_plan aidev_topology_plan_from_info(const aidev_topology_info & info, int32_t requested_threads) {
     aidev_topology_plan plan;
 
-    if (!info.detected || info.n_physical_cores <= 0) {
-        plan.reason = "topology not detected -- caller must keep its own existing default";
+    if (!info.detected || info.n_physical_cores <= 0 || requested_threads <= 0) {
+        plan.reason = !info.detected || info.n_physical_cores <= 0
+            ? "topology not detected -- caller's thread count and placement are left unchanged"
+            : "no valid requested thread count given -- left unchanged";
         return plan;
     }
 
@@ -55,42 +57,69 @@ aidev_topology_plan aidev_topology_plan_from_info(const aidev_topology_info & in
         }
     }
     if (!consistent || total != info.n_physical_cores || (int64_t) seen.size() != info.n_physical_cores) {
-        plan.n_threads = info.n_physical_cores;
-        plan.use_mask  = false;
-        plan.reason    = "group data does not cleanly partition the physical cores -- plain "
-                         "thread count, no mask (never trust an ambiguous grouping)";
+        plan.reason = "group data does not cleanly partition the physical cores -- leaving "
+                      "placement unchanged (never trust an ambiguous grouping)";
         return plan;
     }
 
     if (info.groups.size() <= 1) {
-        plan.n_threads = info.n_physical_cores;
-        plan.use_mask  = false;
-        plan.reason    = "only one real memory-link/NUMA/cache group detected -- plain thread "
-                         "count, no mask (nothing to spread across)";
+        plan.reason = "only one real memory-link/NUMA/cache group detected -- leaving placement "
+                      "unchanged (nothing to spread across)";
         return plan;
     }
 
-    // >1 real, self-consistent groups: use every physical core in every group (never confine to
-    // one -- that is what "T1" did on the one machine this has been measured on, and it measured
-    // WORSE than doing nothing: -0.71% mean. See aidev-topology.h's header note.) This naturally
-    // spreads proportionally to each group's real size; it does not force an artificial even
-    // split, since forcing one would itself be a guess this file's rule forbids.
-    plan.n_threads = info.n_physical_cores;
-    plan.use_mask  = true;
-    plan.strict    = true;
-    for (const auto & g : info.groups) {
-        for (int32_t id : g.physical_cpu_ids) {
-            plan.cpu_ids.push_back(id);
+    if (requested_threads > info.n_physical_cores) {
+        // Nothing sane to spread: the caller wants more threads than there are physical cores
+        // to place them on (e.g. relying on SMT, or just a config this file wasn't built to
+        // reason about). Never guess which logical ids to double up on -- leave placement alone.
+        std::ostringstream oss;
+        oss << "requested thread count (" << requested_threads << ") exceeds detected physical "
+               "cores (" << info.n_physical_cores << ") -- leaving placement unchanged";
+        plan.reason = oss.str();
+        return plan;
+    }
+
+    // >1 real, self-consistent groups, and requested_threads fits within the detected physical
+    // cores: pick exactly `requested_threads` ids, round-robin across every group in proportion
+    // to each group's real size -- the general shape of "T2" (same thread count as baseline,
+    // better placement), not "T7/T8" (more threads than baseline, which this project's own
+    // round-9 data shows at real risk of failing the judged-exactness gate purely from the
+    // thread-count change itself, independent of placement -- see this file's header note).
+    // Round-robin (one id per still-open group per pass) naturally spreads proportionally
+    // without forcing an artificial even split when group sizes differ, and degrades gracefully
+    // to "use every core in every group" when requested_threads == info.n_physical_cores (the
+    // same result the previous version of this file always produced).
+    std::vector<size_t> next_idx(info.groups.size(), 0);
+    std::vector<int32_t> picked;
+    picked.reserve((size_t) requested_threads);
+    bool made_progress = true;
+    while ((int32_t) picked.size() < requested_threads && made_progress) {
+        made_progress = false;
+        for (size_t g = 0; g < info.groups.size() && (int32_t) picked.size() < requested_threads; ++g) {
+            const auto & ids = info.groups[g].physical_cpu_ids;
+            if (next_idx[g] < ids.size()) {
+                picked.push_back(ids[next_idx[g]]);
+                ++next_idx[g];
+                made_progress = true;
+            }
         }
     }
+    // picked.size() == requested_threads is guaranteed here: requested_threads <=
+    // info.n_physical_cores (checked above) == the sum of every group's size, so the round-robin
+    // loop can never run out of cores to pick before reaching requested_threads.
+
+    plan.n_threads = requested_threads;
+    plan.use_mask  = true;
+    plan.strict    = true;
+    plan.cpu_ids   = std::move(picked);
     std::ostringstream oss;
     oss << info.groups.size() << " real memory-link groups detected (source: "
         << (info.source.empty() ? "unspecified" : info.source) << "; sizes:";
     for (size_t i = 0; i < info.groups.size(); ++i) {
         oss << (i ? "," : " ") << info.groups[i].physical_cpu_ids.size();
     }
-    oss << "), spreading " << plan.n_threads << " physical-core threads across all of them"
-        << (info.smt_detected ? ", SMT siblings excluded" : "");
+    oss << "), placing the existing " << requested_threads << "-thread count across all of them"
+           " round-robin" << (info.smt_detected ? " (SMT siblings excluded)" : "");
     plan.reason = oss.str();
     return plan;
 }
