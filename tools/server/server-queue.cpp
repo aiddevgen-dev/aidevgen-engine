@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -23,6 +24,83 @@
 
 static bool task_resets_idle_timer(server_task_type type) {
     return type != SERVER_TASK_TYPE_METRICS;
+}
+
+// aidevgenengine piece slotswatchdog (R10 S2 P5): request-queue admission control. Env vars
+// only (no new CLI flag), matching this project's existing AIDEV_* convention (see
+// common/speculative.cpp's AIDEV_SPEC_GATE / AIDEV_ADAPTIVE_PMIN). Unset/0 = today's behavior,
+// byte-for-byte unchanged: no depth limit, no rate limit, nothing is ever rejected.
+static size_t aidev_queue_max_depth() {
+    static long v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_QUEUE_MAX_DEPTH");
+        const long parsed = e ? atol(e) : 0;
+        v = parsed > 0 ? parsed : 0;
+    }
+    return (size_t) v;
+}
+
+static double aidev_rate_limit_rps() {
+    static double v = -1.0;
+    if (v < 0.0) {
+        const char * e = getenv("AIDEV_RATE_LIMIT_RPS");
+        const double parsed = e ? atof(e) : 0.0;
+        v = parsed > 0.0 ? parsed : 0.0;
+    }
+    return v;
+}
+
+// burst capacity of the token bucket; only meaningful once aidev_rate_limit_rps() > 0
+static double aidev_rate_limit_burst() {
+    static double v = -1.0;
+    if (v < 0.0) {
+        const char * e = getenv("AIDEV_RATE_LIMIT_BURST");
+        const double parsed = e ? atof(e) : -1.0;
+        if (parsed > 0.0) {
+            v = parsed;
+        } else {
+            const double rps = aidev_rate_limit_rps();
+            v = rps > 0.0 ? std::max(4.0, rps * 2.0) : 0.0;
+        }
+    }
+    return v;
+}
+
+std::string server_queue::check_admission() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+
+    const size_t max_depth = aidev_queue_max_depth();
+    if (max_depth > 0) {
+        const size_t depth = queue_tasks.size() + queue_tasks_deferred.size();
+        if (depth >= max_depth) {
+            return "request queue is full (" + std::to_string(depth) + " >= " +
+                   std::to_string(max_depth) + " max queued requests, see AIDEV_QUEUE_MAX_DEPTH)";
+        }
+    }
+
+    const double rate = aidev_rate_limit_rps();
+    if (rate > 0.0) {
+        const double  burst  = aidev_rate_limit_burst();
+        const int64_t now_ms = ggml_time_ms();
+
+        if (rl_last_refill_ms == 0) {
+            // first request since startup (or since the cache was reset) - start with a full bucket
+            rl_tokens         = burst;
+            rl_last_refill_ms = now_ms;
+        } else {
+            const double elapsed_s = (double) (now_ms - rl_last_refill_ms) / 1000.0;
+            rl_tokens         = std::min(burst, rl_tokens + elapsed_s * rate);
+            rl_last_refill_ms = now_ms;
+        }
+
+        if (rl_tokens < 1.0) {
+            return "rate limit exceeded (" + std::to_string(rate) + " req/s, see AIDEV_RATE_LIMIT_RPS)";
+        }
+
+        rl_tokens -= 1.0;
+    }
+
+    return {};
 }
 
 int server_queue::post(server_task && task, bool front) {
@@ -533,10 +611,29 @@ void server_response::terminate() {
 void server_response_reader::post_task(server_task && task, bool front) {
     GGML_ASSERT(id_tasks.empty() && "post_task() can only be called once per reader");
     GGML_ASSERT(!task.is_parent() && "not supported, use post_tasks() instead");
+
     task.index = 0;
-    id_tasks.insert(task.id);
+    const int id_task = task.id;
+    id_tasks.insert(id_task);
     states.push_back(task_result_state());
-    queue_results.add_waiting_task_id(task.id);
+    queue_results.add_waiting_task_id(id_task);
+
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): admission control, see check_admission().
+    // front=true requests (health/metrics/slots/cancel) always bypass it so monitoring and
+    // cleanup keep working even while the queue is saturated or rate-limited.
+    if (!front) {
+        const std::string reject_reason = queue_tasks.check_admission();
+        if (!reject_reason.empty()) {
+            QUE_WRN("task id = %d rejected by admission control: %s\n", id_task, reject_reason.c_str());
+            auto res = std::make_unique<server_task_result_error>();
+            res->id       = id_task;
+            res->err_type = ERROR_TYPE_UNAVAILABLE;
+            res->err_msg  = reject_reason;
+            queue_results.send(std::move(res));
+            return;
+        }
+    }
+
     queue_tasks.post(std::move(task), front);
 }
 
@@ -556,6 +653,25 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     }
     GGML_ASSERT(states.size() == id_tasks.size());
     queue_results.add_waiting_task_ids(id_tasks);
+
+    // aidevgenengine piece slotswatchdog (R10 S2 P5): admission control, see check_admission().
+    // Rejecting the whole batch as one unit (rather than per-subtask) matches how the caller
+    // treats it as a single logical request; next()'s error handling already cancels the rest
+    // of id_tasks once it sees this one error (see server_response_reader::stop()).
+    if (!front) {
+        const std::string reject_reason = queue_tasks.check_admission();
+        if (!reject_reason.empty()) {
+            GGML_ASSERT(!id_tasks.empty());
+            QUE_WRN("task batch rejected by admission control: %s\n", reject_reason.c_str());
+            auto res = std::make_unique<server_task_result_error>();
+            res->id       = *id_tasks.begin();
+            res->err_type = ERROR_TYPE_UNAVAILABLE;
+            res->err_msg  = reject_reason;
+            queue_results.send(std::move(res));
+            return;
+        }
+    }
+
     queue_tasks.post(std::move(tasks), front);
 }
 
