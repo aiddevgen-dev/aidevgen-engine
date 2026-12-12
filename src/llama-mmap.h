@@ -101,3 +101,20 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// aidevgenengine (Round 10 Session 4, "ramfixes" piece): the current process's own hard
+// per-process resident-memory ceiling, in bytes, if one is actually in effect -- 0 otherwise
+// (the normal case: not running inside a Windows Job Object at all, or in one that never set
+// JOB_OBJECT_LIMIT_WORKINGSET). On Windows this reads BasicLimitInformation.MaximumWorkingSetSize
+// via IsProcessInJob()/QueryInformationJobObject(JobObjectExtendedLimitInformation) -- the same
+// mechanism tools/ramcap/winjob.py uses from outside the process to SET this cap (e.g. to simulate
+// a small-RAM machine); this reads the equivalent limit back out from inside the capped process.
+// Always 0 on non-Windows (no equivalent OS-level per-process working-set cap to detect there).
+// Computed once and cached (job membership/limits do not change over a process's lifetime in the
+// normal case this engine runs in), so callers can poll it as often as they like for free. Two
+// callers: llama_prefetch() below (a hard working-set cap makes PrefetchVirtualMemory fail every
+// time it would grow the resident set past the cap -- see that function's comment) and
+// aidev-ramtier.cpp's compute_budget_bytes() (auto-mode budget must use this as an additional,
+// tighter-if-present ceiling: GlobalMemoryStatusEx only sees system-wide free RAM, which this
+// per-process cap does not reduce on a box with plenty of total RAM).
+size_t llama_process_working_set_cap_bytes();
