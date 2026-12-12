@@ -1191,12 +1191,33 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// AIDEV_CUDA_ASYNC_SET_TENSOR (round 10 session 5 streamasync2 follow-up): set_tensor's
+// cudaMemcpyAsync(host->device, cudaStreamPerThread) only avoids tearing the *source* host
+// buffer if that buffer outlives the copy; the cudaStreamSynchronize() below exists to block
+// until the copy is actually done before most callers' short-lived stack/heap buffer goes out
+// of scope. Skipping that sync is only proven safe for a caller whose host buffer is a
+// persistent (member/static) scratch buffer sized once and reused across calls -- as of this
+// session that covers exactly three call sites: llama_sampler_dist::rnd_scratch,
+// llama_sampler_logit_bias::data_logit_bias_scratch / data_logit_idxs_scratch (both in
+// llama-sampler.cpp), and llm_graph_input_qwen4exp_ple::idx_scratch (models/qwen4exp.cpp). It
+// is NOT proven safe for the remaining ggml_backend_tensor_set() call sites across the engine
+// (~178 of them in ~36 files per the round10 streamasync audit) that were out of scope here --
+// this flag skips the sync for *every* set_tensor call, not just the three above, so turning it
+// on before the rest are audited for the same stack-lifetime hazard can reintroduce exactly the
+// bug this flag's scratch-buffer promotion was meant to avoid. Default OFF.
+static bool aidev_cuda_async_set_tensor_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("AIDEV_CUDA_ASYNC_SET_TENSOR");
+    return enabled;
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (!aidev_cuda_async_set_tensor_enabled()) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {

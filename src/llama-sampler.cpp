@@ -1139,6 +1139,14 @@ struct llama_sampler_dist : public llama_sampler_backend {
     // inputs for the current sampling graph
     std::vector<ggml_tensor *> inp_uniforms;
 
+    // AIDEV streamasync2 (round 10 session 5): persistent scratch for backend_set_input, reused
+    // across calls (resized, never a fresh stack buffer). The old code passed &rnd, a loop-local
+    // stack float, straight into ggml_backend_tensor_set() -- harmless while set_tensor is fully
+    // synchronous, but a dangling pointer for cudaMemcpyAsync() if AIDEV_CUDA_ASYNC_SET_TENSOR
+    // ever skips the trailing sync. One slot per inp_uniforms entry so concurrently in-flight
+    // async copies to different tensors never alias the same host address.
+    std::vector<float> rnd_scratch;
+
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
         seed_cur                  = src.seed_cur;
@@ -1356,11 +1364,14 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
 
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
-    for (auto * inp_uniform : sctx->inp_uniforms) {
+    sctx->rnd_scratch.resize(sctx->inp_uniforms.size());
+
+    for (size_t i = 0; i < sctx->inp_uniforms.size(); ++i) {
+        ggml_tensor * inp_uniform = sctx->inp_uniforms[i];
         GGML_ASSERT(inp_uniform != nullptr);
 
-        const float rnd = dist(rng);
-        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
+        sctx->rnd_scratch[i] = (float) dist(rng);
+        ggml_backend_tensor_set(inp_uniform, &sctx->rnd_scratch[i], 0, sizeof(float));
 
         if (sctx->backend_transactional) {
             ++sctx->n_backend_draws_generated;
@@ -3888,6 +3899,14 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
 
     struct ggml_tensor * inp_logit_bias;
     struct ggml_tensor * inp_logit_idxs;
+
+    // AIDEV streamasync2 (round 10 session 5): persistent scratch for backend_set_input, reused
+    // across calls (resized, never a fresh stack buffer). The old code built these as
+    // function-local std::vectors and passed .data() into ggml_backend_tensor_set() -- harmless
+    // while set_tensor is fully synchronous, but freed-before-copy-completes if
+    // AIDEV_CUDA_ASYNC_SET_TENSOR ever skips the trailing sync.
+    std::vector<float>   data_logit_bias_scratch;
+    std::vector<int32_t> data_logit_idxs_scratch;
 };
 
 static const char * llama_sampler_logit_bias_name(const struct llama_sampler * smpl) {
@@ -3984,17 +4003,17 @@ static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * sm
 
     const size_t n = sctx->logit_bias.size();
 
-    std::vector<float>   data_logit_bias(n, 0.0f);
-    std::vector<int32_t> data_logit_idxs(n, 0);
+    sctx->data_logit_bias_scratch.assign(n, 0.0f);
+    sctx->data_logit_idxs_scratch.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
         const auto & lb = sctx->logit_bias[i];
         GGML_ASSERT(lb.token >= 0 && lb.token < (int32_t) sctx->n_vocab);
-        data_logit_bias[i] = lb.bias;
-        data_logit_idxs[i] = lb.token;
+        sctx->data_logit_bias_scratch[i] = lb.bias;
+        sctx->data_logit_idxs_scratch[i] = lb.token;
     }
 
-    ggml_backend_tensor_set(sctx->inp_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(sctx->inp_logit_bias));
-    ggml_backend_tensor_set(sctx->inp_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(sctx->inp_logit_idxs));
+    ggml_backend_tensor_set(sctx->inp_logit_bias, sctx->data_logit_bias_scratch.data(), 0, ggml_nbytes(sctx->inp_logit_bias));
+    ggml_backend_tensor_set(sctx->inp_logit_idxs, sctx->data_logit_idxs_scratch.data(), 0, ggml_nbytes(sctx->inp_logit_idxs));
 }
 
 static void llama_sampler_logit_bias_backend_reset(struct llama_sampler * smpl) {

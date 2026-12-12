@@ -1487,6 +1487,13 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+
+    // AIDEV streamasync2 (round 10 session 5): scratch for the ggml_backend_tensor_set() below,
+    // reused across calls like `prev` above. The old code built this as a function-local
+    // std::vector and passed .data() straight into set_tensor() -- harmless while set_tensor is
+    // fully synchronous, but freed-before-copy-completes if AIDEV_CUDA_ASYNC_SET_TENSOR ever
+    // skips the trailing sync.
+    std::vector<int32_t> idx_scratch;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1510,7 +1517,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_scratch.resize(n_heads * n_tokens);
+    std::vector<int32_t> & idx = idx_scratch;
 
     GGML_ASSERT(mctx != nullptr);
 
