@@ -239,6 +239,11 @@ llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
 # a generated model (see test-llama-archs -a qwen4exp -s 1 -o <dir>) passed as argv[1].
 llama_build(test-aidev-ffiboundary.cpp LINK llama)
 
+# aidevgenengine: "gdnfix" piece (round 10 session 4). Deterministic multi-sequence decode harness: fixed
+# batch compositions (n_seqs=2 ubatches included), greedy, per-step logits hashes. Needs a real model
+# (normal llama common args), so built but not auto-run as a ctest.
+llama_build(test-aidev-gdn-nseqs.cpp)
+
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
