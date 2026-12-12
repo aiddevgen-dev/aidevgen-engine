@@ -1144,6 +1144,21 @@ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     return ctx->dev_ptr;
 }
 
+// AIDEV_CUDA_ASYNC_INIT_TENSOR (round 10 session 4 streamasync audit): the padding zero-fill below
+// only runs when ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE, i.e. it
+// fires exactly once per quantized weight/non-compute tensor during model load, never for a reused
+// per-step compute buffer. That structural guarantee (not caller discretion) is what makes it safe to
+// skip the trailing cudaStreamSynchronize(cudaStreamPerThread) here: nothing on the backend's own
+// compute stream can race this write, because no graph_compute() touching this tensor is scheduled
+// until long after the full model-load sequence (which itself issues many more ggml-cuda buffer-
+// interface calls on the same cudaStreamPerThread, each still synchronizing unless this flag covers
+// them too) completes. Default OFF; every other cudaStreamSynchronize site audited in this pass stays
+// blocking because its buffer is reachable from a live decode step (see round10 streamasync report).
+static bool aidev_cuda_async_init_tensor_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("AIDEV_CUDA_ASYNC_INIT_TENSOR");
+    return enabled;
+}
+
 static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1160,7 +1175,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         if (padded_size > original_size) {
             ggml_cuda_set_device(ctx->device);
             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
-            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            if (!aidev_cuda_async_init_tensor_enabled()) {
+                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            }
         }
     }
     return GGML_STATUS_SUCCESS;
