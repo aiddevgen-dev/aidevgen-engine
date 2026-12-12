@@ -422,6 +422,31 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    // AIDEV streamasync2 audit (round 10 session 5): confirmed LIVE-reachable, not
+    // construction-time-only. llama_memory_clear() (the public API) calls this directly with
+    // no synchronize() first, and is actually invoked mid-session: common_init_from_params()'s
+    // warmup (common/common.cpp:1798-1801, :1867-1883), examples/idle/idle.cpp's cold-GPU
+    // benchmark loop (:65-68, :99-100), and the interactive "/clear" command in
+    // tools/mtmd/mtmd-cli.cpp:668 all call it between decode() calls on a live context. So the
+    // `data` branch below (ggml_backend_buffer_clear(), which for a CUDA buffer still syncs
+    // cudaStreamPerThread) must stay fully synchronous -- this is NOT a candidate for an
+    // AIDEV async-skip-sync flag. The dsv4/dsa/dsa-iswa/iswa/msa/recurrent variants delegate
+    // into this same clear() or the same ggml_backend_buffer_clear() pattern, so the same
+    // conclusion applies to all of them.
+    //
+    // Separately observed (pre-existing, outside this audit's scope, and present even with
+    // every AIDEV_* flag OFF): llama_context::decode() intentionally leaves compute-stream work
+    // in flight when it returns (ggml_backend_sched_graph_compute_async(); the actual
+    // synchronize() only happens lazily inside get_logits()/get_embeddings(), see
+    // llama-context.cpp:2775-2776). A caller that invokes llama_memory_clear(mem, true)
+    // immediately after decode() without first reading output or calling llama_synchronize()
+    // races this clear's cudaMemsetAsync(cudaStreamPerThread) against that decode's own
+    // KV-write kernels on cuda_ctx->stream(). Every call site found calls llama_synchronize()
+    // right AFTER clear() (not before), so no actual misbehavior was observed, and the
+    // cell-occupancy reset just below is synchronous CPU bookkeeping regardless of which side
+    // of the race wins (a future apply_ubatch() always overwrites a cell before anything reads
+    // it). Still, this is a real, pre-existing gap in llama_memory_clear(..., true)'s contract,
+    // independent of today's fix, and was not addressed here.
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -858,6 +883,26 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
     auto * sched = lctx->get_sched();
 
+    // AIDEV streamasync2 audit (round 10 session 5): this stream-copy loop is this fork's
+    // closest analogue to the classic llama.cpp "defrag" ggml_backend_tensor_copy loop flagged
+    // for urgent investigation. Traced end-to-end and confirmed SAFE -- not a latent bug:
+    //   1. llama_synchronize(lctx) right below drains the previous decode's compute-stream
+    //      (cuda_ctx->stream()) writes before any copy reads layer.k_stream[ssrc]/v_stream[ssrc],
+    //      so there is no stale-read hazard going in.
+    //   2. Each ggml_backend_tensor_copy() call in the loop below still dispatches through
+    //      ggml_backend_cuda_buffer_cpy_tensor() (ggml-cuda.cu), which is NOT behind any
+    //      AIDEV_* async flag and still calls cudaStreamSynchronize(cudaStreamPerThread) before
+    //      returning. That is a full host-side barrier: this thread cannot issue the next
+    //      graph_compute() (on cuda_ctx->stream()) until the copy's writes already landed on
+    //      the device -- so the "sync after" the task asked about is already built into
+    //      cpy_tensor() itself, even with no separate explicit call after the loop.
+    //   3. llama_context::decode() calls memory_update() (-> ... -> this update()) and the
+    //      subsequent graph_compute() synchronously, on the same host thread, for the same
+    //      decode() call (llama-context.cpp:2415) -- no second thread can interleave CUDA calls
+    //      here.
+    // This conclusion holds only as long as cpy_tensor() stays synchronous: if a future session
+    // adds an AIDEV_CUDA_ASYNC_CPY_TENSOR-style flag, point 2 breaks and this loop would need an
+    // explicit post-loop sync (or event) added back before that flag could default on.
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
 

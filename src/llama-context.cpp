@@ -2872,6 +2872,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
             return 0;
         }
+        // AIDEV streamasync2 audit (round 10 session 5): `buft` here is always a host buffer
+        // type -- either output_dev_host_buft (ggml_backend_cuda_host_buffer_type_alloc_buffer()
+        // wraps pinned memory via ggml_backend_cpu_buffer_from_ptr(), see ggml-cuda.cu) or the
+        // plain ggml_backend_cpu_buffer_type() fallback above -- never a CUDA device buffer. Its
+        // clear() is therefore a synchronous CPU memset with no CUDA stream involved at all, so
+        // the cudaStreamPerThread vs. cuda_ctx->stream() ordering hazard this audit is about
+        // does not apply to this call site -- it is moot for that category, not merely safe.
+        // It also only ever clears a buffer just allocated on the line above, before anything
+        // else can hold a pointer to it, so there is no live-vs-construction-time ambiguity
+        // either.
         ggml_backend_buffer_clear(buf_output.get(), 0);
     }
 
