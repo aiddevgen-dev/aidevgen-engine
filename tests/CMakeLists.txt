@@ -373,6 +373,10 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 # aidevgenengine N1: rotation-matrix utility (common/aidev-rotation.{h,cpp}), no GGML dependency, LINK llama-common (default).
 llama_build_and_test(test-aidev-rotation.cpp  LABEL behavior)
+# aidevgenengine "topopin": topology-aware auto thread pinning (common/aidev-topology.{h,cpp}).
+# All cases in this test are SIMULATED/fabricated topologies (no GGML dependency, no hardware
+# query needed to exercise the planner) -- see the test file header.
+llama_build_and_test(test-aidev-topology.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately

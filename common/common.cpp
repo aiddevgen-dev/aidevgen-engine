@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include "aidev-topology.h"
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -559,6 +560,43 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
                 ? aidev_thread_probe_default_threads()
                 : common_cpu_get_num_math();
         }
+    }
+
+    // AIDEV_AUTO_TOPOLOGY ("topopin"): read once and cached, rule 1 pattern. Generalizes the
+    // machine-specific "T2" thread-mask setting (round 9/10 thread screening,
+    // engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-aware auto-pinning
+    // mechanism -- see common/aidev-topology.h for the full design and the real-hardware
+    // findings it is grounded in. PLACEMENT ONLY: runs AFTER cpuparams.n_threads has already
+    // been resolved above (whether that came from an explicit -t, a role_model copy, or the
+    // AIDEV_THREAD_PROBE/default path) and never changes it -- only adds a mask + strict flag
+    // for exactly that many threads. This generalizes T2's actual shape (same thread count as
+    // baseline, better placement); it deliberately does NOT scale n_threads up to "every
+    // physical core" (that was an earlier version of this mechanism's mistake -- it generalized
+    // T7/T8's shape instead, which this project's own round-9 data shows at real risk of failing
+    // the judged-exactness gate purely from the thread-count change itself, independent of
+    // placement: same_r9t_T7_vs_T0.json already recorded "differs"). Only engages when the user
+    // gave no explicit --cpu-mask/--cpu-range (!mask_valid -- never override a placement the
+    // user chose themselves) and a positive thread count is in effect. Unset or 0, or the
+    // detector/planner coming back with nothing usable: no-op, cpuparams is left exactly as the
+    // logic above already set it.
+    static int aidev_auto_topology = -1;
+    if (aidev_auto_topology < 0) {
+        const char * e = getenv("AIDEV_AUTO_TOPOLOGY");
+        aidev_auto_topology = e && atoi(e) ? 1 : 0;
+    }
+    if (aidev_auto_topology && !cpuparams.mask_valid && cpuparams.n_threads > 0) {
+        const aidev_topology_info info = aidev_topology_detect();
+        const aidev_topology_plan plan = aidev_topology_plan_from_info(info, cpuparams.n_threads);
+        if (plan.use_mask) {
+            for (int32_t id : plan.cpu_ids) {
+                if (id >= 0 && id < GGML_MAX_N_THREADS) {
+                    cpuparams.cpumask[id] = true;
+                }
+            }
+            cpuparams.mask_valid = true;
+            cpuparams.strict_cpu = plan.strict;
+        }
+        COM_INF("AIDEV_AUTO_TOPOLOGY: %s\n", plan.reason.c_str());
     }
 
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {

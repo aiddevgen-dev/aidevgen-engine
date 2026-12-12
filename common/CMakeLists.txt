@@ -59,6 +59,8 @@ add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
     aidev-rotation.cpp
     aidev-rotation.h
+    aidev-topology.cpp
+    aidev-topology.h
     arg.cpp
     arg.h
     base64.hpp
