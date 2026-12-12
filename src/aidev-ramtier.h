@@ -12,8 +12,14 @@
 //
 // Controlled by two env vars, both read once and cached (rule 1 in BRIEF.md):
 //   AIDEV_RAM_TIER=<GiB>|auto   unset/"0"/unparsable = disabled, today's plain mmap behaviour.
-//                               "auto"  -> budget = resident RSS + 0.88 x free RAM (like colibri
-//                                          qwen36_cap_for_ram), recomputed once at first use.
+//                               "auto"  -> budget = min(resident RSS + 0.88 x system-wide free
+//                                          RAM, this process's own Windows Job-Object
+//                                          working-set cap if one is in effect -- see
+//                                          llama_process_working_set_cap_bytes() in
+//                                          llama-mmap.h/.cpp, added Round 10 Session 4 "ramfixes"
+//                                          to fix "auto" being blind to a per-process cap that
+//                                          GlobalMemoryStatusEx's system-wide free-RAM reading
+//                                          cannot see), recomputed once at first use.
 //                               a positive integer -> budget = that many GiB, fixed.
 //   AIDEV_EXPERT_PREFETCH=1    only consulted when AIDEV_RAM_TIER is active; turns on the
 //                               ledger-driven next-layer prefetch (C2). Off (default): C1's

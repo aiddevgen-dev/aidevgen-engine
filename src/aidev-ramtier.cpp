@@ -53,6 +53,7 @@
 #include "aidev-ramtier-policy.h"
 #include "aidev-ramtier-residency.h"
 
+#include "llama-impl.h"
 #include "llama-mmap.h"
 
 #include "ggml.h"
@@ -242,6 +243,21 @@ size_t subtract_model_floor(size_t budget) {
 
 // Recomputed once per process (not per token): RAM tiering targets the steady-state working
 // set, not a number that should jitter as the OS reclaims/returns pages mid-conversation.
+//
+// Bug 2 fix (Round 10 Session 4, "ramfixes" piece; see docs/round10_status.md's "16GB RAM
+// mystery"): free_ram_bytes() (GlobalMemoryStatusEx / sysinfo) only ever sees *system-wide* free
+// RAM. A per-process hard cap -- a Windows Job Object with JOB_OBJECT_LIMIT_WORKINGSET, e.g. a
+// small-RAM-machine simulation via tools/ramcap, or a real deployment sharing the box with
+// something else that uses Job Objects -- does not reduce that system-wide number at all on a box
+// that otherwise has plenty of total RAM, so "auto" mode never reacted to it (confirmed: Session
+// 2's 16 GiB-capped retest showed no change in the computed budget). Fixed by also reading this
+// process's own job-object working-set ceiling (llama_process_working_set_cap_bytes(), 0 when none
+// is in effect -- the normal case) and using whichever constraint is tighter. The cap is a hard
+// ceiling on this process's *entire* resident set (floor + hot experts), exactly like the
+// fixed_gib and free-ram-derived budgets above, so it is comparable without its own scaling
+// factor (unlike free_ram, which gets a 0.88 safety margin because it is only an estimate of
+// future availability, not an OS-enforced number) -- and subtract_model_floor() below turns all
+// three into the same expert-only-budget shape before any of them reach tracker_.
 size_t compute_budget_bytes() {
     const env_config & cfg = get_env_config();
     if (cfg.mode == mode_t::fixed_gib) {
@@ -251,16 +267,24 @@ size_t compute_budget_bytes() {
     }
     const size_t rss = process_rss_bytes();
     const size_t free_ram = free_ram_bytes();
-    if (free_ram == 0) {
-        return SIZE_MAX; // unknown: fail open to today's unmanaged-mmap behaviour
+    const size_t ws_cap = llama_process_working_set_cap_bytes(); // 0 = no per-process cap (normal case)
+    if (free_ram == 0 && ws_cap == 0) {
+        return SIZE_MAX; // unknown and uncapped: fail open to today's unmanaged-mmap behaviour
     }
-    const double raw = (double) rss + (double) free_ram * 0.88;
-    const size_t budget = raw >= (double) SIZE_MAX ? SIZE_MAX : (size_t) raw;
+    size_t budget = SIZE_MAX;
+    if (free_ram != 0) {
+        const double raw = (double) rss + (double) free_ram * 0.88;
+        budget = raw >= (double) SIZE_MAX ? SIZE_MAX : (size_t) raw;
+    }
+    if (ws_cap != 0) {
+        budget = std::min(budget, ws_cap);
+    }
     // rss above already includes the floor (this model's always-resident tensors are loaded
     // long before compute_budget_bytes() is first called -- see the call site comment), but
     // resident_bytes_ in aidev-ramtier-residency.h, what this budget is actually compared
     // against, counts only hot *expert* bytes. Subtracting the floor here cancels its
-    // contribution back out of rss, leaving what is genuinely left over for expert residency.
+    // contribution back out of rss (and out of ws_cap, which also covers the floor), leaving
+    // what is genuinely left over for expert residency.
     return subtract_model_floor(budget);
 }
 
@@ -518,7 +542,28 @@ private:
         // always completes before this ensure_capacity() call (register_layer() -> here only
         // runs from graph build, which starts after the model has fully loaded), so the floor
         // is already committed by the time this line reads it.
-        tracker_.set_budget_bytes(compute_budget_bytes());
+        const size_t budget = compute_budget_bytes();
+        tracker_.set_budget_bytes(budget);
+        // Round 10 Session 4 "ramfixes": one-time visibility into the auto/fixed-GiB budget this
+        // run actually landed on -- previously nothing logged this at all, making Bug 2 (auto mode
+        // blind to a per-process working-set cap) silently unverifiable from a server log alone.
+        // Uses LLAMA_LOG_WARN, not _INFO (this build's default server verbosity filters _INFO/
+        // _DEBUG -- see docs/round10_status.md's "Known gotchas" #3). Logged once per model load,
+        // not per token, same as compute_budget_bytes() itself.
+        const size_t ws_cap = llama_process_working_set_cap_bytes();
+        if (budget == SIZE_MAX) {
+            LLAMA_LOG_WARN("aidev_ramtier: expert-residency budget = unbounded (fail-open; no cap, "
+                    "no free-RAM reading)\n");
+        } else if (ws_cap != 0) {
+            LLAMA_LOG_WARN("aidev_ramtier: expert-residency budget = %.2f GiB (process working-set "
+                    "cap is %.2f GiB; budget is whichever of that and the system-wide free-RAM "
+                    "reading was tighter)\n",
+                    (double) budget / (double) (1ull << 30), (double) ws_cap / (double) (1ull << 30));
+        } else {
+            LLAMA_LOG_WARN("aidev_ramtier: expert-residency budget = %.2f GiB (no process working-set "
+                    "cap detected; system-wide free RAM / fixed GiB was the only constraint)\n",
+                    (double) budget / (double) (1ull << 30));
+        }
         start_pool();
     }
 

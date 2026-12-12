@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -1122,6 +1123,35 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+// aidevgenengine (Round 10 Session 4, "ramfixes" piece, Bug 2's detection also used by Bug 1
+// below): see the declaration comment in llama-mmap.h for the full rationale. Implemented here
+// (rather than aidev-ramtier.cpp, its other caller) because this file already owns the Windows
+// includes and is the natural home for a small platform primitive like this one.
+size_t llama_process_working_set_cap_bytes() {
+#if defined(_WIN32)
+    static const size_t cap = [] {
+        BOOL in_job = FALSE;
+        if (!IsProcessInJob(GetCurrentProcess(), NULL, &in_job) || !in_job) {
+            return (size_t) 0;
+        }
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+        DWORD ret_len = 0;
+        // hJob = NULL means "the job associated with the calling process" (MSDN) -- no handle to
+        // open/close here.
+        if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &info, sizeof(info), &ret_len)) {
+            return (size_t) 0;
+        }
+        if (!(info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_WORKINGSET)) {
+            return (size_t) 0; // in a job, but it never set a working-set cap -- normal case
+        }
+        return (size_t) info.BasicLimitInformation.MaximumWorkingSetSize;
+    }();
+    return cap;
+#else
+    return 0; // no equivalent per-process OS cap to detect on this platform
+#endif
+}
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
@@ -1129,6 +1159,37 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
 
 #if defined(_WIN32)
+    // Bug 1 fix (Round 10 Session 4, "ramfixes" piece; see docs/round10_status.md's "16GB RAM
+    // mystery"): under a hard per-process working-set cap, PrefetchVirtualMemory failed on 100%
+    // of 8157 consecutive calls in Session 2's capped retest ("The parameter is incorrect" /
+    // ERROR_INVALID_PARAMETER), each one logged at WARN -- pure wasted syscall overhead plus log
+    // spam, with zero chance of success. Root cause: a hard JOB_OBJECT_LIMIT_WORKINGSET cap makes
+    // Windows enforce the working-set maximum strictly (the memory manager actively trims to stay
+    // within it, unlike the normal soft/dynamic case); PrefetchVirtualMemory brings pages into the
+    // *resident* working set, so under such a cap it is asking the OS to do the one thing the cap
+    // forbids whenever the process is already at/near it -- which, under genuine memory pressure,
+    // it always is. This matches Session 2's 100% failure rate exactly (not a transient/partial
+    // failure pattern).
+    //
+    // Fix: detect the cap once per process (the same job-object query Bug 2 uses, cached) and, if
+    // one is present, skip the syscall entirely -- there is no scenario where it would help, only
+    // ones where it wastes a call and spams the log. Logged once (not every call) so the degraded
+    // mode is still discoverable. When there is no such cap (the normal, uncapped case this engine
+    // mostly runs in), llama_process_working_set_cap_bytes() returns 0 and this is a no-op: every
+    // call behaves exactly as before this fix.
+    const size_t ws_cap = llama_process_working_set_cap_bytes();
+    if (ws_cap != 0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_WARN("llama_prefetch: this process is confined to a %.1f MiB working-set cap "
+                    "(Windows Job Object); PrefetchVirtualMemory cannot grow the resident set past "
+                    "it and would only fail, so prefetch is disabled for this run (further "
+                    "occurrences of this message are suppressed)\n",
+                    (double) ws_cap / (1024.0 * 1024.0));
+        }
+        return;
+    }
+
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
     static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
     if (!pPrefetchVirtualMemory) {
