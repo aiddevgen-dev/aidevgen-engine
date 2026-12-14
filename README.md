@@ -21,7 +21,7 @@ not a guarantee.
 | CPU decode speed, production config | **+13.86%** (19.26 → 21.92 tok/s) | Ryzen 9 5900X |
 | CPU decode, 16 GB RAM cap | **3.874 → 8.363 tok/s** (2.16x) via the `ramfixes` RAM-tier work | Ryzen 9 5900X, RAM capped to 16 GB via a Windows Job Object |
 | GPU correctness + speed fix (`moemultiaddfix`) | **+21.19%** on the isolated diagnostic config (43.28 → 52.45 tok/s) | RTX 3060 12 GB |
-| GPU production profile (`max-speed`) | ~64.8–68.1 tok/s | RTX 3060 12 GB — reported honestly as **not a confirmed gain** over the ~66.3 tok/s pre-existing baseline at full-stack scale; the diagnostic-config gain above doesn't fully carry over once MTP speculative decoding dominates decode time |
+| GPU production profile (`max-speed`) | ~64.8–68.1 tok/s | RTX 3060 12 GB — reported as **not a confirmed gain**: the range overlaps the ~66.3 tok/s measured before these changes, so the diagnostic-config gain above is not shown at full-profile level |
 
 See aidevgen-findings for the full methodology (alternating A/B cycles, judged-exactness checks,
 what was tried and didn't work) behind every number above.
@@ -48,7 +48,7 @@ above, on the dense Qwen4-35B-A3B GGUF:
 | `AIDEV_QSAHOIST` | Builds the QSA indexer's weight-scale/keep-mask constant tensor once per ubatch and reuses it across layers, instead of rebuilding it every layer | off | No |
 | `AIDEV_MASK_SKIP` | Skips the dot-product work for attention spans a cheap prescan shows are fully masked out | off | No |
 | `AIDEV_AUTO_TOPOLOGY` | Pins worker threads across the machine's real memory-link / last-level-cache / NUMA domains instead of a hardcoded mask. Placement only — never changes the thread *count* | off | No |
-| `AIDEV_SPEC_GATE` (+ `AIDEV_SPEC_GATE_C`, `AIDEV_ADAPTIVE_PMIN`) | Confidence-gates which MTP/n-gram speculative drafts get offered to the target model at all | off | No — host-side draft filtering only; the target model still verifies every token it accepts |
+| `AIDEV_SPEC_GATE` (+ `AIDEV_SPEC_GATE_C`, `AIDEV_ADAPTIVE_PMIN`) | Confidence-gates which MTP/n-gram speculative drafts get offered to the target model at all | off | No on CPU (verified identical in the production test). **Not recommended on GPU:** there, a variant of this gate changed the output on 7 of 10 test prompts, and it was rejected for GPU use |
 
 ### Other `AIDEV_*` flags
 
