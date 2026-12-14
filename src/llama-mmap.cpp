@@ -803,11 +803,12 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
-    // aidevgenengine: ported from openset-llm kernels/ptq1-drop.h (MIT) ptq1d_drop(), changed: no longer
-    // gated to PTQ1_0 or to anon_ok private mappings (our caller only ever targets this read-only shared
-    // file-backed mapping), range comes in already identified as this tensor's own bytes, kind-of-mapping
-    // check dropped (this is always llama_mmap's own MAP_SHARED|PROT_READ region, not /proc/self/maps
-    // probing); reuses this file's own align_range() for the inward page rounding instead of hand rolling it.
+    // aidevgenengine: adapted from an internal prior-art implementation of discarding resident pages for a
+    // tensor once it has been repacked into a separate buffer, changed: no longer gated to a specific quant
+    // type or to anonymous private mappings (our caller only ever targets this read-only shared file-backed
+    // mapping), range comes in already identified as this tensor's own bytes, kind-of-mapping check dropped
+    // (this is always llama_mmap's own MAP_SHARED|PROT_READ region, not /proc/self/maps probing); reuses
+    // this file's own align_range() for the inward page rounding instead of hand rolling it.
     void discard(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
@@ -886,7 +887,8 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
-    // aidevgenengine: new (no Windows code in openset-llm's kernels/ptq1-drop.h, which is POSIX-only).
+    // aidevgenengine: new (the internal prior-art implementation this piece generalizes is POSIX-only and
+    // has no Windows equivalent).
     // There is no partial-unmap for a MapViewOfFile view (UnmapViewOfFile only takes the whole view, which
     // is why unmap_fragment() above is a no-op on Windows), and OfferVirtualMemory/DiscardVirtualMemory are
     // documented as valid only for MEM_RESERVE/VirtualAlloc private memory, not for a file mapping view

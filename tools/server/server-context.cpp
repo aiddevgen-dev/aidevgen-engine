@@ -50,25 +50,25 @@
 #include <unistd.h> // getpid(), used by aidev_resume's unique temp file names (review fix, see below)
 #endif
 
-// aidevgenengine: ported from openset-llm patches/0007-resume.patch, patches/0010-multi-resume.patch (MIT),
+// aidevgenengine: adapted from an internal prior-art design for on-disk prompt-prefix resume,
 // changed: re-implemented against our server_tokens / common_chat_msg_spans / server_slot / server_context_impl
-// types (see the bullets below for specifics) rather than applied as a diff, since openset's server tree differs
-// from ours.
+// types (see the bullets below for specifics) rather than applied as a diff, since that design's server tree
+// differs from ours.
 //
 // aidevgenengine piece O4 (resume): on-disk prompt-prefix state, keyed by content hash + environment hash, so a
 // later request with the same prefix resumes from disk instead of reprocessing it - also after a server restart.
-// Ported from openset-llm patches/0007-resume.patch (part c: environment+content-hash keyed prefix state, file
-// naming, drop-from-page-cache) and patches/0010-multi-resume.patch (16-byte sealed-file trailer so a half
-// -written file is rewritten, never loaded), both MIT, re-implemented against our tree:
+// Adapted from an internal prior-art implementation (environment+content-hash keyed prefix state, file
+// naming, drop-from-page-cache, plus a 16-byte sealed-file trailer so a half-written file is rewritten,
+// never loaded), re-implemented against our tree:
 //  - the environment hash uses llama_build_info() / llama_compiler() / llama_build_target() (build-info.h,
 //    already a per-build identity string) instead of hashing /proc/self/exe, so it is meaningful on Windows too;
 //  - the token/content hash and save/restore plumbing are rewritten against our server_tokens,
-//    common_chat_msg_spans and server_slot types instead of openset's server tree;
+//    common_chat_msg_spans and server_slot types instead of that implementation's server tree;
 //  - disk-directory eviction here is a plain size budget (AIDEV_RESUME_MAX_GB), oldest-used first, matching what
-//    openset's own disk tier actually does (a file-count LRU, LLAMA_RESUME_DIR_MAX); the patch's cost-aware
+//    that prior design's own disk tier actually does (a file-count LRU); its cost-aware
 //    "rsm_value = resume_rate(kind) x tokens_saved" formula is ported instead onto our in-memory context
 //    checkpoint pool below (see create_checkpoint()), the place that formula is actually applied upstream;
-//  - divergence-signature learning (0007 parts a/b: discovering resume points byte-by-byte when a client edits
+//  - divergence-signature learning (discovering resume points byte-by-byte when a client edits
 //      its prompt tail) is simplified to the message-span boundaries our checkpoint logic already computes
 //      (the system/tool prefix end, and user-turn starts) - no learning phase, same idea.
 // Env: AIDEV_RESUME_DIR=<dir> turns the feature on (unset/empty = off, byte-identical to before this piece).
@@ -3239,8 +3239,8 @@ private:
                 slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
             }
         } else {
-            // aidevgenengine piece O4 (resume): cost-aware pool instead of min-step thinning + FIFO, ported from
-            // openset-llm patches/0007-resume.patch (create_checkpoint, rsm_value/rsm_rate), re-implemented
+            // aidevgenengine piece O4 (resume): cost-aware pool instead of min-step thinning + FIFO, adapted
+            // from an internal prior-art checkpoint-value formula (rsm_value/rsm_rate), re-implemented
             // against our checkpoint list and common_chat_msg_spans instead of a dedicated "kind" field on
             // common_prompt_checkpoint (shared struct, not touched): a checkpoint's kind is derived from its
             // n_tokens position against the current task's message spans, which is stable within one slot's

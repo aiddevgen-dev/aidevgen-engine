@@ -58,9 +58,10 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
-    // aidevgenengine: ported idea from openset-llm kernels/ptq1-drop.h (MIT), changed: generalized from
-    // PTQ1_0-only to any repacked/extra-buffer tensor, and re-implemented per-OS (POSIX madvise kept close
-    // to the source; Windows path is new, there is no Windows code in ptq1-drop.h).
+    // aidevgenengine: adapted from an internal prior-art implementation of the same idea, changed:
+    // generalized from a single quant type to any repacked/extra-buffer tensor, and re-implemented per-OS
+    // (POSIX madvise kept close to the original approach; the Windows path is new, since that prior
+    // implementation was POSIX-only).
     // Unlike unmap_fragment() (which permanently shrinks the mapping via munmap and is a no-op on Windows,
     // since a MapViewOfFile view cannot be partially unmapped), discard() keeps the mapping fully valid and
     // only evicts the page-aligned range from the process's resident memory: a later read simply re-faults

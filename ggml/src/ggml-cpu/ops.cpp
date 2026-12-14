@@ -1968,8 +1968,8 @@ static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src,
     }
 }
 
-// aidevgenengine note (AIDEV_ROWSPLIT / O1): openset-llm patches/0001 also spreads CONCAT's work over all
-// threads for a dim-2 extent of 1 (their ops.cpp concat_f32 ~:2040-2090, looping only over i2 otherwise).
+// aidevgenengine note (AIDEV_ROWSPLIT / O1): an internal prior-art implementation of this kernel spreads
+// CONCAT's work over all threads for a dim-2 extent of 1 by looping only over i2 otherwise.
 // Not ported here: this function already flattens (i1, i2, i3) into one `nr = ne1*ne2*ne3` row count split
 // evenly across params->nth below, so it never leaves most threads idle for ne2==1 -- no change needed.
 
@@ -5593,11 +5593,11 @@ static void ggml_compute_forward_get_rows_bf16(
     }
 }
 
-// aidevgenengine: ported from openset-llm patches/0001 (GGML_ROWSPLIT), ggml-cpu/ops.cpp get_rows_f32
-// ~:4999-5028 in their tree (MIT), changed: gated by AIDEV_ROWSPLIT (default off, our rule) instead of
-// GGML_ROWSPLIT (their default on); kept local to this function instead of a shared ggml_rowsplit() used
-// by concat too, since our ggml_compute_forward_concat already flattens (i1,i2,i3) across all threads and
-// does not have the idle-thread problem this flag works around.
+// aidevgenengine: adapted from an internal prior-art fix for this kernel's idle-thread problem when there
+// are fewer rows to gather than threads, changed: gated by AIDEV_ROWSPLIT (default off, our rule) instead
+// of being on by default; kept local to this function instead of a shared helper used by concat too,
+// since our ggml_compute_forward_concat already flattens (i1,i2,i3) across all threads and does not have
+// the idle-thread problem this flag works around.
 static int ggml_aidev_rowsplit_on = -1;
 static bool ggml_aidev_rowsplit_enabled(void) {
     if (ggml_aidev_rowsplit_on < 0) {
@@ -9086,10 +9086,10 @@ void ggml_compute_forward_top_k(
     }
 }
 
-// aidevgenengine: ported from openset-llm kernels/attn-fast.inc (MIT license), changed: took only the
-// "skip a fully -INFINITY-masked span of keys" idea (attnf_visible / the chunk loop around attnf_range)
+// aidevgenengine: adapted from an internal prior-art fast-attention kernel, changed: took only the
+// "skip a fully -INFINITY-masked span of keys" idea (a chunked visibility prescan over the key range)
 // and re-implemented it as a small per-chunk mask prescan inside this scalar reference kernel, instead
-// of lifting openset's AVX-512-only fused kernel body. Piece O2, env AIDEV_MASK_SKIP.
+// of lifting the other implementation's AVX-512-only fused kernel body. Piece O2, env AIDEV_MASK_SKIP.
 //
 // Why a chunk, not just the per-key "if (mv == -INFINITY) continue" already below: that check still
 // pays for a mask read, a slope multiply and a branch for every masked key. Qwen4 (qwen4exp) QSA

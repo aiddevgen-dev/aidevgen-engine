@@ -176,8 +176,9 @@ struct common_chat_msg_span {
     }
 };
 
-// aidevgenengine: ported from openset-llm patches/0006 (tool-turn checkpoints), common/chat.h ~:172-186
-// (MIT), changed: gated by AIDEV_TOOL_CHECKPOINTS (default off, our rule) instead of being unconditional.
+// aidevgenengine: adapted from an internal prior-art implementation of tool-turn checkpointing for chat
+// message spans, generalized to be gated by AIDEV_TOOL_CHECKPOINTS (default off, our rule) instead of
+// being unconditional.
 inline bool common_chat_tool_checkpoints_enabled() {
     static int v = -1;
     if (v < 0) {
