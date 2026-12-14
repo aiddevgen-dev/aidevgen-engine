@@ -2531,8 +2531,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // the batch built below for the *next* position - i.e. before the next, costly
                 // llama_process() call for that position is ever issued on the loop's next iteration.
                 //
-                // Fixed defect (previously, see decisions_log / mtp_depth_reconsider.md section 4.3):
-                // this same check used to live after the next position's llama_process() call had
+                // Fixed defect: this same check used to live after the next position's llama_process() call had
                 // already run (guarded by `i >= 1`, evaluated once per subsequent position using this
                 // same fixed p0/c* comparison) - so it only discarded an already-computed token instead
                 // of skipping the compute that produced it. Gating on `i == 0` here instead evaluates the
