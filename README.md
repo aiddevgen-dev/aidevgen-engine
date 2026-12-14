@@ -1,3 +1,5 @@
+![aidevgen](docs/assets/aidevgen-banner.png)
+
 # aidevgen engine
 
 **aidevgen engine** is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned to run
@@ -98,8 +100,17 @@ runtime. Portable prebuilt binaries in Releases are **coming soon**.
 
 ## Models
 
-- GGUF weights: [huggingface.co/aidevgen](https://huggingface.co/aidevgen) — `dense_mixB` (tuned
-  for CPU), `lowbit0` (tuned for GPU), and `dense_opt` (uncensored).
+GGUF weights on [huggingface.co/aidevgen](https://huggingface.co/aidevgen), all Qwen4-35B-A3B:
+
+| Model | Use it for | Size |
+|---|---|---|
+| [**Mango**](https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) | CPU inference (recommended) | ~34 GB |
+| [**Cherry**](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) | GPU max speed (recommended) | ~31 GB |
+| [**Durian**](https://huggingface.co/aidevgen/Durian-Qwen4-35B-A3B-Uncensored-GGUF) | Uncensored CPU inference | ~27 GB |
+| [**Kiwi**](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) | Low-RAM machines (experimental, lower quality) | ~21 GB |
+
+Five more research variants (Lemon, Lime, Yuzu, Pomelo, Citron) are kept for transparency; each
+card says what it tested and why it wasn't chosen.
 - Research write-ups and the full, audited measurement history behind the numbers above:
   [github.com/aidevgen/aidevgen-findings](https://github.com/aidevgen/aidevgen-findings).
 
