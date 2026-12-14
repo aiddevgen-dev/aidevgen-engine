@@ -146,9 +146,8 @@ static_assert(sizeof(block_mxfp4x8) == 8 + QK_MXFP4 * 4, "wrong mxfp4x8 block si
 // super-blocks contiguously and precomputes the hierarchical scale once per super-block
 // (ls-32 for IQ4_XS, 2*n+1 for IQ3_S) instead of re-deriving it on every dot product;
 // the per-row quant bytes (qs/qh/signs) are copied verbatim (not nibble/byte
-// interleaved across rows), to keep the first version simple to verify. See
-// D:\newmodeltesting\engine\wt-logs\repack_notes.md for the layout and follow-up work
-// (e.g. cross-column byte interleave, IQ3_S AVX2 grid gather) left for a later pass.
+// interleaved across rows), to keep the first version simple to verify. Follow-up work left for
+// a later pass includes cross-column byte interleave and an IQ3_S AVX2 grid-gather kernel.
 struct block_iq4_xsx8 {
     ggml_half d[8];                    // per-row super-block delta
     int8_t    scales[8 * (QK_K / 32)]; // [row * 8 + sub_block], precomputed (ls - 32)

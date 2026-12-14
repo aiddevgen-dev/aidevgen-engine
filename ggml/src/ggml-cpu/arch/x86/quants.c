@@ -501,8 +501,8 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// aidevgenengine: AVX2 implementation of quantize_row_q8_K, ported from technique in
-// D:\newmodeltesting\third_party\ik_llama.cpp ggml/src/iqk/iqk_quantize.cpp
+// aidevgenengine: AVX2 implementation of quantize_row_q8_K, ported from the technique in
+// ik_llama.cpp's ggml/src/iqk/iqk_quantize.cpp,
 // quantize_row_q8_1_x4_T (x86/AVX2 branch, ~line 1097+) (MIT), changed: that function targets a
 // different output format (q8_2_x4 / q8_1, 32-element blocks, abs-max scale, saturating "s" sum);
 // here the abs-max reduction + multiply/round/convert/pack sequence is reused (it is also already
@@ -4365,8 +4365,8 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 //   - only the loop structure changes: rows outer, superblocks, then columns innermost, with independent
 //     per-column accumulators. Columns never mix.
 // Compiled in this file (same flags as the vec_dot it mirrors) on purpose. Any change to the vec_dot bodies above
-// must be mirrored here, or the rangekern path stops being bit-identical (the standalone test in
-// engine/wt-logs/rangekern_test checks this).
+// must be mirrored here, or the rangekern path stops being bit-identical (a standalone test
+// exercises exactly this mirroring and would catch any drift).
 #if defined(GGML_CPU_AIDEV_RANGEKERN)
 
 #if defined(_MSC_VER) && !defined(__clang__)

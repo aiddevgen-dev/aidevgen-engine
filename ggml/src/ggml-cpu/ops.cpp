@@ -11475,7 +11475,7 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 
 // ggml_compute_forward_gated_delta_net
 
-// aidevgenengine (K1): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's scalar
+// aidevgenengine (K1): env flag, read once and cached. Unset/0 = today's scalar
 // code path below, byte-for-byte unchanged. 1 or 2 = the fused AVX2 EXACT kernel (ggml_compute_
 // forward_gated_delta_net_exact_token) whenever its shape requirements are met, else scalar; 3 =
 // the OLD approximate kernel (ggml_compute_forward_gated_delta_net_fast_token), validation-only,
@@ -11811,7 +11811,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // at. It is never set on a real graph tensor, so unset/0 (today's behaviour: write the new
     // state into this op's own output tensor, then a separate cpy node copies it to the cache) is
     // the only possibility unless that matcher already ran and matched -- "exact by default, off by
-    // default" per BRIEF.md rule 1, enforced per-node rather than just per-process.
+    // default," enforced per-node rather than just per-process.
     const int32_t aidev_state_direct_skip = ggml_get_op_params_i32(dst, 3);
     const bool aidev_state_direct = aidev_state_direct_skip != 0;
     GGML_ASSERT(!aidev_state_direct || (!state_is_f16 && K == 1));
@@ -12309,7 +12309,7 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-// aidevgenengine (hcops): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's
+// aidevgenengine (hcops): env flag, read once and cached. Unset/0 = today's
 // per-element code path in both ggml_compute_forward_dsv4_hc_pre_f32 and _post_f32 below
 // (recomputes i0/idst/it with %//on every element, no SIMD), taken verbatim, byte-for-byte
 // unchanged. Set to 1 = hoist that index math to once per contiguous run of i0 (fixed it, or
@@ -12341,7 +12341,7 @@ static void aidev_hc_fast_log_once(std::atomic<bool> & logged, const char * deta
 
 // aidevgenengine (piece isafix): one-time proof, per guard site, that the runtime AVX2 check added
 // to each #if defined(__AVX2__) block below actually ran, same relaxed-exchange discipline as
-// aidev_hc_fast_log_once above. See engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+// aidev_hc_fast_log_once above.
 static void aidev_isafix_hc_fast_log_once(std::atomic<bool> & logged, const char * which) {
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         fprintf(stderr, "aidev: ISAFIX HC_FAST guard active (%s, avx2=%d fma=%d)\n",
@@ -12366,8 +12366,7 @@ static void aidev_isafix_hc_fast_log_once(std::atomic<bool> & logged, const char
 // that second statement has no multiply in it, so it is never an FMA candidate either way, and
 // the AVX2 code for it always uses a plain separate mul+add regardless of this macro.
 //
-// Checked by disassembling the real compiled object for each tree (see
-// D:\newmodeltesting\engine\wt-logs\hcops_notes.md for the evidence):
+// Checked by disassembling the real compiled object for each tree:
 //  - clang (cpu-clang tree, -O3 -march=native, no -ffp-contract override in this project):
 //    CONFIRMED by disassembling a probe TU built with the pinned clang 22.1.8 at these exact
 //    flags -- `sum += a*b;` compiles to vfmadd132ss/vfmadd231ss (18 FMA instructions for the two
@@ -12483,8 +12482,7 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
         // aidevgenengine (piece isafix): runtime guard -- this single-variant -march=native build
         // bakes __AVX2__ in from the BUILD machine, so without this check the AVX2 block below would
         // run unconditionally even on an end-user CPU without AVX2 (SIGILL). The scalar loop right
-        // after already handles the full range correctly when this is false. See
-        // engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+        // after already handles the full range correctly when this is false.
         {
             static std::atomic<bool> isafix_logged{false};
             aidev_isafix_hc_fast_log_once(isafix_logged, "dsv4_hc_pre");
@@ -12695,7 +12693,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 #if defined(__AVX2__)
         // aidevgenengine (piece isafix): runtime guard, same reasoning as dsv4_hc_pre's AVX2 block
         // above -- the scalar loop right after already handles the full range correctly when this
-        // is false. See engine/wt-logs/hardening_prep/kernel_isa_safety.md.
+        // is false.
         {
             static std::atomic<bool> isafix_logged{false};
             aidev_isafix_hc_fast_log_once(isafix_logged, "dsv4_hc_post");

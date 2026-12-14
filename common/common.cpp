@@ -563,8 +563,8 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     }
 
     // AIDEV_AUTO_TOPOLOGY ("topopin"): read once and cached, rule 1 pattern. Generalizes the
-    // machine-specific "T2" thread-mask setting (round 9/10 thread screening,
-    // engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-aware auto-pinning
+    // machine-specific "T2" thread-mask setting (round 9/10 thread screening) into a
+    // topology-aware auto-pinning
     // mechanism -- see common/aidev-topology.h for the full design and the real-hardware
     // findings it is grounded in. PLACEMENT ONLY: runs AFTER cpuparams.n_threads has already
     // been resolved above (whether that came from an explicit -t, a role_model copy, or the

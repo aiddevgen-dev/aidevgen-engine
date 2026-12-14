@@ -2640,7 +2640,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Registers this layer's expert weight tensors and the just-built selected_experts node so
     // src/aidev-ramtier.cpp can manage mmap residency and prefetch without changing a single
     // output token (see src/aidev-ramtier.h for the full design). Both calls return immediately
-    // when AIDEV_RAM_TIER is unset: byte-for-byte unchanged behaviour (rule 1 in BRIEF.md).
+    // when AIDEV_RAM_TIER is unset: byte-for-byte unchanged behaviour.
     aidev_ramtier::register_layer(il, n_expert, (int) hparams.n_expert_used_max(), (int) hparams.n_layer_all,
                                    up_exps, gate_exps, down_exps, gate_up_exps);
     aidev_ramtier::note_layer_build(il, selected_experts, (int) n_expert_used);
@@ -2672,8 +2672,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // (this piece) never calls it (documented as a follow-up, not a correctness gap, in the original K3
     // notes) and always uses the plain per-row vec_dot loop, so whenever an expert would have hit the tiled
     // path in the unfused baseline, the fused path's output differs from the unfused one by a few ULPs -
-    // this is the actual root cause of the measured AIDEV_FUSED_MOE output divergence (verified with
-    // wt-logs/k3_test/test-aidev-fused-moe.cpp: bit-identical up to n_tokens==7 concentrated on one expert,
+    // this is the actual root cause of the measured AIDEV_FUSED_MOE output divergence (verified
+    // standalone: bit-identical up to n_tokens==7 concentrated on one expert,
     // mismatched from n_tokens==8 on, for Q4_K/Q5_K/Q6_K/IQ4_XS; matches again with GGML_CPU_TILED_MM=0).
     // Since a given expert's row count can never exceed n_tokens (each token contributes at most one row
     // per expert slot), n_tokens < 8 guarantees no expert in this call can reach the tiled threshold, so

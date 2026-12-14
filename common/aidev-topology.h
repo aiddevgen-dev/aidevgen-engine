@@ -1,11 +1,11 @@
 // aidevgenengine: new piece ("topopin"). Generalizes the machine-specific thread-mask setting
 // ("T2": `-t 8 --cpu-mask 0x55055 --cpu-strict 1`) proven +3.25% on the round-9/10 dev machine
-// (engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-AWARE auto-pinning
+// into a topology-AWARE auto-pinning
 // mechanism instead of a hardcoded mask. T2's literal mask is specific to one CPU's layout; the
 // underlying PRINCIPLE this file implements is general:
 //   - spread worker threads across the machine's real memory-link / last-level-cache / NUMA
 //     domains instead of confining them to one (T1, "one CCD only", measured WORSE than the
-//     unpinned baseline: -0.71% mean -- see the same doc, section 1);
+//     unpinned baseline: -0.71% mean);
 //   - count physical cores, never logical/SMT-doubled, when deciding which logical ids are even
 //     eligible to be picked;
 //   - PLACEMENT ONLY -- this file never changes how many threads run, only where they run. The

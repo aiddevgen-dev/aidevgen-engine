@@ -1565,8 +1565,7 @@ llama_model::~llama_model() {
     // job to completion (the mmap is still valid right now) and joins both worker threads, so
     // none can later touch memory that is about to be unmapped (see aidev-ramtier.cpp's header
     // comment for the full race this closes). aidev_ramtier::shutdown() checks AIDEV_RAM_TIER
-    // before doing anything, so this costs nothing when the feature is unset (rule 1 in
-    // BRIEF.md).
+    // before doing anything, so this costs nothing when the feature is unset.
     aidev_ramtier::shutdown();
 
     for (auto * lora : loras) {
@@ -2028,7 +2027,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // permanently locked in the consequences of) a floor of zero. This point, immediately after
     // done_getting_tensors(), is the earliest moment every tensor's size is known, which empirical
     // re-measurement confirmed precedes that first register_layer() call. All three calls are
-    // no-ops when AIDEV_RAM_TIER is unset (rule 1 in BRIEF.md).
+    // no-ops when AIDEV_RAM_TIER is unset.
     aidev_ramtier::begin_model_floor();
     for (const auto & [name, w] : ml.weights_map) {
         aidev_ramtier::note_model_tensor_for_floor(name.c_str(), ggml_nbytes(w.tensor));
@@ -3303,7 +3302,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached (BRIEF.md rule 1). Unset or 0:
+// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached. Unset or 0:
 // today's code path, byte-for-byte unchanged (the qwen4exp Gated DeltaNet recurrent state, s_l[il],
 // stays GGML_TYPE_F32). Set to 1: that same state tensor (and its rs_replay pending-input snapshots
 // spk_l/spv_l/spgb_l, which share type_s) are allocated GGML_TYPE_F16 instead, roughly halving the

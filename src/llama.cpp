@@ -124,8 +124,7 @@ const char * llama_version(void) {
 void llama_backend_init(void) {
     // AIDEV_ISA_CHECK (C4): fail-closed ISA guard, called from every tool (server, cli,
     // llama-bench, perplexity all call llama_backend_init() before anything else). On by
-    // default since 2026-12-09 (see aidev-isa-check.cpp, default flipped per
-    // engine/wt-logs/hardening_prep/ggml_native_portability.md "Gap 1"); set
+    // default since 2026-12-09 (see aidev-isa-check.cpp for why the default flipped); set
     // AIDEV_ISA_CHECK=0 to skip it.
     aidev_isa_check();
 

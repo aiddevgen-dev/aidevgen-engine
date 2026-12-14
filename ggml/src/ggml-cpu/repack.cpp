@@ -3027,8 +3027,7 @@ void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
 //   - IQ3_S grid + sign + scale formula:        :9225-9303 (quantize_iq3_s_r4 / dequantize_row_iq3_s_r4)
 // and cross-checked against this file's own non-repacked reference dot products
 // (ggml_vec_dot_iq4_xs_q8_K_generic / ggml_vec_dot_iq3_s_q8_K_generic in quants.c), which this kernel
-// must reproduce exactly (same integer dot products; see notes on float combine order in
-// D:\newmodeltesting\engine\wt-logs\repack_notes.md).
+// must reproduce exactly (same integer dot products and the same float combine order).
 //
 // IQ4_XS: block_iq4_xsx8 groups 8 original rows' super-blocks together, qs bytes copied verbatim per
 // row (no cross-row interleave in this first version), scales precomputed as (ls - 32) per sub-block.
@@ -5494,8 +5493,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         // never reachable on x86 because this dispatcher had no ggml_cpu_has_avx2() branch for
         // Q6_K (unlike GGML_TYPE_Q4_K just above, which does). ggml_gemv_q6_K_8x8_q8_K now has
         // a real AVX2 body (see arch/x86/repack.cpp); ggml_gemm_q6_K_8x8_q8_K is still the
-        // generic scalar fallback (aliased in arch-fallback.h) -- GEMM for Q6_K is not done yet,
-        // see wt-logs/q5q6kernels_notes.md. Selecting this trait still runs correctly without
+        // generic scalar fallback (aliased in arch-fallback.h) -- GEMM for Q6_K is not done yet.
+        // Selecting this trait still runs correctly without
         // GEMM AVX2: ggml::cpu::repack::tensor_traits::compute_forward falls back to per-row
         // gemv when the backend doesn't call gemm directly, and the gemm<> specialization below
         // calls ggml_gemm_q6_K_8x8_q8_K, which itself still dispatches to the generic scalar

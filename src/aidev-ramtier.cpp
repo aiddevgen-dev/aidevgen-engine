@@ -1,5 +1,5 @@
 // aidevgenengine: RAM tier for MoE experts (piece "ramtier", IDs C1 + C2). See aidev-ramtier.h
-// for the design summary and D:\newmodeltesting\engine\BRIEF.md for the brief this implements.
+// for the design summary this implements.
 //
 // Ported pieces: aidev-ramtier-policy.h (colibri c/tier.h + c/qwen36_cache_policy.h) and
 // aidev-ramtier-ledger.h (colibri c/expert_ledger.h), both Apache-2.0 -- see their own headers
@@ -93,7 +93,7 @@ namespace aidev_ramtier {
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// env parsing (rule 1 in BRIEF.md: read once, cached)
+// env parsing (read once, cached, like the other AIDEV_* env flags)
 // ---------------------------------------------------------------------------------------------
 
 enum class mode_t { off, autosize, fixed_gib };

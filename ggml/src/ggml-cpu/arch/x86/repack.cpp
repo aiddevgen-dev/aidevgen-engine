@@ -1840,8 +1840,8 @@ void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // cvtepi8/epu8_epi16 + madd_epi16 naturally operate on 16-byte (2-column) chunks. All integer
 // dot-product arithmetic (the only part reordered vs. the generic) is exact (no FP rounding),
 // and the float accumulation into sumf[] follows the exact same (l, k) loop order as the
-// generic, so results are bit-identical to it on random data (verified standalone, see commit
-// message / wt-logs/q5q6kernels_notes.md for the test and its numeric results).
+// generic, so results are bit-identical to it on random data (verified standalone against the
+// generic kernel).
 //
 // IMPORTANT, independently re-derived and verified against the generic (not assumed from any
 // external reference): for a given k, the qh high-bit chunk used by the "low" half (shift 0 or
@@ -3789,8 +3789,8 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // multiplication distributes over integer addition with no rounding, so sum_i(v*a)*scale ==
 // sum_i(v*a*scale) exactly, no overflow risk at these magnitudes), and the final float
 // accumulation into sumf[m][j] follows the identical (l, k, m, j) loop order as the generic, so
-// results are expected to be bit-identical to it (verified standalone, see commit message /
-// wt-logs/q5q6gemm_notes.md).
+// results are expected to be bit-identical to it (verified standalone against the generic
+// kernel).
 void ggml_gemm_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK_K;
     const int nb = n / qk;
@@ -3941,7 +3941,7 @@ void ggml_gemm_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // above, only the per-element scale application is reordered (moved after the horizontal int32
 // reduction instead of per-i, exact under integer arithmetic); the (l, k, m, j) float
 // accumulation order into sumf[m][j] matches the generic exactly, so results are expected to be
-// bit-identical (verified standalone, see commit message / wt-logs/q5q6gemm_notes.md).
+// bit-identical (verified standalone against the generic kernel).
 void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK_K;
     const int nb = n / qk;
@@ -6988,7 +6988,7 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // AND ggml_cpu_has_avx2() (see ggml_repack_get_optimal_repack_type in repack.cpp); unset/0 or no AVX2
 // never selects these, so the non-repacked path (today's behaviour) runs unchanged.
 //
-// First version scope (see D:\newmodeltesting\engine\wt-logs\repack_notes.md for follow-up):
+// First version scope (follow-up work tracked separately):
 //   - ggml_gemv_iq4_xs_8x8_q8_K: real AVX2 (below). GEMV (nr=1) is the dominant kernel for
 //     single-token decode (tok/s), i.e. the case this piece exists for (IQ4_XS routed experts,
 //     layers 0-7, MUL_MAT_ID).

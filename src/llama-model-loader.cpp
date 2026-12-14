@@ -598,7 +598,7 @@ llama_model_loader::llama_model_loader(
     // in/out of -- a model loaded fully into anonymous RAM via -lm none gives it nothing to
     // release). AIDEV_RAM_TIER overrides the caller's load mode so experts (and, in this first
     // version, every other tensor too -- the loader has no per-tensor use_mmap) stay mmap-backed.
-    // Unset/"0": this line is a no-op, byte-for-byte unchanged behaviour (rule 1 in BRIEF.md).
+    // Unset/"0": this line is a no-op, byte-for-byte unchanged behaviour.
     // coordinator fix (wave 3c): not in the memory-fit pass (no_alloc), which maps nothing and asserts on use_mmap
     if (aidev_ramtier::force_mmap() && !this->use_direct_io && !no_alloc) {
         this->use_mmap = true;

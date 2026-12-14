@@ -22,7 +22,7 @@
 // (see the gdncpy commit notes for why a plain "non-replay only" matcher fused nothing there).
 //
 // Two things get checked without needing to flip the env var mid-process (the flag is cached once
-// per process by design, matching BRIEF.md rule 1, so it cannot be toggled mid-run):
+// per process by design, so it cannot be toggled mid-run):
 //   1. "which path actually ran", via a sentinel: the op's own output tensor has its state-tail
 //      region poisoned (0xCD) before the graph runs. The old (unfused) path always overwrites that
 //      region (copy-in, compute, and for K=1/!keep write straight there) before the separate cpy
@@ -31,8 +31,7 @@
 //   2. the actual numeric result (the cpy's destination bytes, and the op's attention-score output
 //      bytes), dumped to a file given on the command line.
 //
-// Usage (run twice, with and without AIDEV_GDN_STATE_DIRECT=1, diff the two dump files externally
-// -- see wt-logs/gdncpy_notes.md for the exact invocation):
+// Usage (run twice, with and without AIDEV_GDN_STATE_DIRECT=1, diff the two dump files externally):
 //   test-aidev-gdncpy [dump_file]        correctness matrix (S_v=128,H=32, n_tokens in {1,2},
 //                                        n_threads in {1,8}), self-checked sentinel/negative
 //                                        control, optional byte dump of the positive case's

@@ -1343,8 +1343,8 @@ static void ggml_aidev_rangekern_log_once(enum ggml_type type, int nc) {
 
 // the per-range kernel for this weight type, or NULL (flag off, reference mode, type/arch not
 // covered, or -- aidevgenengine (piece isafix) -- the running CPU lacks AVX2/FMA, which this
-// single-variant -march=native build cannot otherwise detect; see
-// engine/wt-logs/hardening_prep/kernel_isa_safety.md)
+// single-variant -march=native build cannot otherwise detect at compile time -- this guard
+// performs the runtime check the build itself skips)
 static ggml_rangekern_t ggml_aidev_rangekern_get(const struct ggml_compute_params * params, enum ggml_type type) {
 #if defined(GGML_CPU_AIDEV_RANGEKERN)
     if (params->use_ref || !ggml_aidev_rangekern_enabled()) {
@@ -2337,7 +2337,7 @@ static void ggml_compute_forward_mul_mat_id(
 // SITU activation and expert-chunking parameters ik's op also carries (qwen4exp needs plain SiLU and no
 // LoRA), and -- unlike ggml_compute_forward_mul_mat_id() -- NEVER calls the "tiled" fast path (see
 // tiled/tiled.h): plain per-row vec_dot only, always. This is a real exactness constraint, not just a
-// missing speedup (see the review fix in wt-logs/fusedmoe_notes.md, 2026-12-07): tiled.cpp's microkernel
+// missing speedup: tiled.cpp's microkernel
 // is numerically close but not bit-identical to vec_dot, and ggml_compute_forward_mul_mat_id() switches to
 // it per-expert whenever that expert's row count is >= 8 (ggml_tiled_min_batch(), tiled.cpp). The caller
 // (llm_graph_context::build_moe_ffn(), llama-graph.cpp) MUST only route to this op when it can guarantee no
@@ -4035,8 +4035,8 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MOE_FUSED_UP_GATE:
                     {
-                        // same layout as GGML_OP_MUL_MAT_ID, minus the "tiled" reservation (not used by this
-                        // op yet, see wt-logs/fusedmoe_notes.md): one quantized copy of the activation
+                        // same layout as GGML_OP_MUL_MAT_ID, minus the "tiled" reservation (this op never
+                        // dispatches through the tiled path, so no workspace for it is needed): one quantized copy of the activation
                         // (src[2], shared by the up and gate matmuls) + matrix_row_counts + matrix_rows +
                         // atomic_current_chunk
                         cur = 0;
@@ -4206,7 +4206,7 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
-// aidevgenengine (gdncpy): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's code
+// aidevgenengine (gdncpy): env flag, read once and cached. Unset/0 = today's code
 // path, byte-for-byte unchanged: ggml_aidev_gdn_find_state_cpy() below is never even called, so every
 // GATED_DELTA_NET node dispatches exactly as before and the separate state-cpy node still runs. Set
 // to 1 = attempt the match for every GATED_DELTA_NET node; any node the matcher rejects (replay
@@ -4636,7 +4636,7 @@ static void ggml_aidev_op_time_ensure_atexit(void) {
 // every thread still calls ggml_compute_forward() (an instant no-op return, per the paragraph above)
 // and then still pays the full unconditional ggml_barrier() below.
 //
-// Read once and cached (BRIEF.md rule 1); unset/0 = today's path, byte-for-byte unchanged.
+// Read once and cached; unset/0 = today's path, byte-for-byte unchanged.
 static int ggml_aidev_skip_empty_enabled(void) {
     static int v = -1;
     if (v < 0) {

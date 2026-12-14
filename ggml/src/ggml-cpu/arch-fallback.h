@@ -100,7 +100,7 @@
 // fallback here. The 8x4 variants and the GEMM variants below are untouched (still aliased):
 // the x86 dispatcher in repack.cpp's get_tensor_traits() never selects the 8x4 kernels for AVX2
 // (same as Q4_K, which also only wires up 8x8 for AVX2), and Q5_K/Q6_K's GEMM AVX2 bodies are
-// not yet written -- see D:\newmodeltesting\engine\wt-logs\q5q6kernels_notes.md.
+// not yet written yet (only the AVX2 8x8 variants exist today).
 #define ggml_gemv_q6_K_8x4_q8_K_generic ggml_gemv_q6_K_8x4_q8_K
 #define ggml_gemv_iq4_nl_4x4_q8_0_generic ggml_gemv_iq4_nl_4x4_q8_0
 #define ggml_gemv_mxfp4_4x4_q8_0_generic ggml_gemv_mxfp4_4x4_q8_0

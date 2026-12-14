@@ -1,5 +1,5 @@
 // aidevgenengine: standalone unit test for the "ramtier" piece's policy + ledger logic (no
-// model, no ggml, no mmap -- see BRIEF.md's "write a standalone unit test ... if feasible").
+// model, no ggml, no mmap, so the policy/ledger/residency logic is exercised directly).
 // The policy/ledger headers under test are pure, dependency-free C ported from colibri
 // (Apache-2.0); aidev-ramtier-residency.h is new (not ported) but was deliberately factored out
 // of src/aidev-ramtier.cpp's tensor/thread wiring so its (layer, expert) byte accounting and

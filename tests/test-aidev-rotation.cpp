@@ -5,10 +5,9 @@
 //   2. aidev_fwht_inplace applied twice recovers the input scaled by n: fwht(fwht(x)) / n == x.
 //   3. aidev_hadamard_base matches the documented m-search order on a few representative sizes.
 //
-// Also compiled and run standalone (single-file, against only common/aidev-rotation.cpp) with the clang in
-// D:\newmodeltesting\runtime\buildtools\llvm\... during development -- see
-// D:\newmodeltesting\engine\wt-logs\rotation_notes.md for the exact command and its output. That direct run is
-// a library-utility unit test, not a model run, so it is allowed under BRIEF.md rule 6.
+// Also compiled and run standalone (single-file, against only common/aidev-rotation.cpp) with a
+// pinned clang toolchain during development, independent of the main CMake build. That direct run
+// is a library-utility unit test, not a model run, so it needs no model, no ggml, and no mmap.
 //
 // MIT License, Copyright (c) 2023-2026 The ggml authors (see LICENSE in the repo root).
 

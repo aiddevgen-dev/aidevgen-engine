@@ -2,15 +2,14 @@
 
 // aidevgenengine: RAM tier for MoE experts (piece "ramtier", IDs C1 + C2).
 //
-// Goal (see D:\newmodeltesting\engine\BRIEF.md and the aidevgenengine report/plan, section 4.3
-// C1/C2): run Qwen4 (256 experts/layer, top-8) on PCs with too little RAM to hold every expert,
+// Goal: run Qwen4 (256 experts/layer, top-8) on PCs with too little RAM to hold every expert,
 // without losing speed when RAM is enough. Experts stay memory-mapped (today's code path,
 // unchanged bytes on disk and in the file-backed mapping); this module only manages which pages
 // of that mapping are kept resident, which get prefetched ahead of use, and which get released
 // under RAM pressure. Nothing here changes a single output token: it only changes *when* bytes
 // are paged in, which thread does the paging, and whether a cold page gets released early.
 //
-// Controlled by two env vars, both read once and cached (rule 1 in BRIEF.md):
+// Controlled by two env vars, both read once and cached:
 //   AIDEV_RAM_TIER=<GiB>|auto   unset/"0"/unparsable = disabled, today's plain mmap behaviour.
 //                               "auto"  -> budget = min(resident RSS + 0.88 x system-wide free
 //                                          RAM, this process's own Windows Job-Object

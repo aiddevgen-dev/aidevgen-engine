@@ -406,8 +406,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // model.dev_output(), not on any dev_layer(il)) -- so that registration is skipped for
         // il < 0 (the main-graph head call), same as before this call site was routed here.
         // aidevgenengine graphcuts: previously this branch required `il >= 0`, which routed the
-        // head's call (il == -1) into the unfused branch below for no numerical reason -- see
-        // D:\newmodeltesting\engine\wt-logs\graphcuts_notes.md for the derivation.
+        // head's call (il == -1) into the unfused branch below for no numerical reason: the fused
+        // path's math never actually depends on having a real layer id (see the comment above),
+        // so excluding il < 0 was an unnecessary restriction, not a correctness requirement.
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
@@ -440,7 +441,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     return { mixed, inject };
 }
 
-// aidevgenengine (hcops): env flag, read once and cached (BRIEF.md rule 1). Unset/0 = today's
+// aidevgenengine (hcops): env flag, read once and cached. Unset/0 = today's
 // code path below (two extra graph nodes: ggml_sigmoid then ggml_scale(2.0f), feeding the
 // fused DSV4_HC_POST as a plain "post" tensor). Set to 1 = fold that sigmoid+scale into the
 // DSV4_HC_POST op itself via ggml_dsv4_hc_post_gated (see ggml_dsv4_hc_post_impl, ggml.c and
@@ -752,7 +753,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     return { qkv_mixed, z };
 }
 
-// aidevgenengine (piece fusedgate): read once and cached, see BRIEF.md rule 1. 0/unset (default) = today's
+// aidevgenengine (piece fusedgate): read once and cached. 0/unset (default) = today's
 // code path, byte-for-byte unchanged (ggml_sigmoid() then ggml_mul(), two graph nodes). 1 = replace both
 // qwen4exp sigmoid-output-gate sites (build_norm_gated's GDN gate, build_layer_attn's QSA/attention output
 // gate, below) with the single fused ggml_fused_mul_unary() node when eligible.
@@ -862,7 +863,7 @@ public:
     uint32_t n_kv  = 0;
 };
 
-// aidevgenengine (piece qsahoist): read once and cached, see BRIEF.md rule 1. 0/unset (default) =
+// aidevgenengine (piece qsahoist): read once and cached. 0/unset (default) =
 // today's code path, byte-for-byte unchanged (build_qsa_sel calls ggml_fill() fresh every QSA layer
 // to build the indexer weights-scale constant and, on the fused_top_k_mask path, the keep-mask
 // constant). 1 = build_inp_kpool() builds both once per ubatch instead, and every qualifying layer

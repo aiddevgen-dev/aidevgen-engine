@@ -8,8 +8,7 @@
 //
 // Gated by the AIDEV_ISA_CHECK env var, read once and cached; unset now defaults to
 // enabled (flipped 2026-12-09 -- off-by-default meant this guard protected nobody in an
-// unmodified distribution, see engine/wt-logs/hardening_prep/ggml_native_portability.md,
-// "Gap 1"); AIDEV_ISA_CHECK=0 still explicitly disables it.
+// unmodified distribution); AIDEV_ISA_CHECK=0 still explicitly disables it.
 //
 // Implemented in aidev-isa-check.cpp, a translation unit of its own on purpose: src/
 // (the `llama` CMake target) is never given the elevated architecture flags

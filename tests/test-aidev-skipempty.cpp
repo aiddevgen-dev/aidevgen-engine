@@ -2,8 +2,9 @@
 // item 4.4, part 1).
 //
 // Builds a graph containing three zero-element REAL ops -- FILL, GET_ROWS, CPY -- the exact op
-// family llm_graph_context::build_rs() emits under rs_replay for its 0-row cache bookkeeping (see
-// engine/wt-logs/round9_prep/compiled_schedule.md section 1c/1e: nodes 9, 11, 12, 26-34). Each is
+// family llm_graph_context::build_rs() emits under rs_replay for its 0-row cache bookkeeping --
+// a zero-sized FILL, a zero-row GET_ROWS, and a zero-row CPY, each still dispatched as a real op
+// rather than skipped. Each is
 // placed after several real "prefix" nodes so it sits at a nonzero graph index -- the real GDN
 // dispatcher bug this project already hit (test-aidev-gdncpy-pos.cpp) hid at index 0 and nowhere
 // else, so every bit-exactness check in this project places the pattern under test away from index

@@ -1,5 +1,5 @@
 // aidevgenengine (K1): standalone self-check for the fused AVX2 Gated DeltaNet kernel
-// (AIDEV_FUSED_GDN=1), runnable without building the engine or loading a model (BRIEF.md rule 6).
+// (AIDEV_FUSED_GDN=1), runnable without building the engine or loading a model -- a standalone library-utility check, not a model run.
 //
 // It runs two independent implementations of one (head, token) step of the single-scalar-gate
 // Gated DeltaNet recurrence on random inputs and reports the max absolute difference:
@@ -9,15 +9,15 @@
 //     the state with k*delta, dot each (now updated) row with q for the attention output. This is
 //     the semantics of ggml_vec_scale_f32 / ggml_vec_dot_f32 / ggml_vec_mad_f32 written as ordinary
 //     loops; ggml's own SIMD accumulation order inside those functions differs in rounding from a
-//     plain serial sum, same as the fast path differs from it (see below) -- this is the float
-//     summation order note required by BRIEF.md rule 2.
+//     plain serial sum, same as the fast path differs from it (see below): a different
+//     summation order changes floating-point rounding without being a correctness bug.
 //   - fast_token_update(): a byte-for-byte copy of aidev_hsum256_ps() and
 //     ggml_compute_forward_gated_delta_net_fast_token() from ggml/src/ggml-cpu/ops.cpp (the new
 //     AIDEV_FUSED_GDN=1 path), pasted here so this file tests the exact code that ships, not a
 //     re-derivation of it. If you change the kernel in ops.cpp, copy the change here too.
 //
 // Build (no CMake, no ggml, just the clang in runtime/buildtools):
-//   "D:\newmodeltesting\runtime\buildtools\llvm\clang+llvm-22.1.8-x86_64-pc-windows-msvc\bin\clang++.exe" ^
+//   <path-to-clang++ (pinned LLVM 22.1.8 or compatible)> ^
 //       -O2 -mavx2 -mfma -std=c++17 gdn_fast_path_check.cpp -o gdn_fast_path_check.exe
 //   ./gdn_fast_path_check.exe
 //
