@@ -1,5 +1,14 @@
 ![aidevgen](docs/assets/aidevgen-banner.png)
 
+> 🚧 **We're actively publishing right now** — uploading the full engine and model lineup (GitHub
+> releases + Hugging Face models). The large speed gains documented below are a direct result of
+> this engine work, and every one is verified to produce output identical to the unoptimized
+> baseline before it ships (labeled otherwise where it isn't) — faster never means lower quality.
+>
+> **Please hold off on GitHub Issues for now** — we're still finishing the initial publish and
+> aren't triaging them yet. Reach us instead at [hello@aidevgen.org](mailto:hello@aidevgen.org) or
+> [aidevgen.org/getintouch](https://aidevgen.org/getintouch/).
+
 # aidevgen engine
 
 **Run Qwen4-35B-A3B locally with llama.cpp.** A llama.cpp fork for fast, verified local LLM
