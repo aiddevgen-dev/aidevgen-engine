@@ -1,0 +1,17 @@
+aidevgen engine
+Copyright (c) 2026 AIDevGen. https://aidevgen.org
+
+Licensed under the AIDevGen Community License, Version 1.0 (see LICENSE).
+
+This product is a derivative work of llama.cpp and incorporates code from other open-source projects.
+Those Upstream Components remain under their original licenses, which are reproduced in the licenses/
+directory and are not modified by the AIDevGen Community License:
+
+  - llama.cpp and ggml        Copyright (c) 2023-2026 The ggml authors        MIT License        licenses/LICENSE-llama.cpp
+  - ik_llama.cpp              (ported CPU kernel pieces)                      MIT License        licenses/LICENSE-ik_llama.cpp
+  - nari-llama.cpp            (ported MoE engine pieces)                      MIT License        licenses/LICENSE-nari-llama.cpp
+  - openset-llm               Copyright (c) 2026 Open Set Labs (ported pieces) MIT License       licenses/LICENSE-openset-llm
+  - colibri                   (ported CPU kernel ideas)                       Apache License 2.0 licenses/LICENSE-colibri, licenses/NOTICE-colibri
+  - nlohmann/json             (json.hpp)                                      MIT License        licenses/LICENSE-jsonhpp
+
+Attribution required by the AIDevGen Community License: "Powered by AIDevGen".
