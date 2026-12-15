@@ -1,38 +1,84 @@
 # Using the aidevgen engine
 
-A step-by-step guide to running Qwen4-35B-A3B locally with the prebuilt Windows builds. Everything
-here was tested on a Ryzen 9 5900X and an RTX 3060 12 GB; other hardware is expected to work but was
-not measured.
+A guide to running Qwen4-35B-A3B locally. Every speed number in this guide was measured on the
+**Windows** build, on one machine: a Ryzen 9 5900X and an RTX 3060 12 GB; other Windows hardware
+is expected to work but was not measured. **The Linux build has no speed measurements yet** — it
+has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
-## 1. Pick a download
+## 1. Easiest way: download, double-click, chat
 
-From the [Releases](https://github.com/aiddevgen-dev/aidevgen-engine/releases) page:
+From the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest),
+download the one file for your operating system:
 
-| Your hardware | Download | Model to use |
+| Your OS | Download |
+|---|---|
+| Windows 10/11, 64-bit | `aidevgen-windows-x64.zip` |
+| Linux, 64-bit, glibc 2.35+ (Ubuntu 22.04 or newer) | `aidevgen-linux-x64.tar.gz` |
+
+Unzip it anywhere — there's nothing to install, and one download works for CPU, NVIDIA GPUs and
+other Vulkan-capable GPUs alike.
+
+Then:
+
+- **Windows:** double-click `aidevgen.exe`. The first time, Windows will likely show a blue
+  "Windows protected your PC" screen — that's normal for a new, not-yet-code-signed program, not a
+  sign anything is wrong. Click "More info", then "Run anyway".
+- **Linux:** double-click `aidevgen`, or run `./aidevgen` in a terminal opened in the extracted
+  folder. If double-clicking does nothing, right-click the file, open Properties, and allow it to
+  run as a program, then try again.
+
+A window opens and stays open while you chat — closing it stops the AI. It shows, in order: one
+line naming the hardware it found on your computer; download progress the first time only, while
+it fetches the model your hardware needs (later launches reuse the saved copy); "Opening the chat
+in your browser…", after which your browser opens on its own to the chat page at
+`http://127.0.0.1:8080` (or the next free port up to 8089, if 8080 is already taken); a
+tokens-per-second line after each reply; and any error message, described below. Details are also
+written to `aidevgen-log.txt`, saved next to the launcher.
+
+aidevgen picks the model for you based on your hardware:
+
+| Your hardware | Model | Needs |
 |---|---|---|
-| Any 64-bit PC, no suitable GPU | `aidevgen-engine-win-x64-cpu.zip` | [Mango](https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) (needs ~36 GB RAM) or [Kiwi](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) (~24 GB RAM, lower quality) |
-| NVIDIA GPU, GTX 10-series to RTX 50-series | `aidevgen-engine-win-x64-cuda12.9.zip` | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (8 GB+ VRAM with the expert cache sized to fit) |
-| AMD or Intel GPU | `aidevgen-engine-win-x64-vulkan.zip` | Cherry |
+| NVIDIA GPU, 8 GB+ VRAM, 24 GB+ system RAM | Cherry (GPU) | ~8 GB VRAM + ~20 GB RAM |
+| Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan | Cherry (GPU) | ~8 GB VRAM + ~20 GB RAM |
+| No suitable GPU, 40 GB+ system RAM | Mango (CPU) | ~36 GB RAM |
+| No suitable GPU, 26-40 GB system RAM | Kiwi (CPU, 1-bit, lower quality) | ~24 GB RAM |
+| Less than 26 GB system RAM | — | aidevgen reports it needs at least 26 GB of RAM |
 
-Unzip anywhere. Each zip is self-contained; nothing needs installing. The NVIDIA zip needs a recent
-NVIDIA driver (one that supports CUDA 12.x).
+The model downloads once — about 20-25 GB for Cherry or Mango, about 12 GB for Kiwi — into
+llama.cpp's shared model cache on your computer. Every later launch reuses it.
 
-## 2. Get a model
+If something goes wrong:
 
-Each model is two files that must sit in the same folder. Download both parts from the model page on
-Hugging Face (for example https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) and pass part 1
-with `-m`. The v1.0.0 zips have no HTTPS support, so the `-hf` auto-download option does not work with
-them (v1.1.0 adds it). The second part
-(11.5 GB) is the same file for every aidevgen model and for Unsloth's Qwen4 GGUFs; if you already
-have it, copy it next to part 1 under the matching name instead of downloading it again.
+| Message | Meaning | What to do |
+|---|---|---|
+| Not enough memory | Your computer doesn't have enough RAM/VRAM for any model aidevgen can run (message names how much you have) | Free up memory, close other programs, or use a machine with more RAM |
+| No internet connection / the download failed | The first-run model download was interrupted | Check your connection and relaunch aidevgen — it resumes the download instead of starting over |
+| Another program is using the ports or the model | Something else has port 8080-8089 or the model file open | Close other AI programs and relaunch |
 
-## 3. Run it
+See `README-FIRST.txt`, included in the download, for the same information in one place.
 
-### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X
+## 2. Advanced: run `llama-server` yourself
 
-Save this as `run-mango.bat` next to the unzipped files and double-click it:
+Everything below is optional — for running a specific configuration or scripting something
+yourself. The launcher above runs equivalent commands automatically; use this if you want direct
+control over flags, or want to use a different GGUF model.
+
+**Device note:** this one download bundles both GPU backends — `ggml-cuda` (NVIDIA) and
+`ggml-vulkan` (everything else with a Vulkan driver) — alongside every CPU variant, in the same
+folder. When you run `llama-server` yourself, say which backend to use with `-dev CUDA0`,
+`-dev Vulkan0`, or `-dev none` (CPU only); the launcher picks this automatically, but a manual
+command needs it spelled out.
+
+### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
+
+The flags are identical on both operating systems; the ~22 tok/s figure is from the Windows build
+(see the note at the top of this page — Linux has no speed measurements yet).
+
+Windows — save as `run-mango.bat` next to the unzipped files and double-click it:
 
 ```bat
+cd /d "%~dp0"
 set AIDEV_RANGEKERN=1
 set AIDEV_HC_FAST=1
 set AIDEV_FUSED_GATE=1
@@ -45,73 +91,117 @@ set AIDEV_AUTO_TOPOLOGY=1
 set AIDEV_SPEC_GATE=1
 
 llama-server.exe ^
-  -m "C:\models\Mango-Qwen4-35B-A3B-00001-of-00002.gguf" ^
+  -m "C:\models\Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 ^
   --spec-draft-vocab draft_vocab_65536.txt
 ```
 
+Linux — save as `run-mango.sh` next to the extracted files, `chmod +x run-mango.sh`, then run it:
+
+```sh
+cd "$(dirname "$0")"
+export AIDEV_RANGEKERN=1
+export AIDEV_HC_FAST=1
+export AIDEV_FUSED_GATE=1
+export AIDEV_GDN_STATE_DIRECT=1
+export AIDEV_SKIP_EMPTY=1
+export AIDEV_SMALLFOLDS=1
+export AIDEV_QSAHOIST=1
+export AIDEV_MASK_SKIP=1
+export AIDEV_AUTO_TOPOLOGY=1
+export AIDEV_SPEC_GATE=1
+
+./llama-server \
+  -m "/path/to/Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none \
+  -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr \
+  -c 8192 -np 1 --jinja -t 8 \
+  --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 \
+  --spec-draft-vocab draft_vocab_65536.txt
+```
+
 - `-t 8` was fastest on a 12-core CPU; try values around your physical core count.
 - The ten `AIDEV_*` lines are the verified speed stack (+13.86% over the same engine without them,
   identical output). Leave any of them out and the engine simply runs the plain code path.
-- `draft_vocab_65536.txt` ships in the zip and enables speculative decoding, where most of the speed
-  comes from.
+- `draft_vocab_65536.txt` ships in the download and enables speculative decoding, where most of
+  the speed comes from.
 
-### NVIDIA GPU (Cherry), the measured "max-speed" setup, 59-68 tok/s on an RTX 3060
+### NVIDIA GPU (Cherry), the measured "max-speed" setup, 59-68 tok/s on an RTX 3060 (Windows)
+
+Same flags on both operating systems; the tok/s figures are from the Windows build — Linux has no
+speed measurements yet, only functional testing in a clean Ubuntu 22.04 container.
+
+Windows:
 
 ```bat
 llama-server.exe ^
-  -m "C:\models\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" ^
+  -m "C:\models\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
   -c 8192 -t 12 -fa on -ub 1024 ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 ```
 
-- The routed experts stay in system RAM (`-cmoe`), and `--moe-cache-mib` keeps the most-used ones on
-  the GPU. 7488 MiB suits a 12 GB card; use roughly 60% of your free VRAM.
+Linux:
+
+```sh
+./llama-server \
+  -m "/path/to/Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 \
+  -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
+  -c 8192 -t 12 -fa on -ub 1024 \
+  -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 \
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
+```
+
+- The routed experts stay in system RAM (`-cmoe`), and `--moe-cache-mib` keeps the most-used ones
+  on the GPU. 7488 MiB suits a 12 GB card; use roughly 60% of your free VRAM.
 - No `AIDEV_*` variables are needed on the GPU, and `AIDEV_SPEC_GATE` is not recommended there.
 
 ### AMD / Intel GPU (Vulkan)
 
-Same command as the NVIDIA one, from the Vulkan zip. On an RTX 3060 through Vulkan it ran at about
-40 tok/s with the same accuracy as CUDA; AMD and Intel cards were not measured.
+Same commands as the NVIDIA ones above, with `-dev Vulkan0` instead of `-dev CUDA0`. On the
+Windows build, on an RTX 3060 through Vulkan, it ran at about 40 tok/s with the same accuracy as
+CUDA; AMD and Intel cards were not measured, and the Linux build has no speed measurements yet.
 
 ### Other GGUF models
 
-The engine runs any GGUF that llama.cpp b12969 runs. Drop the `--spec-*` and `-ot` options for models
-without Qwen4's draft head and n-gram table.
+The engine runs any GGUF that llama.cpp b12969 runs. Drop the `--spec-*` and `-ot` options for
+models without Qwen4's draft head and n-gram table.
 
-## 4. Talk to it
+## 3. Talk to it
 
-`llama-server` serves an OpenAI-compatible API on http://127.0.0.1:8080. The v1.0.0 zips do not include
-the built-in chat page (opening the address in a browser returns 404; v1.1.0 adds the page), so use any
-OpenAI-compatible chat client with its base URL set to `http://127.0.0.1:8080/v1`, or the command line:
+`llama-server` serves an OpenAI-compatible API on `http://127.0.0.1:8080` (or the next free port)
+and a built-in chat page at the same address. From any OpenAI client, point the base URL there;
+from the command line:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain speculative decoding in two sentences.\"}]}"
 ```
 
-For one-off prompts without a server, use `llama-cli.exe` with the same model options and `-p "your prompt"`.
+For one-off prompts without a server, use `llama-cli` with the same model options and
+`-p "your prompt"`.
 
-## 5. If something goes wrong
+## 4. If something goes wrong
 
 | Message or symptom | Meaning | What to do |
 |---|---|---|
-| `AIDEV_ISA_CHECK` refuses to start | No CPU code path could load; a `ggml-cpu-*.dll` is missing | Re-extract the zip; all `ggml-cpu-*.dll` files must sit next to the exe |
-| `AIDEV_GPU_CC_CHECK` refuses to start | Your NVIDIA GPU is not covered by this build | Use the CPU or Vulkan zip, or build from source for your GPU |
+| Launcher: not enough memory | Your computer doesn't have enough RAM/VRAM for any model aidevgen can run | See the table in section 1; free memory or use a machine with more RAM |
+| Launcher: no internet connection / download failed | The first-run model download was interrupted | Check your connection and relaunch — it resumes |
+| Launcher: another program is using the ports or the model | Something else has port 8080-8089 or the model file open | Close other AI programs and relaunch |
+| A CPU instruction-set guard refuses to start | No CPU code path could load; a `ggml-cpu-*` file is missing | Re-extract the download; every `ggml-cpu-*` file must sit next to the exe |
+| A GPU compute-capability guard refuses to start | Your NVIDIA GPU is not covered by this build | Use `-dev Vulkan0` or `-dev none`, or build from source for your GPU |
 | Out of memory on the GPU | The expert cache is too large for the card | Lower `--moe-cache-mib`; as a fallback use `-cmoe` without a cache |
-| Slow on CPU | Too many or too few threads, or the speed stack is off | Set `-t` to your physical core count and use the `.bat` above |
+| Slow on CPU | Too many or too few threads, or the speed stack is off | Set `-t` to your physical core count and use the script above |
 | Garbled text with repacked expert weights | `AIDEV_REPACK_IQ` is experimental and off by default | Leave it off |
 
-The startup log prints which CPU variant loaded (`CPU backend loaded, features: ...`), which is the
-first thing to check when speed is lower than expected.
+The startup log prints which CPU variant loaded (`CPU backend loaded, features: ...`), which is
+the first thing to check when speed is lower than expected.
 
-## 6. Building from source
+## 5. Building from source
 
-See [build-portable.md](build-portable.md) for the exact options behind the release builds, or use a
-plain `cmake -B build -DGGML_NATIVE=ON` for the fastest build on your own machine.
+See [build-portable.md](build-portable.md) for the exact options behind the release builds, or use
+a plain `cmake -B build -DGGML_NATIVE=ON` for the fastest build on your own machine.
 
 ---
 

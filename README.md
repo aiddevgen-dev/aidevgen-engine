@@ -92,25 +92,13 @@ above, on the dense Qwen4-35B-A3B GGUF:
 
 ## Using it
 
-The short version: download the zip for your hardware, get a model, run `llama-server`, and talk to it
-through the OpenAI-compatible API on http://127.0.0.1:8080 from any OpenAI-compatible client
-(v1.0.0 has no built-in chat page and no HTTPS auto-download; v1.1.0 adds both).
+Download the file for your operating system below, unzip it anywhere, and double-click the
+`aidevgen` launcher (`aidevgen.exe` on Windows, `aidevgen` on Linux) — no command line needed. It
+detects your hardware, downloads the matching Qwen4-35B-A3B model (Cherry on a supported GPU,
+Mango or Kiwi on CPU) on first launch, and opens the chat page in your browser automatically.
 
-```bat
-:: CPU, Mango (set the ten AIDEV_* speed flags first; see docs/usage.md for the ready-made .bat)
-llama-server.exe -m Mango-Qwen4-35B-A3B-00001-of-00002.gguf -ngl 0 -ot "per_layer_token_embd.weight=CPU" ^
-  -lm none --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 ^
-  --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 --spec-draft-vocab draft_vocab_65536.txt
-
-:: NVIDIA GPU, Cherry (experts in RAM, 7.5 GB expert cache on a 12 GB card)
-llama-server.exe -m Cherry-Qwen4-35B-A3B-00001-of-00002.gguf -ngl 99 -ot "per_layer_token_embd.weight=CPU" ^
-  -lm none --lazy-mode off -nr --jinja -np 1 -c 8192 -t 12 -fa on -ub 1024 ^
-  -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
-  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
-```
-
-**[docs/usage.md](docs/usage.md)** has the full guide: choosing a download, getting the model files,
-the ready-made `.bat` files, the API, and what each error message means.
+**[docs/usage.md](docs/usage.md)** has the full guide: the easiest path step by step, the advanced
+`llama-server` commands for running it yourself, the API, and what each error message means.
 
 ## Build
 
@@ -136,17 +124,20 @@ options for the CPU, NVIDIA (CUDA) and Vulkan builds are in
 
 ## Download
 
-Prebuilt **Windows x64** binaries are on the [Releases](https://github.com/aiddevgen-dev/aidevgen-engine/releases) page:
+One self-contained download per operating system, on the
+[latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) page — each
+one bundles the CPU, NVIDIA (CUDA) and Vulkan backends together, so the included launcher can pick
+the right one for your hardware automatically:
 
-| Download | For | Notes |
-|---|---|---|
-| `aidevgen-engine-win-x64-cpu.zip` | Any x86-64 PC, CPU only | Picks the right CPU code path automatically (14 variants, from basic x86-64 up to AVX-512) |
-| `aidevgen-engine-win-x64-cuda12.9.zip` | NVIDIA GTX 10-series through RTX 50-series | Includes the CUDA runtime; needs a recent NVIDIA driver |
-| `aidevgen-engine-win-x64-vulkan.zip` | AMD, Intel or NVIDIA GPUs via Vulkan | Uses the GPU driver's Vulkan support |
+| Download | For |
+|---|---|
+| `aidevgen-windows-x64.zip` | Windows 10/11, 64-bit |
+| `aidevgen-linux-x64.tar.gz` | Linux, 64-bit, glibc 2.35+ (Ubuntu 22.04 or newer) |
 
-Each zip has its own README with run commands, license texts and SHA-256 checksums. The builds were
-verified on a Ryzen 9 5900X and an RTX 3060 12 GB; other hardware is expected to work but was not
-measured.
+Each download includes a README with run commands, license texts and SHA-256 checksums. Speed and
+accuracy were measured on the **Windows** build, on one machine (a Ryzen 9 5900X and an RTX 3060
+12 GB); other Windows hardware is expected to work but was not measured. **The Linux build has no
+speed measurements yet** — it has only been functionally tested in a clean Ubuntu 22.04 container.
 
 ## Models
 
@@ -172,6 +163,8 @@ CPU-only servers, consumer GPUs or mixed setups, with nothing leaving your netwo
 measurement-first approach behind this engine goes into every deployment.
 
 **Get in touch: [aidevgen.org/getintouch](https://aidevgen.org/getintouch/)** · hello@aidevgen.org
+
+*Powered by AIDevGen.*
 
 ## Acknowledgements
 
