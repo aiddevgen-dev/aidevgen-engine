@@ -17,6 +17,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
@@ -438,6 +439,39 @@ struct aidev_ledger_server_stats {
 
 static aidev_ledger_server_stats g_aidev_ledger_server;
 
+// aidevgenengine (piece portable): ggml_aidev_ledger_graph_wall_us()/_graph_computes() (ggml-cpu.h)
+// are GGML_BACKEND_API exports of the CPU backend -- with GGML_BACKEND_DL=ON this server target
+// does not and must not link the CPU backend directly (it is a dynamically-loaded DLL), so
+// calling them here directly is an unresolved symbol at link time (confirmed empirically building
+// this file with GGML_BACKEND_DL=ON). Reached through the backend registry instead, the same
+// arm's-length mechanism src/llama.cpp's llama_numa_init() already uses for
+// ggml_backend_cpu_numa_init. Resolved once and cached; either pointer NULL (CPU backend not
+// loaded, or an older backend build without these exports) makes the reconcile line below skip
+// itself exactly like the existing graph_computes==0 case, with no change to the printed summary
+// otherwise. Native (GGML_BACKEND_DL=OFF) builds: ggml_backend_reg_by_name("CPU") resolves to the
+// one statically-registered backend, so this calls the exact same functions, byte-identical.
+using ggml_aidev_ledger_graph_wall_us_t  = decltype(ggml_aidev_ledger_graph_wall_us);
+using ggml_aidev_ledger_graph_computes_t = decltype(ggml_aidev_ledger_graph_computes);
+
+struct aidev_ledger_cpu_fns {
+    ggml_aidev_ledger_graph_wall_us_t  * wall_us  = nullptr;
+    ggml_aidev_ledger_graph_computes_t * computes = nullptr;
+};
+
+static const aidev_ledger_cpu_fns & aidev_ledger_cpu_fns_get() {
+    static aidev_ledger_cpu_fns fns = [] () -> aidev_ledger_cpu_fns {
+        aidev_ledger_cpu_fns r;
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        if (!reg) {
+            return r;
+        }
+        r.wall_us  = (ggml_aidev_ledger_graph_wall_us_t  *) ggml_backend_reg_get_proc_address(reg, "ggml_aidev_ledger_graph_wall_us");
+        r.computes = (ggml_aidev_ledger_graph_computes_t *) ggml_backend_reg_get_proc_address(reg, "ggml_aidev_ledger_graph_computes");
+        return r;
+    }();
+    return fns;
+}
+
 static void aidev_ledger_server_print(const char * reason) {
     auto & s = g_aidev_ledger_server;
     if (s.steps == 0) {
@@ -456,8 +490,9 @@ static void aidev_ledger_server_print(const char * reason) {
     // read the SAME process's cumulative ggml-cpu AIDEV_LEDGER counters (0 if that side never
     // accumulated anything, e.g. no graph compute happened to run while AIDEV_LEDGER was set -- in
     // that case this reconcile line is skipped rather than printing a meaningless 100% "unexplained").
-    const int64_t  graph_wall_us      = ggml_aidev_ledger_graph_wall_us();
-    const uint64_t graph_computes     = ggml_aidev_ledger_graph_computes();
+    const auto &   cpu_fns            = aidev_ledger_cpu_fns_get();
+    const int64_t  graph_wall_us      = cpu_fns.wall_us  ? cpu_fns.wall_us()  : 0;
+    const uint64_t graph_computes     = cpu_fns.computes ? cpu_fns.computes() : 0;
     const int64_t  server_wall_us_sum = s.wall_us_total; // only steps that had a previous timestamp
     if (graph_computes > 0 && server_wall_us_sum > 0) {
         const double unexplained_pct = 100.0 * (1.0 - (double) graph_wall_us / (double) server_wall_us_sum);

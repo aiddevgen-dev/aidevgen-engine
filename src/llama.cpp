@@ -122,12 +122,6 @@ const char * llama_version(void) {
 }
 
 void llama_backend_init(void) {
-    // AIDEV_ISA_CHECK (C4): fail-closed ISA guard, called from every tool (server, cli,
-    // llama-bench, perplexity all call llama_backend_init() before anything else). On by
-    // default since 2026-12-09 (see aidev-isa-check.cpp for why the default flipped); set
-    // AIDEV_ISA_CHECK=0 to skip it.
-    aidev_isa_check();
-
     ggml_time_init();
 
     // needed to initialize f16 tables
@@ -140,6 +134,19 @@ void llama_backend_init(void) {
     if (!ggml_backend_reg_count()) {
         ggml_backend_load_all();
     }
+
+    // AIDEV_ISA_CHECK (C4): fail-closed ISA guard, called from every tool (server, cli,
+    // llama-bench, perplexity all call llama_backend_init() before anything else). On by
+    // default since 2026-12-09 (see aidev-isa-check.cpp for why the default flipped: a build
+    // compiled for a newer CPU would otherwise crash with an illegal instruction); set
+    // AIDEV_ISA_CHECK=0 to skip it. Placed after ggml_backend_load_all() just above
+    // (portable GGML_BACKEND_DL builds: the check asks the loaded CPU
+    // backend through the registry -- ggml_backend_reg_by_name("CPU") -- instead of a direct
+    // link dependency, and no backend, including the baseline CPU one, is registered yet
+    // before this point in a GGML_BACKEND_DL build; see aidev-isa-check.cpp for the full
+    // rationale). Same reason aidev_gpu_cc_check() below cannot sit at the top of this
+    // function either.
+    aidev_isa_check();
 
     // AIDEV_GPU_CC_CHECK: GPU analog of aidev_isa_check() above -- fail-closed guard against
     // running a CUDA build on a GPU whose compute capability isn't covered by this binary

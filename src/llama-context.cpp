@@ -2,6 +2,7 @@
 
 #include "aidev-ramtier.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -73,6 +74,31 @@ static bool llama_aidev_op_is_empty(enum ggml_op op) {
     }
 }
 
+// aidevgenengine (piece portable): ggml_aidev_get_n_tasks (ggml-cpu.h) is a GGML_BACKEND_API
+// export of the CPU backend -- with GGML_BACKEND_DL=ON this `llama` target does not link the CPU
+// backend directly (it is a dynamically-loaded DLL ggml picks at runtime), so calling it here
+// directly is an unresolved symbol at link time (confirmed empirically building this file with
+// GGML_BACKEND_DL=ON: "undefined symbol: ggml_aidev_get_n_tasks"). Reached through the backend
+// registry instead, the same arm's-length mechanism llama_numa_init() (src/llama.cpp) already
+// uses for ggml_backend_cpu_numa_init. Resolved once and cached; NULL (CPU backend not loaded --
+// should not happen this late, llama_backend_init() already requires it -- or an older backend
+// build without this export) just skips the single-thread tally below instead of crashing; this
+// census is diagnostic-only (AIDEV_LEDGER>=1, off by default) with no effect on model output
+// either way. Native (GGML_BACKEND_DL=OFF) builds: ggml_backend_reg_by_name("CPU") resolves to
+// the one statically-registered backend, so this calls the exact same function, byte-identical.
+using ggml_aidev_get_n_tasks_t = decltype(ggml_aidev_get_n_tasks);
+
+static ggml_aidev_get_n_tasks_t * llama_aidev_get_n_tasks_fn() {
+    static ggml_aidev_get_n_tasks_t * fn = [] () -> ggml_aidev_get_n_tasks_t * {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+        if (!reg) {
+            return nullptr;
+        }
+        return (ggml_aidev_get_n_tasks_t *) ggml_backend_reg_get_proc_address(reg, "ggml_aidev_get_n_tasks");
+    }();
+    return fn;
+}
+
 // aidevgenengine (round 9, AIDEV_LEDGER item 4.1 #3): one-time node census on the reserved tg (token
 // generation / decode) graph -- total nodes, empty-op nodes, zero-element nodes, real nodes by op, and
 // (best-effort) how many real nodes are single-thread (ggml_get_n_tasks()==1 at the production thread
@@ -80,6 +106,8 @@ static bool llama_aidev_op_is_empty(enum ggml_op op) {
 // call site below); no model run, no behaviour change. Printed once at context init, gated by
 // AIDEV_LEDGER>=1 (off by default -- this whole function is skipped, zero cost, when unset/0).
 static void llama_aidev_ledger_node_census(struct ggml_cgraph * gf, int n_threads) {
+    ggml_aidev_get_n_tasks_t * get_n_tasks_fn = llama_aidev_get_n_tasks_fn();
+
     const int n_nodes = ggml_graph_n_nodes(gf);
 
     int n_empty   = 0;
@@ -109,7 +137,7 @@ static void llama_aidev_ledger_node_census(struct ggml_cgraph * gf, int n_thread
         if (ggml_nelements(node) == 0) {
             n_zero++;
         }
-        if (ggml_aidev_get_n_tasks(node, n_threads) == 1) {
+        if (get_n_tasks_fn && get_n_tasks_fn(node, n_threads) == 1) {
             n_single++;
         }
     }

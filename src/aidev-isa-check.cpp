@@ -13,14 +13,37 @@
 //    does not need colibri's per-function target attribute trick.
 //  - because this TU is baseline, it cannot see __AVX2__/__FMA__/__F16C__/__AVX512F__ as
 //    defined by the *rest* of the binary's build (those flags are scoped to the ggml-cpu
-//    backend target only). Instead it asks the already-built CPU backend itself, through
-//    ggml-cpu.h's ggml_cpu_has_avx2()/has_fma()/has_f16c()/has_avx512()/has_bmi2(): plain
-//    function calls, safe from baseline code, whose *bodies* are compiled inside
-//    ggml-cpu.c under its real architecture flags (ggml/src/ggml-cpu/ggml-cpu.c, each is a
-//    one-line `#ifdef __AVX2__` / `__FMA__` / `__F16C__` / `__AVX512F__` / `__BMI2__`), so
-//    they report exactly what that backend's actual build assumed -- this is the same
-//    primitive ggml-cpu.cpp's own get_backend_features() already uses to describe the CPU
-//    backend's capabilities for `-lv` device listing (ggml/src/ggml-cpu/ggml-cpu.cpp:630+).
+//    backend target only). Instead it asks the already-loaded CPU backend itself, through
+//    ggml-backend.h's generic registry (ggml_backend_reg_by_name("CPU") +
+//    ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features")) -- the exact
+//    mechanism ggml-cpu.cpp's own comment says is "intended to replace the ggml_cpu_has_*
+//    functions when loading the CPU backend dynamically" (ggml/src/ggml-cpu/ggml-cpu.cpp,
+//    ggml_backend_cpu_get_features(), ~line 635). This matters for portable
+//    (GGML_BACKEND_DL=ON + GGML_CPU_ALL_VARIANTS=ON) builds two ways:
+//     1. link safety: with BACKEND_DL, ggml-cpu's ggml_cpu_has_avx2() etc. live in a DLL that
+//        this file's target (the `llama` CMake target, see aidev-isa-check.h) does not and must
+//        not link against directly -- only the dynamically-loaded variant DLL has them, so a
+//        direct call is an unresolved symbol at link time (confirmed empirically: lld-link
+//        reports "undefined symbol: ggml_cpu_has_fma" etc. building this exact file with
+//        GGML_BACKEND_DL=ON). Going through the registry instead reaches whichever variant
+//        actually got loaded, in both build modes, with no direct link dependency either way.
+//     2. correctness: ggml's variant loader (ggml_backend_load_best("cpu", ...), called from
+//        ggml_backend_load_all()) already tries every ggml-cpu-<tag>.dll next to the binary and
+//        keeps only the highest-scoring one whose required features the *running* CPU actually
+//        has (ggml_backend_cpu_x86_score(), ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp) -- a
+//        baseline "x64" variant with no feature requirements always scores >=1 on any x86-64
+//        CPU, so some CPU backend is always loaded. So in DL mode "what the loaded CPU backend
+//        needs" is never "what the generic main binary was compiled for" (the main binary has
+//        no SIMD requirements of its own) -- it is exactly what the one, already-ISA-matched,
+//        variant DLL needs, which by construction the running CPU already has. The comparison
+//        below is kept anyway as a defense-in-depth sanity check (the loader's own score() logic
+//        could be wrong), but it now runs after ggml_backend_load_all() (moved in src/llama.cpp)
+//        and can only fail closed for a genuinely unusable case: no CPU backend loaded at all
+//        (missing ggml-cpu-*.dll files next to the executable -- a packaging bug, not a
+//        hardware mismatch) or a loaded backend reporting a feature it does not actually have.
+//        Native (GGML_BACKEND_DL=OFF) builds: ggml_backend_reg_by_name("CPU") resolves to the
+//        one statically-registered ggml_backend_cpu_reg(), so this is the exact same comparison
+//        as before, with the exact same pass/fail outcome (byte-identical decision).
 //  - CPU feature bits are read with __cpuid/__cpuidex (MSVC, clang-cl, and plain clang on
 //    the windows-msvc triple all define _MSC_VER and provide these; this mirrors
 //    ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp's own `#ifdef _MSC_VER` branch) instead of
@@ -34,7 +57,7 @@
 //    a follow-up if the coordinator wants this build's server tool to report it the same way.
 #include "aidev-isa-check.h"
 
-#include "ggml-cpu.h"
+#include "ggml-backend.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +148,22 @@ aidev_isa_cpu_features aidev_isa_read_cpu_features() {
     return f;
 }
 
+// aidevgenengine: look up one named feature in the NULL-terminated array
+// ggml_backend_get_features() returns (ggml-backend.h's ggml_backend_feature: {name, value}
+// pairs, e.g. {"AVX2", "1"}). Returns false if not present, or if features is NULL (older/
+// mismatched backend build with no feature list -- treated the same as "does not have it").
+bool aidev_isa_backend_has_feature(const ggml_backend_feature * features, const char * name) {
+    if (!features) {
+        return false;
+    }
+    for (const ggml_backend_feature * f = features; f->name != nullptr; ++f) {
+        if (strcmp(f->name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 #endif // AIDEV_ISA_CHECK_X86
@@ -143,14 +182,60 @@ void aidev_isa_check() {
         return;
     }
 #ifdef AIDEV_ISA_CHECK_X86
+    // Must run after ggml_backend_load_all() (see the call site in src/llama.cpp) -- in
+    // GGML_BACKEND_DL=ON builds no backend, including the baseline "CPU" one, is registered
+    // before that call, so ggml_backend_reg_by_name("CPU") would find nothing yet.
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+    if (!reg) {
+        // Genuinely unusable: not "this CPU is too old" (ggml's own "x64" baseline CPU variant
+        // has no feature requirements at all and scores >=1 on any x86-64 CPU, native or DL), but
+        // no CPU backend could be loaded/linked at all -- e.g. ggml-cpu-*.dll missing next to the
+        // executable in a GGML_BACKEND_DL build, or a broken native build. Fail closed with a
+        // message that points at the actual cause instead of a confusing later crash.
+        fprintf(stderr,
+                "aidevgenengine: no CPU backend could be loaded at all (ggml_backend_reg_by_name"
+                "(\"CPU\") found nothing after ggml_backend_load_all()); if this is a "
+                "GGML_BACKEND_DL build, check that the ggml-cpu-*.dll files are present next to "
+                "the executable. Set AIDEV_ISA_CHECK=0 to skip this check.\n");
+        fflush(stderr);
+        exit(1);
+    }
+
+    auto * get_features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(
+        reg, "ggml_backend_get_features");
+    if (!get_features) {
+        // Older/mismatched CPU backend build without this export: fail open rather than block
+        // every CPU run over a missing optional diagnostic, same posture aidev-gpu-cc-check.cpp
+        // takes for its own analogous lookup.
+        return;
+    }
+    const ggml_backend_feature * features = get_features(reg);
+
+    // Log which CPU backend actually loaded, in terms of the SIMD features it reports -- in a
+    // GGML_BACKEND_DL build this identifies which of the (possibly many) ggml-cpu-<tag>.dll
+    // variants next to the executable ggml's loader picked for this machine (the registry's own
+    // reg->get_name() always just returns the literal string "CPU", for every variant, so the
+    // feature list is the only variant-identifying signal available through this API).
+    {
+        char have_buf[256] = "";
+        for (const ggml_backend_feature * f = features; f && f->name; ++f) {
+            if (have_buf[0]) {
+                strncat(have_buf, " ", sizeof(have_buf) - strlen(have_buf) - 1);
+            }
+            strncat(have_buf, f->name, sizeof(have_buf) - strlen(have_buf) - 1);
+        }
+        fprintf(stderr, "aidevgenengine: CPU backend loaded, features: %s\n",
+                have_buf[0] ? have_buf : "(none)");
+    }
+
     const aidev_isa_cpu_features have = aidev_isa_read_cpu_features();
     struct need_t { bool build; bool cpu; const char * name; };
     const need_t needs[] = {
-        { ggml_cpu_has_fma()    != 0, have.fma,     "fma"     },
-        { ggml_cpu_has_f16c()   != 0, have.f16c,    "f16c"    },
-        { ggml_cpu_has_avx2()   != 0, have.avx2,    "avx2"    },
-        { ggml_cpu_has_avx512() != 0, have.avx512f, "avx512f" },
-        { ggml_cpu_has_bmi2()   != 0, have.bmi2,    "bmi2"    },
+        { aidev_isa_backend_has_feature(features, "FMA"),     have.fma,     "fma"     },
+        { aidev_isa_backend_has_feature(features, "F16C"),    have.f16c,    "f16c"    },
+        { aidev_isa_backend_has_feature(features, "AVX2"),    have.avx2,    "avx2"    },
+        { aidev_isa_backend_has_feature(features, "AVX512"),  have.avx512f, "avx512f" },
+        { aidev_isa_backend_has_feature(features, "BMI2"),    have.bmi2,    "bmi2"    },
     };
     char missing[128] = "";
     for (const auto & n : needs) {
@@ -162,14 +247,18 @@ void aidev_isa_check() {
         }
     }
     if (missing[0] == 0) {
-        return; // every instruction set this build's CPU backend needs is present
+        return; // every instruction set the loaded CPU backend needs is present
     }
+    // In a GGML_BACKEND_DL build this should be unreachable (the loader already would not have
+    // picked a variant the running CPU does not support -- see the file header comment); reaching
+    // it anyway means the loader's own feature detection disagrees with this file's independent
+    // cpuid read, which is exactly the "genuinely unusable" case worth failing closed for.
     fprintf(stderr,
-            "aidevgenengine: this processor has no %s, which this build's CPU backend was "
-            "compiled assuming (likely built with -march=native / /arch:AVX2 or similar on a "
-            "newer machine); running it here would crash with an illegal instruction instead "
-            "of a useful error. Rebuild for this CPU with a lower target instruction set, or "
-            "set AIDEV_ISA_CHECK=0 to skip this check.\n",
+            "aidevgenengine: this processor has no %s, which the loaded CPU backend was built "
+            "assuming (likely a native -march=native / /arch:AVX2-or-similar build run on a "
+            "different, older machine than it was built on); running it here would crash with an "
+            "illegal instruction instead of a useful error. Rebuild for this CPU with a lower "
+            "target instruction set, or set AIDEV_ISA_CHECK=0 to skip this check.\n",
             missing);
     fflush(stderr);
     exit(1);

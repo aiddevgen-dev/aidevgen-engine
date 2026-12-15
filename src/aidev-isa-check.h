@@ -1,10 +1,22 @@
 #pragma once
 
-// AIDEV_ISA_CHECK (C4): fail-closed ISA guard. Called early from llama_backend_init()
-// (src/llama.cpp): if the CPU this process is running on lacks an instruction set extension
-// this build's CPU backend was compiled assuming (AVX2, FMA, F16C, AVX512F, BMI2), print a
-// clear message on stderr and exit(1) instead of letting the first such instruction raise
-// SIGILL (0xC000001D on Windows) with no useful diagnostic.
+// AIDEV_ISA_CHECK (C4): fail-closed ISA guard. Called from llama_backend_init() (src/llama.cpp),
+// after ggml_backend_load_all() (moved there for the portable/GGML_BACKEND_DL build -- see
+// aidev-isa-check.cpp's header comment): if the loaded CPU backend needs an instruction set
+// extension (AVX2, FMA, F16C, AVX512F, BMI2) this process's actual CPU lacks, print a clear
+// message on stderr and exit(1) instead of letting the first such instruction raise SIGILL
+// (0xC000001D on Windows) with no useful diagnostic. Also logs which SIMD features the loaded
+// CPU backend reports, so a GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS build's startup log shows
+// which of the ggml-cpu-<tag>.dll variants next to the executable actually got picked.
+//
+// In a native (GGML_BACKEND_DL=OFF) build this is the same check it always was: the one
+// statically-linked CPU backend's own assumed feature set vs. this machine's real CPU. In a
+// portable (GGML_BACKEND_DL=ON + GGML_CPU_ALL_VARIANTS=ON) build, ggml's own variant loader
+// already only loads a ggml-cpu-<tag>.dll whose required features the running CPU actually has
+// (a baseline "x64" variant with no requirements always loads on any x86-64 CPU, so some CPU
+// backend is always available) -- so this check's comparison is structurally always satisfied
+// there and only fails closed for a genuinely unusable case: no CPU backend could be loaded at
+// all (e.g. missing ggml-cpu-*.dll files next to the executable).
 //
 // Gated by the AIDEV_ISA_CHECK env var, read once and cached; unset now defaults to
 // enabled (flipped 2026-12-09 -- off-by-default meant this guard protected nobody in an

@@ -282,8 +282,9 @@ static bool aidev_gpu_cc_check_one_device(int physical_device_id, char * message
     }
 
 #ifdef __CUDA_ARCH_LIST__
-#define AIDEV_GPU_CC_STR2(x) #x
-#define AIDEV_GPU_CC_STR(x) AIDEV_GPU_CC_STR2(x)
+// variadic: __CUDA_ARCH_LIST__ is comma-separated in multi-architecture builds (e.g. "610,700,...,1200")
+#define AIDEV_GPU_CC_STR2(...) #__VA_ARGS__
+#define AIDEV_GPU_CC_STR(...) AIDEV_GPU_CC_STR2(__VA_ARGS__)
     const char * archs = AIDEV_GPU_CC_STR(__CUDA_ARCH_LIST__);
 #undef AIDEV_GPU_CC_STR
 #undef AIDEV_GPU_CC_STR2

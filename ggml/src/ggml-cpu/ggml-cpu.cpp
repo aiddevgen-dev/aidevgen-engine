@@ -790,6 +790,21 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
         return (void *)ggml_backend_cpu_set_threadpool;
     }
 
+    // aidevgenengine (piece portable): these three AIDEV_LEDGER exports (ggml-cpu.c) used to be
+    // called directly by src/llama-context.cpp and tools/server/server-context.cpp, which is an
+    // unresolved-symbol link error with GGML_BACKEND_DL=ON (those targets do not and must not
+    // link the CPU backend directly -- it is a dynamically-loaded DLL there). Exposed here so
+    // both callers can reach them through the registry instead; see the call sites for the fix.
+    if (strcmp(name, "ggml_aidev_get_n_tasks") == 0) {
+        return (void *)ggml_aidev_get_n_tasks;
+    }
+    if (strcmp(name, "ggml_aidev_ledger_graph_wall_us") == 0) {
+        return (void *)ggml_aidev_ledger_graph_wall_us;
+    }
+    if (strcmp(name, "ggml_aidev_ledger_graph_computes") == 0) {
+        return (void *)ggml_aidev_ledger_graph_computes;
+    }
+
     return NULL;
 
     GGML_UNUSED(reg);
