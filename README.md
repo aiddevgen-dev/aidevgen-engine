@@ -174,9 +174,19 @@ measurement-first approach behind this engine goes into every deployment.
 
 ## Acknowledgements
 
-aidevgen is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). A few pieces adapt open-source work: prompt resume, tool-turn checkpoints and row-split lookup are adapted from openset-llm (MIT); some CPU kernel ideas come from ik_llama.cpp and colibri. License texts are in `licenses/`.
+aidevgen is built on [llama.cpp](https://github.com/ggml-org/llama.cpp). A few pieces adapt
+open-source work: prompt resume, tool-turn checkpoints and row-split lookup are adapted from
+openset-llm; some CPU kernel ideas come from ik_llama.cpp and colibri. The license texts of these
+upstream components are in [`licenses/`](licenses/).
 
 ## License
 
-MIT, same as upstream llama.cpp — see [`LICENSE`](LICENSE). Third-party license notices for
-adapted code are in [`licenses/`](licenses/).
+**AIDevGen License.** The aidevgen engine is released under the AIDevGen Community License,
+Version 1.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Free for any use including
+commercial, with no revenue cap and never any payment, on two conditions: display
+"Powered by AIDevGen" in products or distributions that use it, and, if your organization's annual
+revenue is above USD 100,000 and you use it commercially, register for free at
+[aidevgen.org/getintouch](https://aidevgen.org/getintouch/) or hello@aidevgen.org.
+
+Upstream llama.cpp and the other open-source components this project incorporates or adapts keep
+their own original licenses; their texts are in [`licenses/`](licenses/).
