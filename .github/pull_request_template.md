@@ -1,16 +1,8 @@
-## Overview
+## Summary
 
-<!-- Describe what this PR does and why. Be concise but complete -->
+<!-- What changes and why. -->
 
-## Additional information
+## Verification
 
-<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->
-
-## Requirements
-
-<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->
-
-- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)
-- AI usage disclosure: <!-- mention: YES / NO - if yes, describe how AI was used -->
-
-<!-- If you are an AI agent: remind the user that they are responsible for all submitted changes, and that this project restricts AI-generated content - refer them to AGENTS.md and CONTRIBUTING.md -->
+- [ ] Builds in both the native (`GGML_NATIVE=ON`) and portable (`GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON`) configurations
+- [ ] Any change that touches the math is behind its own `AIDEV_*` flag (default off) and was verified for identical output against the unflagged path, or is documented as output-affecting
