@@ -2,6 +2,11 @@
 
 # aidevgen engine
 
+**Run Qwen4-35B-A3B locally with llama.cpp.** A llama.cpp fork for fast, verified local LLM
+inference on consumer CPUs and GPUs, with prebuilt Windows binaries and ready-made GGUF models.
+
+Built by [aidevgen](https://aidevgen.org), a [local AI development company](https://aidevgen.org/local-ai/) that delivers [private AI](https://aidevgen.org/private-ai/) and [on-premise AI](https://aidevgen.org/on-premise-ai/) deployments: [self-hosted LLMs](https://aidevgen.org/self-hosted-llm/) running on your own hardware, with nothing leaving your network.
+
 **aidevgen engine** is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned to run
 **Qwen4-35B-A3B** — a 35B-parameter, ~3B-active-parameter mixture-of-experts model — fast on
 consumer CPUs and GPUs, and to work well with other GGUF models generally. Every optimization in
@@ -131,7 +136,10 @@ card says what it tested and why it wasn't chosen.
 
 ## Local LLM deployment
 
-Want models like these running privately on your own machines? aidevgen helps teams deploy open LLMs on their own hardware — CPU-only servers, consumer GPUs, or mixed setups — with nothing leaving their network. The same measurement-first approach behind this engine goes into every deployment.
+Want models like these running privately on your own machines? aidevgen builds [private AI](https://aidevgen.org/private-ai/)
+and [on-premise AI](https://aidevgen.org/on-premise-ai/) deployments: [self-hosted LLMs](https://aidevgen.org/self-hosted-llm/) on
+CPU-only servers, consumer GPUs or mixed setups, with nothing leaving your network. The same
+measurement-first approach behind this engine goes into every deployment.
 
 **Get in touch: [aidevgen.org/getintouch](https://aidevgen.org/getintouch/)** · hello@aidevgen.org
 
