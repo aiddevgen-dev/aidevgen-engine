@@ -13,7 +13,7 @@ affiliated with `ggml-org` or `ggml.ai`.
 ## Highlights
 
 These numbers are measured, not estimated, and are specific to the hardware listed. They are
-copied from this project's own [aidevgen-findings](https://github.com/aidevgen/aidevgen-findings)
+copied from this project's own [aidevgen-findings](https://github.com/aiddevgen-dev/aidevgen-findings)
 repository, where they were checked against the raw benchmark data behind them. **No numbers are
 published for any other hardware** — if your CPU or GPU isn't listed, treat these as directional,
 not a guarantee.
@@ -101,7 +101,7 @@ options for the CPU, NVIDIA (CUDA) and Vulkan builds are in
 
 ## Download
 
-Prebuilt **Windows x64** binaries are on the [Releases](https://github.com/aidevgen/aidevgen-engine/releases) page:
+Prebuilt **Windows x64** binaries are on the [Releases](https://github.com/aiddevgen-dev/aidevgen-engine/releases) page:
 
 | Download | For | Notes |
 |---|---|---|
@@ -127,13 +127,13 @@ GGUF weights on [huggingface.co/aidevgen](https://huggingface.co/aidevgen), all 
 Five more research variants (Lemon, Lime, Yuzu, Pomelo, Citron) are kept for transparency; each
 card says what it tested and why it wasn't chosen.
 - Research write-ups and the full, audited measurement history behind the numbers above:
-  [github.com/aidevgen/aidevgen-findings](https://github.com/aidevgen/aidevgen-findings).
+  [github.com/aiddevgen-dev/aidevgen-findings](https://github.com/aiddevgen-dev/aidevgen-findings).
 
 ## Local LLM deployment
 
 Want models like these running privately on your own machines? aidevgen helps teams deploy open LLMs on their own hardware — CPU-only servers, consumer GPUs, or mixed setups — with nothing leaving their network. The same measurement-first approach behind this engine goes into every deployment.
 
-**Get in touch: [aidevgen.org/getintouch](https://aidevgen.org/getintouch/)** · contact@aidevgen.org
+**Get in touch: [aidevgen.org/getintouch](https://aidevgen.org/getintouch/)** · hello@aidevgen.org
 
 ## Acknowledgements
 
