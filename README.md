@@ -95,8 +95,23 @@ cmake -B build -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
 cmake --build build --config Release -j
 ```
 
-This builds every supported CPU instruction-set variant into the binary and picks the right one at
-runtime. Portable prebuilt binaries in Releases are **coming soon**.
+This builds every supported CPU instruction-set variant and picks the right one at runtime. Exact
+options for the CPU, NVIDIA (CUDA) and Vulkan builds are in
+[docs/build-portable.md](docs/build-portable.md).
+
+## Download
+
+Prebuilt **Windows x64** binaries are on the [Releases](https://github.com/aidevgen/aidevgen-engine/releases) page:
+
+| Download | For | Notes |
+|---|---|---|
+| `aidevgen-engine-win-x64-cpu.zip` | Any x86-64 PC, CPU only | Picks the right CPU code path automatically (14 variants, from basic x86-64 up to AVX-512) |
+| `aidevgen-engine-win-x64-cuda12.9.zip` | NVIDIA GTX 10-series through RTX 50-series | Includes the CUDA runtime; needs a recent NVIDIA driver |
+| `aidevgen-engine-win-x64-vulkan.zip` | AMD, Intel or NVIDIA GPUs via Vulkan | Uses the GPU driver's Vulkan support |
+
+Each zip has its own README with run commands, license texts and SHA-256 checksums. The builds were
+verified on a Ryzen 9 5900X and an RTX 3060 12 GB; other hardware is expected to work but was not
+measured.
 
 ## Models
 
