@@ -82,6 +82,27 @@ above, on the dense Qwen4-35B-A3B GGUF:
 | `AIDEV_OP_TIME` / `AIDEV_OP_TIME_EVERY_N` | Per-op timing table, dumped at exit and optionally on a periodic interval | off | No |
 | `AIDEV_GDN_REPLAY_DEBUG` | Dumps Gated DeltaNet replay keep/discard counters at exit | off | No |
 
+## Using it
+
+The short version: download the zip for your hardware, get a model, run `llama-server`, and talk to it
+through the built-in chat page or the OpenAI-compatible API on http://127.0.0.1:8080.
+
+```bat
+:: CPU, Mango (set the ten AIDEV_* speed flags first; see docs/usage.md for the ready-made .bat)
+llama-server.exe -m Mango-Qwen4-35B-A3B-00001-of-00002.gguf -ngl 0 -ot "per_layer_token_embd.weight=CPU" ^
+  -lm none --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 ^
+  --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 --spec-draft-vocab draft_vocab_65536.txt
+
+:: NVIDIA GPU, Cherry (experts in RAM, 7.5 GB expert cache on a 12 GB card)
+llama-server.exe -m Cherry-Qwen4-35B-A3B-00001-of-00002.gguf -ngl 99 -ot "per_layer_token_embd.weight=CPU" ^
+  -lm none --lazy-mode off -nr --jinja -np 1 -c 8192 -t 12 -fa on -ub 1024 ^
+  -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
+```
+
+**[docs/usage.md](docs/usage.md)** has the full guide: choosing a download, getting the model files,
+the ready-made `.bat` files, the API, and what each error message means.
+
 ## Build
 
 Standard CMake, same as upstream llama.cpp:
