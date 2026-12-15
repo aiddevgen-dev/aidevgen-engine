@@ -39,10 +39,10 @@ aidevgen picks the model for you based on your hardware:
 
 | Your hardware | Model | Needs |
 |---|---|---|
-| NVIDIA GPU, 8 GB+ VRAM, 24 GB+ system RAM | Cherry (GPU) | ~8 GB VRAM + ~20 GB RAM |
-| Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan | Cherry (GPU) | ~8 GB VRAM + ~20 GB RAM |
-| No suitable GPU, 40 GB+ system RAM | Mango (CPU) | ~36 GB RAM |
-| No suitable GPU, 26-40 GB system RAM | Kiwi (CPU, 1-bit, lower quality) | ~24 GB RAM |
+| NVIDIA GPU, 8 GB+ VRAM, 24 GB+ system RAM | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
+| Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
+| No suitable GPU, 40 GB+ system RAM | [Mango](https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) (CPU) | ~36 GB RAM |
+| No suitable GPU, 26-40 GB system RAM | [Kiwi](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) (CPU, 1-bit, lower quality) | ~24 GB RAM |
 | Less than 26 GB system RAM | — | aidevgen reports it needs at least 26 GB of RAM |
 
 The model downloads once — about 20-25 GB for Cherry or Mango, about 12 GB for Kiwi — into
@@ -135,6 +135,7 @@ speed measurements yet, only functional testing in a clean Ubuntu 22.04 containe
 Windows:
 
 ```bat
+cd /d "%~dp0"
 llama-server.exe ^
   -m "C:\models\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
@@ -146,6 +147,7 @@ llama-server.exe ^
 Linux:
 
 ```sh
+cd "$(dirname "$0")"
 ./llama-server \
   -m "/path/to/Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 \
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
