@@ -45,8 +45,10 @@ aidevgen picks the model for you based on your hardware:
 | No suitable GPU, 26-40 GB system RAM | [Kiwi](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) (CPU, 1-bit, lower quality) | ~24 GB RAM |
 | Less than 26 GB system RAM | — | aidevgen reports it needs at least 26 GB of RAM |
 
-The model downloads once — about 20-25 GB for Cherry or Mango, about 12 GB for Kiwi — into
-llama.cpp's shared model cache on your computer. Every later launch reuses it.
+The model downloads once — about 34 GB for Mango, about 31 GB for Cherry, or about 21 GB for
+Kiwi — into llama.cpp's shared model cache on your computer. Every later launch reuses it. Make
+sure you have at least 40 GB of free disk space before the first run, whichever model aidevgen
+picks.
 
 If something goes wrong:
 
