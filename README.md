@@ -1,12 +1,11 @@
 ![aidevgen](docs/assets/aidevgen-banner.png)
 
-> 🚧 **We're actively publishing right now** — uploading the full engine and model lineup (GitHub
-> releases + Hugging Face models). The large speed gains documented below are a direct result of
-> this engine work, and every one is verified to produce output identical to the unoptimized
-> baseline before it ships (labeled otherwise where it isn't) — flawless output quality, every time it's faster.
+> 🚧 **Actively publishing.** aidevgen is rolling out its full engine and model lineup on GitHub and
+> Hugging Face right now. The speed you see here comes directly from that engine work, and every
+> optimization is checked against the original model before release, so output quality is preserved.
 >
-> **Please hold off on GitHub Issues for now** — we're still finishing the initial publish and
-> aren't triaging them yet. Reach us instead at [hello@aidevgen.org](mailto:hello@aidevgen.org) or
+> **Please hold off on filing Issues** while we finish the initial publish — we aren't triaging them
+> yet. Reach us at [hello@aidevgen.org](mailto:hello@aidevgen.org) or
 > [aidevgen.org/getintouch](https://aidevgen.org/getintouch/).
 
 # aidevgen engine
