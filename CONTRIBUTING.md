@@ -13,5 +13,5 @@ ask a question, or discuss a contribution, reach us at **hello@aidevgen.org** or
 - Any change that touches the math must be verified for identical output against the unflagged path before
   it ships; the measurement method is documented in
   [aidevgen-findings](https://github.com/aiddevgen-dev/aidevgen-findings).
-- Commits carry no AI-attribution trailers and no wording that presents the engine as MIT-licensed; see
-  [LICENSE](LICENSE).
+- Commits carry no AI-attribution trailers and no wording that presents the engine under any
+  license other than the AIDevGen Community License; see [LICENSE](LICENSE).
