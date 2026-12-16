@@ -79,11 +79,14 @@ If something goes wrong:
 
 See `README-FIRST.txt`, included in the download, for the same information in one place.
 
-## 2. Advanced: run `llama-server` yourself
+## 2. The fastest way to run `llama-server` yourself
 
 Everything below is optional — for running a specific configuration or scripting something
-yourself. The launcher above runs equivalent commands automatically; use this if you want direct
-control over flags, or want to use a different GGUF model.
+yourself; the launcher above already applies the same settings automatically. These are the
+**recommended commands**: one per device, built from the settings behind the speed figures on
+this page, with only the `-hf` repo name (and `-t`, set for your processor) changing between
+models. Leaving out the speculative-decoding or `AIDEV_*` lines costs real speed — see the
+mistakes table near the end of this section.
 
 **Device note:** this one download bundles both GPU backends — `ggml-cuda` (NVIDIA) and
 `ggml-vulkan` (everything else with a Vulkan driver) — alongside every CPU variant, in the same
@@ -91,15 +94,16 @@ folder. When you run `llama-server` yourself, say which backend to use with `-de
 `-dev Vulkan0`, or `-dev none` (CPU only); the launcher picks this automatically, but a manual
 command needs it spelled out.
 
-The launcher uses settings close to the advanced commands below; its own speed is not published
-yet.
+Run both commands below from inside the extracted aidevgen folder — the `draft_vocab_65536.txt`
+file ships there. `-hf` downloads the model into the same shared Hugging Face cache the launcher
+uses, so a model the launcher already downloaded is reused, not fetched twice.
 
-### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
+### CPU: the production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
 
 The flags are identical on both operating systems; the ~22 tok/s figure is from the Windows build
 (see the note at the top of this page — Linux has no speed measurements yet).
 
-Windows — save as `run-mango.bat` next to the unzipped files and double-click it:
+Windows — save as `run-cpu.bat` in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
@@ -113,82 +117,104 @@ set AIDEV_QSAHOIST=1
 set AIDEV_MASK_SKIP=1
 set AIDEV_AUTO_TOPOLOGY=1
 set AIDEV_SPEC_GATE=1
-
-llama-server.exe ^
-  -m "C:\path\to\Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none ^
+llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 ^
   --spec-draft-vocab draft_vocab_65536.txt
+pause
 ```
 
-Linux — save as `run-mango.sh` next to the extracted files, `chmod +x run-mango.sh`, then run it:
+Linux — save as `run-cpu.sh` in the aidevgen folder, `chmod +x run-cpu.sh`, then run it:
 
 ```sh
 cd "$(dirname "$0")"
-export AIDEV_RANGEKERN=1
-export AIDEV_HC_FAST=1
-export AIDEV_FUSED_GATE=1
-export AIDEV_GDN_STATE_DIRECT=1
-export AIDEV_SKIP_EMPTY=1
-export AIDEV_SMALLFOLDS=1
-export AIDEV_QSAHOIST=1
-export AIDEV_MASK_SKIP=1
-export AIDEV_AUTO_TOPOLOGY=1
-export AIDEV_SPEC_GATE=1
-
-./llama-server \
-  -m "/path/to/Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none \
+export AIDEV_RANGEKERN=1 AIDEV_HC_FAST=1 AIDEV_FUSED_GATE=1 AIDEV_GDN_STATE_DIRECT=1 AIDEV_SKIP_EMPTY=1
+export AIDEV_SMALLFOLDS=1 AIDEV_QSAHOIST=1 AIDEV_MASK_SKIP=1 AIDEV_AUTO_TOPOLOGY=1 AIDEV_SPEC_GATE=1
+./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr \
   -c 8192 -np 1 --jinja -t 8 \
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 \
   --spec-draft-vocab draft_vocab_65536.txt
 ```
 
-- `-t 8` was fastest on a 12-core CPU; try values around your physical core count.
-- The ten `AIDEV_*` lines are the verified speed stack (+13.86% over the same engine without them,
-  identical output). Leave any of them out and the engine simply runs the plain code path.
-- `draft_vocab_65536.txt` ships in the download and enables speculative decoding, where most of
-  the speed comes from.
+Use the same two commands for any other CPU variant — just change the `-hf` repo name:
 
-### NVIDIA GPU (Cherry), the measured "max-speed" setup, 59-68 tok/s on an RTX 3060 (Windows)
+| Variant | `-hf` repo |
+|---|---|
+| Mango (standard, recommended default) | `aidevgen/Mango-Qwen4-35B-A3B-GGUF` |
+| Durian (uncensored) | `aidevgen/Durian-Qwen4-35B-A3B-Uncensored-GGUF` |
+| Kiwi (1-bit, for low-RAM machines) | `aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF` |
+| Lemon, Lime, Yuzu, Pomelo, Citron (research variants, not recommended for production) | `aidevgen/Lemon-Qwen4-35B-A3B-GGUF`, `aidevgen/Lime-Qwen4-35B-A3B-GGUF`, `aidevgen/Yuzu-Qwen4-35B-A3B-GGUF`, `aidevgen/Pomelo-Qwen4-35B-A3B-GGUF`, `aidevgen/Citron-Qwen4-35B-A3B-GGUF` |
+
+### GPU: the "max-speed" setup — 59-68 tok/s on an RTX 3060 via NVIDIA CUDA, about 40 tok/s via Vulkan (Windows)
 
 Same flags on both operating systems; the tok/s figures are from the Windows build — Linux has no
-speed measurements yet, only functional testing in a clean Ubuntu 22.04 container.
+speed measurements yet, only functional testing in a clean Ubuntu 22.04 container. Use
+`-dev CUDA0` on an NVIDIA GPU, or `-dev Vulkan0` on an AMD/Intel GPU — everything else about the
+command is identical.
 
-Windows — save this as a `.bat` file in the aidevgen folder and double-click it:
+Windows — save as `run-gpu.bat` in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
-llama-server.exe ^
-  -m "C:\path\to\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 ^
+llama-server.exe -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
-  -c 8192 -t 12 -fa on -ub 1024 ^
+  -c 8192 -t 8 -fa on -ub 1024 ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
+pause
 ```
 
-Linux:
+Linux — save as `run-gpu.sh`, `chmod +x run-gpu.sh`, then run it:
 
 ```sh
 cd "$(dirname "$0")"
-./llama-server \
-  -m "/path/to/Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 \
+./llama-server -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 \
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
-  -c 8192 -t 12 -fa on -ub 1024 \
+  -c 8192 -t 8 -fa on -ub 1024 \
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 \
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 ```
 
-- The routed experts stay in system RAM (`-cmoe`), and `--moe-cache-mib` keeps the most-used ones
-  on the GPU. 7488 MiB suits a 12 GB card; use roughly 60% of your free VRAM.
-- No `AIDEV_*` variables are needed on the GPU, and `AIDEV_SPEC_GATE` is not recommended there.
+No `AIDEV_*` environment variables are needed on the GPU (`AIDEV_SPEC_GATE` is not recommended
+there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` in place of
+`-dev CUDA0`.
 
-### AMD / Intel GPU (Vulkan)
+### Settings that matter
 
-Same commands as the NVIDIA ones above, with `-dev Vulkan0` instead of `-dev CUDA0`. On the
-Windows build, on an RTX 3060 through Vulkan, it ran at about 40 tok/s with the same accuracy as
-CUDA; AMD and Intel cards were not measured, and the Linux build has no speed measurements yet.
+- `-t`: set it to your processor's number of **physical** cores (not threads/logical processors);
+  on the 12-core reference CPU, 8 was fastest — try a value at or a little below your core count.
+  (The examples above use 8.)
+- `--spec-type draft-mtp ...` (plus `--spec-draft-vocab draft_vocab_65536.txt` on CPU): speculative
+  decoding with the model's built-in draft head — most of the speed comes from this. Never leave
+  it out.
+- The ten `AIDEV_*` lines (CPU only): the verified CPU speed stack (+13.86% on the reference
+  machine, identical output). Leave any of them out and that part simply runs the plain code path.
+- `-dev none` on CPU: the download bundles GPU backends too; this keeps all work on the processor.
+  On GPU use `-dev CUDA0` or `-dev Vulkan0`.
+- `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` (GPU): routed experts stay in system RAM, the
+  most-used ones are cached on the card. N is about 60% of your free video memory: 7488 on a
+  12 GB card (measured). On cards with more video memory a larger N should help (for example
+  about 14000 on a 24 GB card) — untested by this project.
+- `-ot per_layer_token_embd.weight=CPU -lm none --lazy-mode off -nr -np 1 -c 8192 --jinja` (and on
+  GPU `-ngl 99 -fa on -ub 1024`): part of the measured setup — keep them exactly as shown.
+
+### Mistakes that cost speed
+
+| Mistake | What happens | Fix |
+|---|---|---|
+| Using upstream llama.cpp, or another llama.cpp build, instead of this download's `llama-server` | No `AIDEV_*` kernels and no draft-vocab support → slower | Run the `llama-server` that ships inside this download |
+| Leaving out the `--spec-*` lines | No speculative decoding → the biggest single loss | Always include the `--spec-type draft-mtp ...` line for your device |
+| CPU without the ten `AIDEV_*` lines | About 12% slower on the reference machine (derived from the measured +13.86% gain) | Set all ten `AIDEV_*` variables before launching |
+| `-t` set to the number of threads instead of physical cores | Slower — threads share each core | Use your processor's physical core count, or a little below it |
+| Forgetting `-dev none` on CPU with this download | GPU backends can take part of the work | Always pass `-dev none` for a CPU-only run |
+| GPU without `-cmoe` and a cache size | The model doesn't fit / spills | Add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` |
+| A cache bigger than about 60% of free video memory | Out-of-memory errors | Lower `--moe-cache-mib` |
+| Other programs using the graphics card, or heavy programs running | Slower, and on GPU less room for the cache | Close them before starting |
+| A laptop on battery / power-saving mode | Slower | Plug in and use best-performance power mode |
+| RAM running at its slow default speed, or as a single stick | CPU speed is limited by memory speed | Check Task Manager → Performance → Memory "Speed" and "Slots used"; enable XMP/EXPO in the BIOS |
+| Two servers running at once | Slower | Run one copy at a time |
 
 ### Other GGUF models
 

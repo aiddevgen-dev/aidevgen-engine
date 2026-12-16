@@ -216,9 +216,20 @@ Measured numbers, from one machine only (Ryzen 9 5900X, RTX 3060 12 GB, Windows 
 No other hardware has been measured, and the Linux build has no speed measurements yet — treat
 other hardware as untested.
 
-**Going further:** [docs/usage.md](docs/usage.md) has the exact `llama-server` commands behind the
-launcher, for anyone who wants to run or script it directly. On CPU, try `-t` values around your
-physical core count — on the 12-core reference CPU, `-t 8` was fastest.
+**Running `llama-server` yourself:** [docs/usage.md](docs/usage.md#2-the-fastest-way-to-run-llama-server-yourself)
+has the exact, canonical commands behind the launcher — one per device, for every model. The short
+version:
+
+- Set `-t` to your processor's physical core count, not its thread count — on the 12-core
+  reference CPU, `-t 8` was fastest.
+- Always include the `--spec-type draft-mtp ...` speculative-decoding flags — most of the speed
+  comes from them.
+- On CPU, set all ten `AIDEV_*` environment variables — the verified speed stack.
+- Pick the backend with `-dev none` (CPU), `-dev CUDA0` (NVIDIA), or `-dev Vulkan0` (AMD/Intel).
+- On GPU, add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0`, with `N` about 60% of your free
+  video memory.
+- Keep `-ot per_layer_token_embd.weight=CPU -lm none --lazy-mode off -nr -np 1 -c 8192 --jinja`
+  (plus `-ngl 99 -fa on -ub 1024` on GPU) exactly as shown — they're part of the measured setup.
 
 ## Build
 
