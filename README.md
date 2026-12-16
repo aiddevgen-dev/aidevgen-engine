@@ -26,10 +26,9 @@ affiliated with `ggml-org` or `ggml.ai`.
 
 ## Highlights
 
-These numbers are measured, not estimated, and are specific to the hardware listed. They are
-copied from this project's own [aidevgen-findings](https://github.com/aiddevgen-dev/aidevgen-findings)
-repository, where they were checked against the raw benchmark data behind them. **No numbers are
-published for any other hardware** — if your CPU or GPU isn't listed, treat these as directional,
+These numbers are measured, not estimated, and are specific to the hardware listed; each was
+checked against the raw benchmark data behind it. **No numbers are published for any other
+hardware** — if your CPU or GPU isn't listed, treat these as directional,
 not a guarantee.
 
 | Area | Result | Hardware |
@@ -39,8 +38,8 @@ not a guarantee.
 | GPU correctness + speed fix (`moemultiaddfix`) | **+21.19%** on the isolated diagnostic config (43.28 → 52.45 tok/s) | RTX 3060 12 GB |
 | GPU production profile (`max-speed`) | ~64.8–68.1 tok/s | RTX 3060 12 GB — reported as **not a confirmed gain**: the range overlaps the ~66.3 tok/s measured before these changes, so the diagnostic-config gain above is not shown at full-profile level |
 
-See aidevgen-findings for the full methodology (alternating A/B cycles, judged-exactness checks,
-what was tried and didn't work) behind every number above.
+Every number above comes from alternating A/B measurement cycles, and every change that touches
+the math was checked for identical output before it was counted.
 
 ## What's different from llama.cpp
 
@@ -273,8 +272,6 @@ GGUF weights on [huggingface.co/aidevgen](https://huggingface.co/aidevgen), all 
 
 Five more research variants (Lemon, Lime, Yuzu, Pomelo, Citron) are kept for transparency; each
 card says what it tested and why it wasn't chosen.
-- Research write-ups and the full, audited measurement history behind the numbers above:
-  [github.com/aiddevgen-dev/aidevgen-findings](https://github.com/aiddevgen-dev/aidevgen-findings).
 
 ## Local LLM deployment
 
