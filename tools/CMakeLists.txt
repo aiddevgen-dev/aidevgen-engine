@@ -46,4 +46,8 @@ else()
         add_subdirectory(tuning)
     endif()
     add_subdirectory(results)
+    if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # the consumer launcher (aidevgen); its OS glue covers Windows and Linux only
+        add_subdirectory(aidevgen-launcher)
+    endif()
 endif()

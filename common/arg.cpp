@@ -1187,7 +1187,10 @@ void common_print_available_devices() {
     for (auto * dev : devices) {
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total);
-        printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+        // " [integrated]" at the end of the line: a GPU that shares the system RAM (and reports it as its
+        // memory); the aidevgen launcher reads this to keep such a GPU out of its GPU plan
+        const char * kind = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ? " [integrated]" : "";
+        printf("  %s: %s (%zu MiB, %zu MiB free)%s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB, kind);
     }
 }
 
