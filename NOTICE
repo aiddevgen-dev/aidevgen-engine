@@ -13,5 +13,8 @@ directory and are not modified by the AIDevGen Community License:
   - openset-llm               Copyright (c) 2026 Open Set Labs (ported pieces) MIT License       licenses/LICENSE-openset-llm
   - colibri                   (ported CPU kernel ideas)                       Apache License 2.0 licenses/LICENSE-colibri, licenses/NOTICE-colibri
   - nlohmann/json             (json.hpp)                                      MIT License        licenses/LICENSE-jsonhpp
+  - LibreSSL                  OpenSSL Project / Eric Young / LibreSSL authors OpenSSL License + SSLeay License  licenses/LICENSE-libressl
+  - cpp-httplib               Copyright (c) 2017 Yuji Hirose                  MIT License         licenses/LICENSE-cpp-httplib
+  - LLVM OpenMP runtime       The LLVM Project                                Apache License 2.0 WITH LLVM-exception  licenses/LICENSE-llvm-openmp
 
 Attribution required by the AIDevGen Community License: "Powered by AIDevGen".
