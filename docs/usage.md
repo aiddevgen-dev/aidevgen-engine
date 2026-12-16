@@ -61,8 +61,10 @@ picks. That cache is the standard Hugging Face cache, not this download's own fo
 downloaded model — delete the model's own folder in that cache instead to free the space.
 
 If your graphics card can't run the model, aidevgen switches to the processor automatically; the
-Mango model it then uses is a separate download of about 34 GB, so keep that much extra disk
-space free in that case (Kiwi, about 21 GB, on PCs with less RAM).
+Mango model it then uses is a separate download of about 34 GB (Kiwi, about 21 GB, on PCs with
+less RAM).
+
+Make sure you have room for that second download.
 
 If something goes wrong:
 
