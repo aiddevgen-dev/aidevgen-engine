@@ -136,11 +136,12 @@ chat — closing it stops the AI.
 
 ### Linux
 
-1. Extract the archive into its own folder (the archive has no top-level folder of its own), e.g.
-   `mkdir aidevgen && tar -xzf aidevgen-linux-x64.tar.gz -C aidevgen`.
-2. Open that folder, right-click an empty area, choose "Open in Terminal", then run
-   `./aidevgen`. Double-clicking may also work on some desktops (it opens its own terminal), but
-   not every desktop supports this, so the terminal steps above are the reliable way to start it.
+1. Extract the archive: `tar -xzf aidevgen-linux-x64.tar.gz` creates an `aidevgen` folder (a file
+   manager's Extract works too — it also creates that folder).
+2. `cd aidevgen`, then run `./aidevgen` — or, from a file manager, open that folder, right-click
+   an empty area, choose "Open in Terminal", then run `./aidevgen`. Double-clicking may also work
+   on some desktops (it opens its own terminal), but not every desktop supports this, so the
+   terminal steps above are the reliable way to start it.
 3. NVIDIA GPU: install the normal NVIDIA graphics driver — on Linux, that means NVIDIA's
    proprietary driver. AMD or Intel GPU: install the Vulkan loader and the Mesa Vulkan driver — on
    Ubuntu/Debian, the packages are `libvulkan1` and `mesa-vulkan-drivers`.

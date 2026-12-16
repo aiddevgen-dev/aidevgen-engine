@@ -238,8 +238,16 @@ static void test_cpu_fallback() {
     CHECK(small.model == model_kind::none);
     CHECK(contains(small.reason, "at least 26 GB"));
 
-    CHECK(contains(gpu_fallback_text(), "The graphics card couldn't run the AI model"));
-    CHECK(contains(gpu_fallback_text(), "switching to the processor"));
+    CHECK(contains(gpu_fallback_text(model_kind::mango), "The graphics card couldn't run the AI model"));
+    CHECK(contains(gpu_fallback_text(model_kind::mango), "switching to the processor"));
+    // names the model cpu_fallback_plan(hw) actually picked, and its download size from the one helper
+    CHECK(contains(gpu_fallback_text(model_kind::mango), "the Mango model"));
+    CHECK(contains(gpu_fallback_text(model_kind::mango), "a separate download of " + model_download_size(model_kind::mango)));
+    CHECK(contains(gpu_fallback_text(model_kind::kiwi), "the Kiwi model"));
+    CHECK(contains(gpu_fallback_text(model_kind::kiwi), "a separate download of " + model_download_size(model_kind::kiwi)));
+    // model none: just the base sentence, no second sentence naming a model that doesn't exist
+    CHECK(gpu_fallback_text(model_kind::none) ==
+          "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.");
 
     // which failures are the graphics card's (retry on CPU) and which would fail on the CPU too (don't)
     const std::string cuda_oom = "1.0.0.0 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7000.00 MiB on device 0: cudaMalloc failed: out of memory";
@@ -732,6 +740,37 @@ static void test_parse_list_devices() {
     CHECK(parse_list_devices({ "Available devices:", "  CUDA0: X (lots MiB, 1 MiB free)" }).empty());
 }
 
+// N10: whether the probe's output so far could be a finished --list-devices result (the caller only
+// trusts "true" once it has also seen no new output for a short idle grace period)
+static void test_list_devices_complete() {
+    const std::string cuda0 = "  CUDA0: NVIDIA GeForce RTX 3060 (12287 MiB, 11247 MiB free)";
+    // header + devices (+ idle, checked by the caller): complete
+    CHECK(list_devices_complete({ "Available devices:", cuda0 }, ""));
+    CHECK(list_devices_complete({ "Available devices:", cuda0, "  Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 15000 MiB free)" }, ""));
+    CHECK(list_devices_complete({ "Available devices:", "  (none)" }, "")); // no GPU is still a finished list
+    // header only: not complete (the device rows, or "(none)", haven't arrived yet)
+    CHECK(!list_devices_complete({ "Available devices:" }, ""));
+    // no output at all: not complete
+    CHECK(!list_devices_complete({}, ""));
+    CHECK(!list_devices_complete({ "load_backend: loaded CUDA backend from C:\\x\\ggml-cuda.dll" }, ""));
+    // a partial line (no trailing newline yet): not complete, whether or not the header/a row is already in
+    CHECK(!list_devices_complete({ "Available devices:" }, "  CUDA0: NVI"));
+    CHECK(!list_devices_complete({ "Available devices:", cuda0 }, "  Vulkan0: AMD"));
+
+    // round 1, point 4: a stray line containing ": " that isn't shaped like a real device row (no trailing
+    // "(... MiB, ... MiB free)") must never be mistaken for one, even once inside the list - it would
+    // otherwise shorten the N10 wait before the real rows (or "(none)") have actually arrived
+    CHECK(!list_devices_complete({ "Available devices:", "note: this is not a device row" }, ""));
+    CHECK(list_devices_complete(
+        { "Available devices:", "note: this is not a device row", cuda0 }, "")); // a real row still completes it
+
+    // round 1, point 2: the known limit this heuristic can't see past - header + exactly one device row,
+    // then idle, already reads as a complete list (the caller's grace period having elapsed), even on a
+    // PC with a second GPU whose enumeration happens to stall mid-list: there is no way to tell "one GPU,
+    // done" from "one GPU printed, a second one is still coming" from the output alone
+    CHECK(list_devices_complete({ "Available devices:", cuda0 }, ""));
+}
+
 static void test_summary_line() {
     auto hw = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
     auto s  = summary_line(hw, choose(hw));
@@ -946,15 +985,16 @@ static void test_terminal_relaunch() {
     // the loop guard: the copy started inside the terminal never re-launches again
     CHECK(!should_relaunch_in_terminal(false, false, env_of({ { "DISPLAY", ":0" }, { "AIDEVGEN_IN_TERMINAL", "1" } })));
 
-    // the emulators, in order, each running the launcher with its arguments as separate argv elements
+    // the argv-safe emulators first (each execs the remainder as separate argv elements, so a path with
+    // spaces stays one element, never split), x-terminal-emulator last (see below)
     const auto cmds = terminal_commands("/opt/ai dev/aidevgen", { "--force", "cpu-kiwi" });
     CHECK(cmds.size() == 5);
     if (cmds.size() == 5) {
-        CHECK((cmds[0] == std::vector<std::string>{ "x-terminal-emulator", "-e", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
-        CHECK((cmds[1] == std::vector<std::string>{ "gnome-terminal", "--", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
-        CHECK((cmds[2] == std::vector<std::string>{ "konsole", "-e", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
-        CHECK((cmds[3] == std::vector<std::string>{ "xfce4-terminal", "-x", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
-        CHECK((cmds[4] == std::vector<std::string>{ "xterm", "-e", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
+        CHECK((cmds[0] == std::vector<std::string>{ "gnome-terminal", "--", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
+        CHECK((cmds[1] == std::vector<std::string>{ "konsole", "-e", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
+        CHECK((cmds[2] == std::vector<std::string>{ "xfce4-terminal", "-x", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
+        CHECK((cmds[3] == std::vector<std::string>{ "xterm", "-e", "/opt/ai dev/aidevgen", "--force", "cpu-kiwi" }));
+        CHECK((cmds[4] == std::vector<std::string>{ "x-terminal-emulator", "-e", "'/opt/ai dev/aidevgen' '--force' 'cpu-kiwi'" }));
     }
     CHECK(terminal_guard_var() == std::string("AIDEVGEN_IN_TERMINAL"));
 
@@ -965,6 +1005,108 @@ static void test_terminal_relaunch() {
     if (notes.size() == 2) {
         CHECK((notes[0] == std::vector<std::string>{ "notify-send", "aidevgen", no_terminal_message() }));
         CHECK((notes[1] == std::vector<std::string>{ "zenity", "--error", "--title=aidevgen", "--text=" + no_terminal_message() }));
+    }
+}
+
+// N7: POSIX shell single-quoting, read back by any POSIX shell as the original string, one word
+static void test_shell_quote() {
+    CHECK(shell_quote("") == "''");
+    CHECK(shell_quote("aidevgen") == "'aidevgen'");
+    CHECK(shell_quote("/opt/ai dev/aidevgen") == "'/opt/ai dev/aidevgen'");
+    CHECK(shell_quote("$HOME/aidevgen") == "'$HOME/aidevgen'");           // $ not special inside '...'
+    CHECK(shell_quote("`whoami`/aidevgen") == "'`whoami`/aidevgen'");     // backticks not special inside '...'
+    CHECK(shell_quote("aidevgen (1)") == "'aidevgen (1)'");               // parentheses not special inside '...'
+    // the embedded single quote: close the quoting, an escaped literal ', reopen the quoting
+    CHECK(shell_quote("Jo O'Neil") == "'Jo O'\\''Neil'");
+    // the report's own example path: spaces, ', "(1)", all at once
+    CHECK(shell_quote("/home/jo/Jo O'Neil/aidevgen (1)/aidevgen") ==
+          "'/home/jo/Jo O'\\''Neil/aidevgen (1)/aidevgen'");
+    // round 1, point 3: ", \, an embedded newline and non-ASCII (UTF-8) bytes are all plain, unremarkable
+    // bytes inside '...' - none of them is special, only ' itself is
+    CHECK(shell_quote("say \"hi\"") == "'say \"hi\"'");
+    CHECK(shell_quote("a\\b") == "'a\\b'");
+    CHECK(shell_quote("line1\nline2") == "'line1\nline2'");
+    CHECK(shell_quote("caf\xc3\xa9") == "'caf\xc3\xa9'"); // "café", UTF-8
+}
+
+// N7: a folder path with spaces must reach every emulator intact - the argv-safe ones (not re-parsed by a
+// shell) get it as one argv element; x-terminal-emulator gets one shell-quoted string that stays one word
+// even if whatever is behind that name joins-then-re-splits it (the reported Debian/Ubuntu wrapper bug)
+static void test_terminal_relaunch_spaces_and_quotes() {
+    const std::string self_exe = "/home/jo/Jo O'Neil/aidevgen (1)/aidevgen";
+    const auto cmds = terminal_commands(self_exe, { "--title", "$HOME`s (1) chat" });
+    CHECK(cmds.size() == 5);
+    if (cmds.size() == 5) {
+        // argv-safe forms: the path is untouched, still one argv element, wherever it sits
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(has_token(cmds[i], self_exe));
+            CHECK(cmds[i].back() == "$HOME`s (1) chat");
+        }
+        // x-terminal-emulator: one shell-quoted string, each original argv element its own quoted word
+        CHECK((cmds[4] == std::vector<std::string>{
+                  "x-terminal-emulator", "-e",
+                  shell_quote(self_exe) + " " + shell_quote("--title") + " " + shell_quote("$HOME`s (1) chat") }));
+        // never a naive, unquoted re-join: that is exactly the bug (spaces/'/(/$ split the path apart)
+        CHECK(!contains(cmds[4].back(), self_exe)); // the quoted form, not the raw path, must appear
+        CHECK(contains(cmds[4].back(), "Jo O'\\''Neil"));
+    }
+}
+
+// round 1, point 1 (N7 redesign): the relaunch script's own text - every real path/argument is
+// shell_quote()'d, so a real `sh` always reconstructs them exactly, whatever the emulator did to get here
+static void test_relaunch_script_text() {
+    CHECK(relaunch_script_text("aidevgen", {}) == "#!/bin/sh\nrm -f -- \"$0\"\nexec 'aidevgen'\n");
+    CHECK(relaunch_script_text("/opt/ai dev/aidevgen", { "--force", "cpu-kiwi" }) ==
+          "#!/bin/sh\nrm -f -- \"$0\"\nexec '/opt/ai dev/aidevgen' '--force' 'cpu-kiwi'\n");
+    // the report's own example path, plus an argument with $, ` and parentheses
+    const std::string text =
+        relaunch_script_text("/home/jo/Jo O'Neil/aidevgen (1)/aidevgen", { "--title", "$HOME`s (1) chat" });
+    CHECK(text == "#!/bin/sh\n"
+                  "rm -f -- \"$0\"\n"
+                  "exec '/home/jo/Jo O'\\''Neil/aidevgen (1)/aidevgen' '--title' '$HOME`s (1) chat'\n");
+    // every line of a script is well-formed sh, and the script deletes itself before (or whether or not)
+    // the real program starts
+    CHECK(contains(text, "#!/bin/sh\n"));
+    CHECK(contains(text, "rm -f -- \"$0\"\n"));
+    CHECK(contains(text, "exec "));
+}
+
+// the script's own path must never need quoting itself - it's the one token that still reaches the
+// emulator directly, as the literal word after "sh"
+static void test_is_safe_relaunch_path() {
+    CHECK(is_safe_relaunch_path("/tmp/aidevgen-relaunch-1234.sh"));
+    CHECK(is_safe_relaunch_path("/run/user/1000/aidevgen-relaunch-1234.sh"));
+    CHECK(is_safe_relaunch_path("/home/jo/aidevgen-relaunch-1234.sh"));
+    CHECK(!is_safe_relaunch_path(""));
+    CHECK(!is_safe_relaunch_path("/home/Jo O'Neil/aidevgen-relaunch-1234.sh")); // space and '
+    CHECK(!is_safe_relaunch_path("/tmp/$HOME.sh"));                            // $
+    CHECK(!is_safe_relaunch_path("/tmp/aidevgen (1).sh"));                     // space and parentheses
+    CHECK(!is_safe_relaunch_path("/home/caf\xc3\xa9/aidevgen-relaunch-1234.sh")); // non-ASCII (UTF-8)
+}
+
+static void test_relaunch_script_dirs() {
+    CHECK((relaunch_script_dirs(env_of({})) == std::vector<std::string>{ "/tmp" }));
+    CHECK((relaunch_script_dirs(env_of({ { "XDG_RUNTIME_DIR", "/run/user/1000" } })) ==
+           std::vector<std::string>{ "/tmp", "/run/user/1000" }));
+    CHECK((relaunch_script_dirs(env_of({ { "HOME", "/home/jo" } })) == std::vector<std::string>{ "/tmp", "/home/jo" }));
+    CHECK((relaunch_script_dirs(env_of({ { "XDG_RUNTIME_DIR", "/run/user/1000" }, { "HOME", "/home/jo" } })) ==
+           std::vector<std::string>{ "/tmp", "/run/user/1000", "/home/jo" }));
+
+    CHECK(relaunch_script_name(1234) == "aidevgen-relaunch-1234.sh");
+    CHECK(relaunch_script_name(1) == "aidevgen-relaunch-1.sh");
+}
+
+// every emulator gets the exact same two tokens after its flag now - no quoting decision left to make,
+// and so no difference between the argv-safe ones and x-terminal-emulator any more
+static void test_terminal_script_commands() {
+    const auto cmds = terminal_script_commands("/tmp/aidevgen-relaunch-1234.sh");
+    CHECK(cmds.size() == 5);
+    if (cmds.size() == 5) {
+        CHECK((cmds[0] == std::vector<std::string>{ "x-terminal-emulator", "-e", "sh", "/tmp/aidevgen-relaunch-1234.sh" }));
+        CHECK((cmds[1] == std::vector<std::string>{ "gnome-terminal", "--", "sh", "/tmp/aidevgen-relaunch-1234.sh" }));
+        CHECK((cmds[2] == std::vector<std::string>{ "konsole", "-e", "sh", "/tmp/aidevgen-relaunch-1234.sh" }));
+        CHECK((cmds[3] == std::vector<std::string>{ "xfce4-terminal", "-x", "sh", "/tmp/aidevgen-relaunch-1234.sh" }));
+        CHECK((cmds[4] == std::vector<std::string>{ "xterm", "-e", "sh", "/tmp/aidevgen-relaunch-1234.sh" }));
     }
 }
 
@@ -985,6 +1127,16 @@ static void test_second_launch() {
     CHECK(parse_http_status("") == -1);
 
     CHECK(already_running_opening_text() == "aidevgen is already running \xe2\x80\x94 opening the chat again.");
+}
+
+// the build identity's third line: the engine DLL/so next to llama-server, same naming contract as
+// server_exe_name() (N8: llama-server.exe on Windows is a small stub, the engine code is in this library)
+static void test_server_impl_lib_name() {
+#ifdef _WIN32
+    CHECK(server_impl_lib_name() == "llama-server-impl.dll");
+#else
+    CHECK(server_impl_lib_name() == "libllama-server-impl.so");
+#endif
 }
 
 // the build identity line: sha256 of the launcher and of llama-server, computed at run time
@@ -1018,8 +1170,8 @@ static void test_no_paths_in_console_text() {
         const auto hw_low = make_hw(8 * GiB, 4, false, {});
         std::vector<std::string> out = {
             missing_server_message(true), missing_server_message(false), start_failed_message(), port_busy_message(),
-            already_running_message(), already_running_opening_text(), gpu_fallback_text(), no_terminal_message(),
-            checking_text(), getting_ready_text(model_kind::mango), getting_ready_text(model_kind::none), loading_text(),
+            already_running_message(), already_running_opening_text(), gpu_fallback_text(model_kind::mango), no_terminal_message(),
+            checking_text(), still_checking_gpu_text(), getting_ready_text(model_kind::mango), getting_ready_text(model_kind::none), loading_text(),
             unknown_option_message(), help_text(),
             download_text(1, 2), speed_text(eval_line("256", "20.88")),
             summary_line(hw_gpu, choose(hw_gpu)), choose(hw_gpu).reason, choose(hw_low).reason,
@@ -1081,6 +1233,7 @@ int main() {
     test_runtime_notice();
     test_download_progress();
     test_parse_list_devices();
+    test_list_devices_complete();
     test_startup_notices();
     test_summary_line();
     test_force_override();
@@ -1089,7 +1242,14 @@ int main() {
     test_exit_message();
     test_model_drive();
     test_terminal_relaunch();
+    test_shell_quote();
+    test_terminal_relaunch_spaces_and_quotes();
+    test_relaunch_script_text();
+    test_is_safe_relaunch_path();
+    test_relaunch_script_dirs();
+    test_terminal_script_commands();
     test_second_launch();
+    test_server_impl_lib_name();
     test_sha256();
     test_no_paths_in_console_text();
 

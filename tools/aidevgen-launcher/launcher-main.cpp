@@ -48,6 +48,7 @@
 #    include <sys/prctl.h>
 #    include <sys/file.h>
 #    include <sys/socket.h>
+#    include <sys/stat.h>
 #    include <sys/sysinfo.h>
 #    include <sys/time.h>
 #    include <sys/types.h>
@@ -64,13 +65,22 @@ static const char * ELLIPSIS = "\xe2\x80\xa6"; // U+2026
 static const char * EM_DASH  = "\xe2\x80\x94"; // U+2014
 
 // only a hung driver should hit this: the first probe after unzipping took 26 s on an RTX 3060 PC
-// (about 1 GB of CUDA DLLs read and scanned once), later ones 0.4 s
-static const int GPU_PROBE_TIMEOUT_MS = 180000;
-static const int PROBE_EXIT_WAIT_MS   = 5000;  // its output closed: the probe is exiting, let the exit code land
-static const int PROBE_KILL_WAIT_MS   = 10000; // after a kill; a child stuck in a driver may never die
-static const int SECOND_COPY_WAIT_MS  = 3000;  // a second copy that re-opened the chat closes after this
-static const int MAX_KEPT_ERRORS      = 20;
-static const int NOTICE_REPEAT_MS     = 3000;  // one runtime notice per occurrence, not per log line
+// (about 1 GB of CUDA DLLs read and scanned once), later ones 0.4 s. this is the hard cap for a probe
+// whose device list never looks finished (list_devices_complete); one that does is cut short, see below
+static const int GPU_PROBE_TIMEOUT_MS       = 180000;
+static const int PROBE_EXIT_WAIT_MS         = 5000;  // its output closed: the probe is exiting, let the exit code land
+static const int PROBE_KILL_WAIT_MS         = 10000; // after a kill; a child stuck in a driver may never die
+// N10: once list_devices_complete() says the device list looks finished, wait this much longer in case a
+// further line is still coming, then stop waiting for EOF and kill the probe - a driver can hang while
+// unloading after it has already printed everything. round 1: raised from 5 s to 10 s - more margin for a
+// multi-GPU PC whose later devices are themselves slow to enumerate (list_devices_complete can't tell a
+// finished one-GPU list from a list that's about to grow a second row; see its test for that known limit)
+static const int GPU_LIST_COMPLETE_GRACE_MS = 10000;
+// N10: say so once, so a quiet window doesn't look stuck, if the probe is still going this long in
+static const int GPU_STILL_CHECKING_MS      = 30000;
+static const int SECOND_COPY_WAIT_MS        = 3000;  // a second copy that re-opened the chat closes after this
+static const int MAX_KEPT_ERRORS            = 20;
+static const int NOTICE_REPEAT_MS           = 3000;  // one runtime notice per occurrence, not per log line
 #ifdef _WIN32
 // a large pipe so llama-server never stalls on its own log output while the console is busy (e.g. paused
 // by a mouse selection in QuickEdit mode)
@@ -693,10 +703,12 @@ static void feed_lines(std::string & pending, const std::string & chunk, const s
 // the probe's output, shared with its reader thread; the reader is detached (and outlives this call)
 // if the child can't be reaped, so this does not live on probe_gpus' stack
 struct probe_output {
-    std::mutex               mutex;
-    std::condition_variable  cv;
-    std::vector<std::string> lines;
-    bool                     eof = false; // the pipe closed: the probe is exiting
+    std::mutex                           mutex;
+    std::condition_variable              cv;
+    std::vector<std::string>             lines;
+    std::string                          pending;   // the undelimited tail of the line being read
+    bool                                 eof = false; // the pipe closed: the probe is exiting
+    std::chrono::steady_clock::time_point last_data = std::chrono::steady_clock::now(); // last new byte
 };
 
 static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const std::string & bindir) {
@@ -719,27 +731,61 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
         std::string chunk;
         while (read_child(pipe_end, chunk)) {
             feed_lines(pending, chunk, on_line);
+            std::lock_guard<std::mutex> lk(out->mutex);
+            out->pending   = pending;
+            out->last_data = std::chrono::steady_clock::now();
+            out->cv.notify_all();
         }
         if (!pending.empty()) {
             on_line(pending);
+            pending.clear();
         }
         close_output(pipe_end);
         std::lock_guard<std::mutex> lk(out->mutex);
-        out->eof = true;
+        out->pending = pending;
+        out->eof     = true;
         out->cv.notify_all();
     });
 
-    // llama-server prints the list and exits (its stdout is a pipe, so the list arrives when it exits):
-    // wait for its output to close, at most the probe timeout
-    bool eof = false;
+    // llama-server prints the list and exits (its stdout is a pipe, so the list normally arrives just
+    // before EOF): wait for its output to close, at most the probe timeout. N10: a driver can instead hang
+    // while the probe is exiting, with the device list already fully printed - once list_devices_complete()
+    // says so, stop waiting for EOF after a short idle grace and use that list; the 180 s hard cap stays for
+    // a probe whose list never looks finished (nothing printed, or a crash mid-line)
+    bool       eof             = false;
+    bool       complete_enough = false;
+    bool       said_still_checking = false;
+    const auto start = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::mutex> lk(out->mutex);
-        eof = out->cv.wait_for(lk, std::chrono::milliseconds(GPU_PROBE_TIMEOUT_MS), [&out]() { return out->eof; });
+        for (;;) {
+            if (out->eof) {
+                eof = true;
+                break;
+            }
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            if (list_devices_complete(out->lines, out->pending) &&
+                std::chrono::steady_clock::now() - out->last_data >= std::chrono::milliseconds(GPU_LIST_COMPLETE_GRACE_MS)) {
+                complete_enough = true;
+                break;
+            }
+            if (elapsed >= std::chrono::milliseconds(GPU_PROBE_TIMEOUT_MS)) {
+                break; // hard cap: the list never looked finished
+            }
+            if (!said_still_checking && elapsed >= std::chrono::milliseconds(GPU_STILL_CHECKING_MS)) {
+                said_still_checking = true;
+                lk.unlock();
+                say(still_checking_gpu_text());
+                lk.lock();
+                continue; // re-check out->eof etc. before waiting again
+            }
+            out->cv.wait_for(lk, std::chrono::milliseconds(200));
+        }
     }
-    const bool timed_out = !eof;
+    const bool timed_out = !eof && !complete_enough;
 
-    // closed output means it is exiting: give it a moment so the real exit code (a crash, too) is logged.
-    // otherwise it is killed; every wait is bounded
+    // closed output (or a device list already complete, N10) means not to wait on it further: give it a
+    // moment so the real exit code (a crash, too) is logged, otherwise kill it; every wait is bounded
     long long code   = -1;
     bool      reaped = wait_child(probe, eof ? PROBE_EXIT_WAIT_MS : 0, code);
     if (!reaped) {
@@ -774,6 +820,11 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
     }
     log_line("[aidevgen] GPU probe exit code " + std::to_string(code) + ", " + std::to_string(gpus.size()) +
              " usable graphics card(s)");
+    if (complete_enough) {
+        log_line("[aidevgen] GPU probe: device list complete (" + std::to_string(gpus.size()) +
+                 " devices) but the probe did not exit; stopped it after " +
+                 std::to_string(GPU_LIST_COMPLETE_GRACE_MS / 1000) + " s");
+    }
     if (timed_out) {
         // a driver that hangs is not trusted, even for the devices it listed before hanging
         log_line("[aidevgen] GPU probe did not finish within " + std::to_string(GPU_PROBE_TIMEOUT_MS / 1000) +
@@ -1253,15 +1304,61 @@ static bool spawn_detached(const std::vector<std::string> & argv) {
     return posix_spawnp(&pid, av[0], nullptr, nullptr, av.data(), environ) == 0;
 }
 
+// round 1 (N7 redesign): writes the relaunch script to the first candidate directory
+// (relaunch_script_dirs) that is both a safe, never-needs-quoting path (is_safe_relaunch_path) and
+// actually writable; "" and a reason in `why` if none of them work, so the caller can fall back to the
+// old quoted argv/string form (terminal_commands) and log why
+static std::string write_relaunch_script(const std::string & self_exe, const std::vector<std::string> & args,
+                                          std::string & why) {
+    const std::string text = relaunch_script_text(self_exe, args);
+    const std::string name = relaunch_script_name((long) getpid());
+    for (const auto & dir : relaunch_script_dirs([](const char * n) { return get_env(n); })) {
+        const std::string path = path_join(dir, name);
+        if (!is_safe_relaunch_path(path)) {
+            why = "the relaunch script's path would need quoting itself: " + path;
+            continue;
+        }
+        // O_EXCL: never follow or overwrite anything already at this (predictable, pid-based) path.
+        // 0600 is final: the terminal runs it as `sh <path>`, so it never needs an exec bit
+        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            why = "could not create the relaunch script in " + dir + ": " + std::strerror(errno);
+            continue;
+        }
+        const ssize_t written = write(fd, text.data(), text.size());
+        close(fd);
+        if (written < 0 || (size_t) written != text.size()) {
+            why = "could not write the relaunch script in " + dir;
+            unlink(path.c_str());
+            continue;
+        }
+        return path;
+    }
+    return "";
+}
+
 static int relaunch_in_terminal(const std::string & self_exe, const std::vector<std::string> & args,
                                 const std::string & bindir) {
-    setenv(terminal_guard_var(), "1", 1); // the copy inside the terminal must not re-launch again
-    for (const auto & cmd : terminal_commands(self_exe, args)) {
+    setenv(terminal_guard_var(), "1", 1); // the copy inside the terminal must not re-launch again (the
+                                           // env var passes through every emulator and through "sh")
+    std::string why;
+    const std::string script = write_relaunch_script(self_exe, args, why);
+    bool log_opened = false;
+    if (script.empty()) {
+        // noteworthy either way: say why, same as the current behaviour's own failure logging below
+        open_log(bindir);
+        log_opened = true;
+        log_line("[aidevgen] relaunch script not used, falling back to the quoted command line: " + why);
+    }
+    const auto commands = script.empty() ? terminal_commands(self_exe, args) : terminal_script_commands(script);
+    for (const auto & cmd : commands) {
         if (spawn_detached(cmd)) {
             return 0;
         }
     }
-    open_log(bindir);
+    if (!log_opened) {
+        open_log(bindir);
+    }
     log_line("[aidevgen] " + no_terminal_message());
     for (const auto & cmd : notify_commands(no_terminal_message())) {
         if (spawn_detached(cmd)) {
@@ -1537,8 +1634,11 @@ int main(int argc, char ** argv) {
     log_line("[aidevgen] options: " + std::string(force.empty() ? "(none)" : "--force " + force));
 
     const std::string server = path_join(bindir, server_exe_name());
+    const std::string server_impl = path_join(bindir, server_impl_lib_name());
     log_line("[aidevgen] build: " + self_exe + " sha256 " + file_sha256(self_exe));
     log_line("[aidevgen] build: " + server + " sha256 " + (file_exists(server) ? file_sha256(server) : "(missing)"));
+    log_line("[aidevgen] build: " + server_impl + " sha256 " +
+             (file_exists(server_impl) ? file_sha256(server_impl) : "(missing)"));
 
     // llama-server isn't next to aidevgen: most often started from inside Explorer's zip view, which
     // extracts only the exe to a temp folder
@@ -1574,8 +1674,8 @@ int main(int argc, char ** argv) {
     // a forced plan is a test of exactly that plan: no switching
     run_result result = run_server(plan, bindir, force.empty());
     if (result.gpu_retry) {
-        say(gpu_fallback_text());
         const launch_plan cpu = cpu_fallback_plan(hw);
+        say(gpu_fallback_text(cpu.model));
         log_plan("retry plan", cpu);
         if (cpu.model == model_kind::none) {
             say(cpu.reason);

@@ -27,12 +27,14 @@ Then:
   setting called Smart App Control may block it completely instead, with no "Run anyway" option —
   that means this PC doesn't allow unsigned programs to run yet (see `README-FIRST.txt` for what
   that means and how to change it).
-- **Linux:** open the extracted folder, right-click an empty area and choose "Open in Terminal",
-  then type `./aidevgen` and press Enter. Double-clicking the file may also work on some desktop
-  environments (it opens its own terminal window if started without one), but not every desktop
-  supports this, so the terminal steps above are the reliable way to start it. If double-clicking
-  does nothing and you'd rather not use a terminal, right-click the file, open Properties, and
-  allow it to run as a program, then try again.
+- **Linux:** `tar -xzf aidevgen-linux-x64.tar.gz` creates an `aidevgen` folder — `cd aidevgen`,
+  then `./aidevgen`. From a file manager instead: open the extracted folder (Extract also creates
+  it there), right-click an empty area and choose "Open in Terminal", then type `./aidevgen` and
+  press Enter. Double-clicking the file may also work on some desktop environments (it opens its
+  own terminal window if started without one), but not every desktop supports this, so the
+  terminal steps above are the reliable way to start it. If double-clicking does nothing and
+  you'd rather not use a terminal, right-click the file, open Properties, and allow it to run as a
+  program, then try again.
 
 A window opens and stays open while you chat — closing it stops the AI. It shows, in order: one
 line naming the hardware it found on your computer; download progress the first time only, while

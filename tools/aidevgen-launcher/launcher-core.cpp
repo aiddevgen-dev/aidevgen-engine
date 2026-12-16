@@ -177,8 +177,15 @@ launch_plan cpu_fallback_plan(const hw_info & hw) {
     return cpu_rows(hw);
 }
 
-std::string gpu_fallback_text() {
-    return "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.";
+std::string gpu_fallback_text(model_kind cpu_model) {
+    std::string s = "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.";
+    const std::string name = model_name(cpu_model);
+    if (!name.empty()) {
+        // sizes always come from model_download_size(), never a literal here
+        s += " That uses the " + name + " model, a separate download of " + model_download_size(cpu_model) +
+             " if it isn't on this computer yet.";
+    }
+    return s;
 }
 
 bool is_force_name(const std::string & which) {
@@ -221,6 +228,15 @@ std::string server_exe_name() {
     return "llama-server.exe";
 #else
     return "llama-server";
+#endif
+}
+
+std::string server_impl_lib_name() {
+#ifdef _WIN32
+    // llama-server.exe is a small stub on Windows; the engine code is in this DLL, next to it
+    return "llama-server-impl.dll";
+#else
+    return "libllama-server-impl.so";
 #endif
 }
 
@@ -686,6 +702,40 @@ std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & li
     return gpus;
 }
 
+// a real device row (common/arg.cpp common_print_available_devices): "<name>: <description> (<total>
+// MiB, <free> MiB free)", optionally ending " [integrated]". stricter than a bare "contains ': '" so a
+// stray verbose-logging line that happens to contain ": " (but isn't this shape) is never mistaken for
+// the end of the list, shortening the N10 wait prematurely
+static bool looks_like_device_row(const std::string & l) {
+    std::string tail = l;
+    if (ends_with(tail, IGPU_MARKER)) {
+        tail.resize(tail.size() - std::string(IGPU_MARKER).size());
+    }
+    const size_t colon = tail.find(": ");
+    const size_t mem    = tail.rfind(" (");
+    return colon != std::string::npos && mem != std::string::npos && mem > colon && ends_with(tail, " MiB free)");
+}
+
+bool list_devices_complete(const std::vector<std::string> & lines, const std::string & pending) {
+    if (!pending.empty()) {
+        return false; // a line is still being written; its row (or a later one) isn't in `lines` yet
+    }
+    bool in_list = false;
+    bool saw_row = false;
+    for (const auto & raw : lines) {
+        const std::string l = trim(raw);
+        if (l == "Available devices:") {
+            in_list = true; // common_print_available_devices always prints this first
+            saw_row = false;
+            continue;
+        }
+        if (in_list && (l == "(none)" || looks_like_device_row(l))) {
+            saw_row = true; // a device row, or "(none)" when there is no GPU: either ends the list
+        }
+    }
+    return in_list && saw_row;
+}
+
 int physical_cores_from_cpuinfo(const std::string & cpuinfo, int logical) {
     std::set<std::pair<std::string, std::string>> cores; // (physical id, core id)
     std::string phys;
@@ -993,8 +1043,117 @@ bool should_relaunch_in_terminal(bool stdin_tty, bool stdout_tty, const std::fun
     return !getenv("DISPLAY").empty() || !getenv("WAYLAND_DISPLAY").empty();
 }
 
+std::string shell_quote(const std::string & s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') {
+            out += "'\\''"; // end quoting, an escaped literal ', resume quoting
+        } else {
+            out += c;
+        }
+    }
+    out += "'";
+    return out;
+}
+
 std::vector<std::vector<std::string>> terminal_commands(const std::string & self_exe, const std::vector<std::string> & args) {
-    // each takes the command to run as separate argv elements after its flag (gnome-terminal: after "--")
+    // the concrete emulators first, each by its own documented -e/-x/-- contract: the command after the
+    // flag is exec'd as separate argv elements, with no shell re-parsing, so a path with spaces, "'",
+    // "(1)" or "$" survives unchanged -
+    //   gnome-terminal: "--" ends option parsing, the remainder is the argv to run
+    //   konsole, xterm:  "-e" "must be the last option"; everything after it is the command and its argv
+    //   xfce4-terminal:  "-x, --execute" "execute the remainder of the command line inside the terminal"
+    static const std::vector<std::vector<std::string>> argv_safe_emulators = {
+        { "gnome-terminal", "--" },
+        { "konsole", "-e" },
+        { "xfce4-terminal", "-x" },
+        { "xterm", "-e" },
+    };
+    std::vector<std::vector<std::string>> cmds;
+    for (const auto & e : argv_safe_emulators) {
+        std::vector<std::string> cmd = e;
+        cmd.push_back(self_exe);
+        cmd.insert(cmd.end(), args.begin(), args.end());
+        cmds.push_back(cmd);
+    }
+    // x-terminal-emulator last: Debian/Ubuntu's generic alternative can be a symlink to a wrapper script
+    // (e.g. gnome-terminal.wrapper) whose "-e" joins the remaining argv elements with spaces and re-parses
+    // the result as one shell command line (`sh -c "$joined"`) - splitting a path with spaces into several
+    // words. passing the whole command as a single, already shell-quoted string survives that join and
+    // re-parse unchanged, however the wrapper (or a real terminal behind the same name) implements it.
+    // round 1: this whole function is now only the fallback for when the relaunch script below can't be
+    // written (see terminal_script_commands) - kept as-is, and still directly used by that fallback
+    std::vector<std::string> quoted_argv = { self_exe };
+    quoted_argv.insert(quoted_argv.end(), args.begin(), args.end());
+    std::string quoted_cmd;
+    for (size_t i = 0; i < quoted_argv.size(); ++i) {
+        if (i > 0) {
+            quoted_cmd += " ";
+        }
+        quoted_cmd += shell_quote(quoted_argv[i]);
+    }
+    cmds.push_back({ "x-terminal-emulator", "-e", quoted_cmd });
+    return cmds;
+}
+
+// round 1 redesign: instead of relying on each emulator's own -e/-x/-- contract (terminal_commands above),
+// write a tiny shell script that does the real relaunch, and hand every emulator the exact same two plain
+// ASCII tokens, "sh" and the script's path. Neither token ever needs quoting, so it makes no difference
+// whether an emulator's flag takes them as separate argv elements or joins-and-re-splits them as one shell
+// string (the Debian/Ubuntu x-terminal-emulator wrapper bug this whole thing started from) - both read the
+// same two words either way. the real path and arguments, which can contain anything, never reach the
+// emulator at all; they are shell_quote()'d once into the script itself, which a real POSIX sh always
+// parses correctly
+std::string relaunch_script_text(const std::string & self_exe, const std::vector<std::string> & args) {
+    std::string s = "#!/bin/sh\n";
+    s += "rm -f -- \"$0\"\n"; // never leave the script behind, whether or not exec below succeeds
+    s += "exec " + shell_quote(self_exe);
+    for (const auto & a : args) {
+        s += " " + shell_quote(a);
+    }
+    s += "\n";
+    return s;
+}
+
+// true only if every character of `path` is always one plain shell word, unquoted, on any POSIX sh -
+// letters, digits, '/', '.', '_', '-'. the script's path is the one thing that still reaches the emulator
+// directly (as the literal token after "sh"), so it must survive even a join-then-resplit-on-whitespace
+// wrapper without quoting: no space, no shell metacharacter, nothing non-ASCII
+bool is_safe_relaunch_path(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    for (unsigned char c : path) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '/' || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::string> relaunch_script_dirs(const std::function<std::string(const char *)> & getenv) {
+    std::vector<std::string> dirs = { "/tmp" };
+    const std::string xdg = getenv("XDG_RUNTIME_DIR");
+    if (!xdg.empty()) {
+        dirs.push_back(xdg);
+    }
+    const std::string home = getenv("HOME");
+    if (!home.empty()) {
+        dirs.push_back(home);
+    }
+    return dirs;
+}
+
+std::string relaunch_script_name(long pid) {
+    return "aidevgen-relaunch-" + std::to_string(pid) + ".sh";
+}
+
+std::vector<std::vector<std::string>> terminal_script_commands(const std::string & script_path) {
+    // same emulator list and order as the original bug report (x-terminal-emulator tried first again): it
+    // no longer matters which one goes first, since every one of them gets the identical, quoting-proof
+    // "<flag> sh <script_path>" tokens
     static const std::vector<std::vector<std::string>> emulators = {
         { "x-terminal-emulator", "-e" },
         { "gnome-terminal", "--" },
@@ -1005,8 +1164,8 @@ std::vector<std::vector<std::string>> terminal_commands(const std::string & self
     std::vector<std::vector<std::string>> cmds;
     for (const auto & e : emulators) {
         std::vector<std::string> cmd = e;
-        cmd.push_back(self_exe);
-        cmd.insert(cmd.end(), args.begin(), args.end());
+        cmd.push_back("sh");
+        cmd.push_back(script_path);
         cmds.push_back(cmd);
     }
     return cmds;
@@ -1151,4 +1310,9 @@ std::string sha256_hex(const std::string & data) {
 
 std::string checking_text() {
     return std::string("Checking this PC's hardware") + ELLIPSIS + " (the first start can take a minute or two)";
+}
+
+std::string still_checking_gpu_text() {
+    return "Still checking the graphics card (the first start after unzipping can take a minute)" +
+           std::string(ELLIPSIS);
 }

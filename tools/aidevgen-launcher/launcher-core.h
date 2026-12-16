@@ -57,7 +57,9 @@ launch_plan cpu_fallback_plan(const hw_info & hw);
 // true when the failure is the graphics card's (out of memory, a GPU error, a crash), so the CPU may still
 // work; false for exit 0, a download / disk / port failure, or missing files (the CPU would fail the same way)
 bool        should_retry_on_cpu(long long exit_code, const std::vector<std::string> & error_lines);
-std::string gpu_fallback_text();
+// `cpu_model` is what cpu_fallback_plan(hw) picked, so the text names the model that is actually about to
+// load (and, via model_download_size(), its separate download size if it isn't cached yet)
+std::string gpu_fallback_text(model_kind cpu_model);
 
 // test-only override: "cpu-kiwi" | "cpu-mango" | "cuda-cherry" | "vulkan-cherry"; keeps the real thread
 // count and the VRAM-derived cache size. returns model none + reason for an unknown name or a missing GPU
@@ -73,6 +75,8 @@ std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p
 std::string hf_repo(model_kind m);
 std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | ""
 std::string server_exe_name();         // "llama-server.exe" on Windows, "llama-server" elsewhere
+// the engine code, next to the server: llama-server.exe is a small stub on Windows that loads it
+std::string server_impl_lib_name();    // "llama-server-impl.dll" on Windows, "libllama-server-impl.so" elsewhere
 
 // first port in 8080..8089 for which is_free returns true, else -1
 int pick_port(const std::function<bool(int)> & is_free);
@@ -141,6 +145,13 @@ std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & li
 // "ggml_vulkan: <n> = ... | uma: 1 | ..." (a DEBUG line, so only seen with verbose logging)
 std::vector<std::string>  integrated_devices(const std::vector<std::string> & lines);
 
+// true once `lines` (completed output lines) plus `pending` (the tail still being read, "" once the last
+// byte read ended a line) hold a full --list-devices result: the "Available devices:" header followed by
+// at least one device row or the "(none)" row, with nothing left partially written. this says only that
+// the printed list looks finished, not that the process has exited (it can still be stuck unloading a
+// driver) or that more rows couldn't still arrive - the caller trusts it only after a short idle period
+bool list_devices_complete(const std::vector<std::string> & lines, const std::string & pending);
+
 // physical cores from /proc/cpuinfo text: unique (physical id, core id) pairs; without core ids
 // logical * "cpu cores" / "siblings"; 0 when neither is present
 int physical_cores_from_cpuinfo(const std::string & cpuinfo, int logical);
@@ -182,7 +193,36 @@ int parse_http_status(const std::string & response_head); // "HTTP/1.1 200 OK" -
 bool                                  should_relaunch_in_terminal(bool stdin_tty, bool stdout_tty,
                                                                   const std::function<std::string(const char *)> & getenv);
 const char *                          terminal_guard_var(); // AIDEVGEN_IN_TERMINAL
+// the fallback relaunch, used only when the script below (relaunch_script_text) can't be written: the
+// argv-safe emulators first, x-terminal-emulator last with one shell-quoted string (see terminal_commands
+// in launcher-core.cpp for why - a Debian/Ubuntu wrapper can join-then-re-split a bare argv form)
 std::vector<std::vector<std::string>> terminal_commands(const std::string & self_exe, const std::vector<std::string> & args);
+// POSIX shell single-quoting: wraps `s` in '...', turning every embedded ' into '\''. the result, read by
+// any POSIX shell (sh -c "..."), reproduces `s` exactly as one word - spaces, $, backticks and parentheses
+// included - with no further expansion. used inside relaunch_script_text(), and by terminal_commands()'s
+// x-terminal-emulator fallback branch
+std::string                           shell_quote(const std::string & s);
+
+// round 1 redesign (N7): the relaunch no longer depends on how an emulator's -e/-x/-- parses its command
+// line at all. a tiny script does the real relaunch (self-quoted with shell_quote(), so any path or
+// argument survives); every emulator is handed the same two plain tokens, "sh" and the script's path -
+// see terminal_script_commands(). terminal_commands() above is kept only as the fallback for when the
+// script can't be written (see the three helpers below it).
+std::string relaunch_script_text(const std::string & self_exe, const std::vector<std::string> & args);
+// true if `path` is made only of characters ([A-Za-z0-9/._-]) that are always one plain shell word,
+// unquoted, on any POSIX sh - required of the script's own path, since that's the one token that still
+// reaches the emulator directly and must survive even a join-then-resplit wrapper without quoting
+bool        is_safe_relaunch_path(const std::string & path);
+// candidate directories for the relaunch script, in order: /tmp, then $XDG_RUNTIME_DIR, then $HOME
+// (skipping any that's unset). the caller tries each in turn with is_safe_relaunch_path() and an actual
+// write, falling back to terminal_commands() if none works
+std::vector<std::string> relaunch_script_dirs(const std::function<std::string(const char *)> & getenv);
+// the script's filename for this process: "aidevgen-relaunch-<pid>.sh"
+std::string relaunch_script_name(long pid);
+// every emulator run the exact same way now: "<flag> sh <script_path>", two plain tokens after the flag -
+// identical whether the emulator reads them as separate argv elements or one re-joined-and-resplit string
+std::vector<std::vector<std::string>> terminal_script_commands(const std::string & script_path);
+
 // no terminal emulator: the note for the log and for a desktop notification / dialog, if one is there
 std::string                           no_terminal_message();
 std::vector<std::vector<std::string>> notify_commands(const std::string & message);
@@ -206,3 +246,5 @@ std::string unknown_option_message();   // an unknown option, or a file dropped 
 
 // shown before the GPU probe, which can take a while on the first start after unzipping
 std::string checking_text();
+// shown once, only if the GPU probe is still running 30 s in (N10): says so in plain words, no jargon
+std::string still_checking_gpu_text();
