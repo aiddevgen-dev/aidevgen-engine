@@ -91,17 +91,134 @@ above, on the dense Qwen4-35B-A3B GGUF:
 | `AIDEV_OP_TIME` / `AIDEV_OP_TIME_EVERY_N` | Per-op timing table, dumped at exit and optionally on a periodic interval | off | No |
 | `AIDEV_GDN_REPLAY_DEBUG` | Dumps Gated DeltaNet replay keep/discard counters at exit | off | No |
 
-## Using it
+## Quick start
 
-Download the file for your operating system below. On Windows, right-click the zip, choose
-"Extract All", then double-click `aidevgen.exe` in the extracted folder — no command line needed.
-On Linux, open the extracted folder, right-click an empty area, choose "Open in Terminal", then
-type `./aidevgen`. Either way, it detects your hardware, downloads the matching Qwen4-35B-A3B
-model (Cherry on a supported GPU, Mango or Kiwi on CPU) on first launch, and opens the chat page
-in your browser automatically.
+1. Download the file for your operating system from the
+   [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) page (see
+   the table below if you're unsure which one, or if you're not on Windows or Linux).
+2. Extract it anywhere — there's nothing else to install.
+3. **Windows:** double-click `aidevgen.exe` in the extracted folder. **Linux:** open a terminal in
+   the extracted folder and run `./aidevgen`.
+
+That's it: aidevgen detects your hardware, downloads the right Qwen4-35B-A3B model for it once
+(later launches reuse the saved copy), and opens the chat in your browser automatically, at
+`http://127.0.0.1:8080` (or the next free port up to 8089). Keep the window open while you
+chat — closing it stops the AI.
+
+### Pick your system
+
+| Your system | Download | How to start | What it uses |
+|---|---|---|---|
+| Windows 10/11, 64-bit, NVIDIA GPU with 8 GB+ video memory (GTX 10-series to RTX 50-series) | `aidevgen-windows-x64.zip` | Double-click `aidevgen.exe` | Cherry on the GPU (CUDA) |
+| Windows 10/11, 64-bit, AMD or Intel graphics card with 8 GB+ video memory | `aidevgen-windows-x64.zip` | Double-click `aidevgen.exe` | Cherry on the GPU (Vulkan) |
+| Windows 10/11, 64-bit, no GPU or one with less than 8 GB video memory (CPU only) | `aidevgen-windows-x64.zip` | Double-click `aidevgen.exe` | Mango or Kiwi on the CPU |
+| Linux, 64-bit (glibc 2.35+: Ubuntu 22.04+ or an equivalent distribution), NVIDIA GPU with 8 GB+ video memory | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | Cherry on the GPU (CUDA) |
+| Linux, 64-bit, AMD or Intel graphics card with 8 GB+ video memory | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | Cherry on the GPU (Vulkan) |
+| Linux, 64-bit, no GPU or one with less than 8 GB video memory (CPU only) | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | Mango or Kiwi on the CPU |
+| Windows on ARM, Linux on ARM | No download | Build from source (untested by this project) | — |
+| macOS (Apple Silicon or Intel) | No download | Build from source (untested by this project) | — |
+| Older Linux (glibc older than 2.35, e.g. Ubuntu 20.04) | The download won't start | Build from source | — |
+| Windows Subsystem for Linux (WSL2) | Untested | Use the Windows download above instead | — |
+| Servers / no desktop (headless) | Same download as above | Advanced `llama-server` commands — see [docs/usage.md](docs/usage.md) | Whichever model you configure |
+
+### Windows
+
+1. Right-click the downloaded zip and choose "Extract All".
+2. Open the extracted folder and double-click `aidevgen.exe`.
+3. The first time, Windows will likely show a blue "Windows protected your PC" screen — that's
+   normal for a new, unsigned program, not a sign anything is wrong. Click "More info", then
+   "Run anyway". On some Windows 11 PCs, a stricter setting called Smart App Control may block it
+   completely instead, with no "Run anyway" option — see `README-FIRST.txt`, included in the
+   download, for what that means.
+4. NVIDIA GPU: make sure the normal NVIDIA graphics driver is installed. AMD or Intel GPU: make
+   sure the normal graphics driver is installed — on Windows it already provides the Vulkan
+   runtime aidevgen needs.
+
+### Linux
+
+1. Extract the archive into its own folder (the archive has no top-level folder of its own), e.g.
+   `mkdir aidevgen && tar -xzf aidevgen-linux-x64.tar.gz -C aidevgen`.
+2. Open that folder, right-click an empty area, choose "Open in Terminal", then run
+   `./aidevgen`. Double-clicking may also work on some desktops (it opens its own terminal), but
+   not every desktop supports this, so the terminal steps above are the reliable way to start it.
+3. NVIDIA GPU: install the normal NVIDIA graphics driver — on Linux, that means NVIDIA's
+   proprietary driver. AMD or Intel GPU: install the Vulkan loader and the Mesa Vulkan driver — on
+   Ubuntu/Debian, the packages are `libvulkan1` and `mesa-vulkan-drivers`.
+
+### Other systems
+
+Windows on ARM, Linux on ARM, macOS (Apple Silicon or Intel), and Linux older than glibc 2.35
+(e.g. Ubuntu 20.04, where the prebuilt download won't start) have no prebuilt download — build
+from source instead. [docs/build-portable.md](docs/build-portable.md) has the exact options behind
+the release builds; for just your own machine, a plain `cmake -B build -DGGML_NATIVE=ON` is
+fastest. None of this is tested by this project on those systems. Windows Subsystem for Linux
+(WSL2) is also untested — Windows users should use the Windows download above instead.
+
+### What you need
+
+aidevgen picks the model for you, checked in this order — the first row that fits your hardware
+wins:
+
+| If you have | aidevgen uses | Needs |
+|---|---|---|
+| An NVIDIA GPU with 8 GB+ video memory and 24 GB+ system RAM | Cherry on the GPU (CUDA) | ~8 GB VRAM + ~20 GB RAM |
+| Another Vulkan-capable GPU (AMD/Intel) with 8 GB+ video memory and 24 GB+ system RAM | Cherry on the GPU (Vulkan) | ~8 GB VRAM + ~20 GB RAM |
+| 40 GB+ system RAM (no suitable GPU) | Mango on the CPU | ~36 GB RAM |
+| 26 GB+ system RAM (no suitable GPU) | Kiwi on the CPU (1-bit, lower quality) | ~24 GB RAM |
+| Less than that | — | aidevgen tells you what's missing and stops |
+
+Graphics built into the processor (integrated graphics) are never used for the model: on a PC
+with only those, aidevgen runs on the CPU.
+
+The model downloads once — about 34 GB for Mango, about 31 GB for Cherry, or about 21 GB for
+Kiwi — then every later launch reuses the saved copy.
+
+Make sure you have at least 40 GB of free disk space before the first run, whichever model
+aidevgen picks. If your graphics card can't run the model, aidevgen switches to the processor once
+automatically, and that CPU model is a separate download, so make sure you have room for a second
+one too.
 
 **[docs/usage.md](docs/usage.md)** has the full guide: the easiest path step by step, the advanced
 `llama-server` commands for running it yourself, the API, and what each error message means.
+
+## Get the highest tok/s
+
+aidevgen's launcher already applies the fastest settings this project has verified: on CPU it
+runs the full `AIDEV_*` speed stack from the table above plus MTP speculative decoding, and on a
+GPU it runs the "max-speed" profile (the model's layers on the GPU, the routed experts in system
+RAM with the most-used ones cached on the GPU, flash attention, MTP + n-gram speculative
+decoding). For most people, just using the launcher
+**is** the fastest setup. A few things are still up to you:
+
+- **Use an NVIDIA GPU with 8 GB+ video memory if you have one.** The reference machine measured
+  below was roughly 3x faster on its GPU than on its CPU.
+- **Before starting, close programs that use the graphics card** — games, video players/editors,
+  screen recorders, overlays, browser tabs playing video. The GPU's expert cache is sized from
+  free video memory at the moment aidevgen starts, and those programs also compete for its time.
+  Close other big memory users too.
+- **Laptops:** plug in the charger and set the best-performance power mode (Windows: Settings →
+  System → Power → Power mode → Best performance).
+- **CPU-only:** speed is mostly limited by memory bandwidth. RAM installed as a matched pair or
+  set (dual channel or more) helps; avoid running other heavy programs at the same time.
+- **Keep the model cache on an SSD** — faster loading, though it doesn't change tok/s once the
+  model is already loaded.
+- **Run one copy at a time.**
+- **If it seems slow, check `aidevgen-log.txt`**, saved next to the launcher — it names the
+  backend it picked (CUDA / Vulkan / CPU) and the CPU code path, so you can confirm it found your
+  GPU. `--force cuda-cherry` and `--force vulkan-cherry` exist for testing a specific backend.
+
+Measured numbers, from one machine only (Ryzen 9 5900X, RTX 3060 12 GB, Windows build):
+
+- Cherry on the RTX 3060 (CUDA, max-speed profile): 59-68 tok/s
+- Cherry on the same RTX 3060 through Vulkan: about 40 tok/s
+- Mango on the Ryzen 9 5900X (CPU, production setup): about 22 tok/s
+
+No other hardware has been measured, and the Linux build has no speed measurements yet — treat
+other hardware as untested.
+
+**Going further:** [docs/usage.md](docs/usage.md) has the exact `llama-server` commands behind the
+launcher, for anyone who wants to run or script it directly. On CPU, try `-t` values around your
+physical core count — on the 12-core reference CPU, `-t 8` was fastest.
 
 ## Build
 
