@@ -11,7 +11,8 @@
 # aidevgen engine
 
 **Run Qwen4-35B-A3B locally with llama.cpp.** A llama.cpp fork for fast, verified local LLM
-inference on consumer CPUs and GPUs, with prebuilt Windows binaries and ready-made GGUF models.
+inference on consumer CPUs and GPUs, with prebuilt Windows and Linux binaries and ready-made GGUF
+models.
 
 Built by [aidevgen](https://aidevgen.org), a [local AI development company](https://aidevgen.org/local-ai/) that delivers [private AI](https://aidevgen.org/private-ai/) and [on-premise AI](https://aidevgen.org/on-premise-ai/) deployments: [self-hosted LLMs](https://aidevgen.org/self-hosted-llm/) running on your own hardware, with nothing leaving your network.
 
@@ -92,10 +93,12 @@ above, on the dense Qwen4-35B-A3B GGUF:
 
 ## Using it
 
-Download the file for your operating system below, unzip it anywhere, and double-click the
-`aidevgen` launcher (`aidevgen.exe` on Windows, `aidevgen` on Linux) — no command line needed. It
-detects your hardware, downloads the matching Qwen4-35B-A3B model (Cherry on a supported GPU,
-Mango or Kiwi on CPU) on first launch, and opens the chat page in your browser automatically.
+Download the file for your operating system below. On Windows, right-click the zip, choose
+"Extract All", then double-click `aidevgen.exe` in the extracted folder — no command line needed.
+On Linux, open the extracted folder, right-click an empty area, choose "Open in Terminal", then
+type `./aidevgen`. Either way, it detects your hardware, downloads the matching Qwen4-35B-A3B
+model (Cherry on a supported GPU, Mango or Kiwi on CPU) on first launch, and opens the chat page
+in your browser automatically.
 
 **[docs/usage.md](docs/usage.md)** has the full guide: the easiest path step by step, the advanced
 `llama-server` commands for running it yourself, the API, and what each error message means.

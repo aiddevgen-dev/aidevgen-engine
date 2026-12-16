@@ -20,12 +20,19 @@ other Vulkan-capable GPUs alike.
 
 Then:
 
-- **Windows:** double-click `aidevgen.exe`. The first time, Windows will likely show a blue
+- **Windows:** right-click the downloaded zip, choose "Extract All", then open the extracted
+  folder and double-click `aidevgen.exe`. The first time, Windows will likely show a blue
   "Windows protected your PC" screen — that's normal for a new, not-yet-code-signed program, not a
-  sign anything is wrong. Click "More info", then "Run anyway".
-- **Linux:** double-click `aidevgen`, or run `./aidevgen` in a terminal opened in the extracted
-  folder. If double-clicking does nothing, right-click the file, open Properties, and allow it to
-  run as a program, then try again.
+  sign anything is wrong. Click "More info", then "Run anyway". On some Windows 11 PCs, a stricter
+  setting called Smart App Control may block it completely instead, with no "Run anyway" option —
+  that means this PC doesn't allow unsigned programs to run yet (see `README-FIRST.txt` for what
+  that means and how to change it).
+- **Linux:** open the extracted folder, right-click an empty area and choose "Open in Terminal",
+  then type `./aidevgen` and press Enter. Double-clicking the file may also work on some desktop
+  environments (it opens its own terminal window if started without one), but not every desktop
+  supports this, so the terminal steps above are the reliable way to start it. If double-clicking
+  does nothing and you'd rather not use a terminal, right-click the file, open Properties, and
+  allow it to run as a program, then try again.
 
 A window opens and stays open while you chat — closing it stops the AI. It shows, in order: one
 line naming the hardware it found on your computer; download progress the first time only, while
@@ -40,7 +47,7 @@ aidevgen picks the model for you based on your hardware:
 | Your hardware | Model | Needs |
 |---|---|---|
 | NVIDIA GPU, 8 GB+ VRAM, 24 GB+ system RAM | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
-| Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
+| Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan, 24 GB+ system RAM | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
 | No suitable GPU, 40 GB+ system RAM | [Mango](https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) (CPU) | ~36 GB RAM |
 | No suitable GPU, 26-40 GB system RAM | [Kiwi](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) (CPU, 1-bit, lower quality) | ~24 GB RAM |
 | Less than 26 GB system RAM | — | aidevgen reports it needs at least 26 GB of RAM |
@@ -48,13 +55,17 @@ aidevgen picks the model for you based on your hardware:
 The model downloads once — about 34 GB for Mango, about 31 GB for Cherry, or about 21 GB for
 Kiwi — into llama.cpp's shared model cache on your computer. Every later launch reuses it. Make
 sure you have at least 40 GB of free disk space before the first run, whichever model aidevgen
-picks.
+picks. That cache is the standard Hugging Face cache, not this download's own folder:
+`%USERPROFILE%\.cache\huggingface\hub` on Windows, `~/.cache/huggingface/hub` on Linux (unless
+`LLAMA_CACHE` or `HF_HOME` is set). Deleting the aidevgen folder does **not** delete the
+downloaded model — delete the model's own folder in that cache instead to free the space.
 
 If something goes wrong:
 
 | Message | Meaning | What to do |
 |---|---|---|
 | Not enough memory | Your computer doesn't have enough RAM/VRAM for any model aidevgen can run (message names how much you have) | Free up memory, close other programs, or use a machine with more RAM |
+| The model didn't fit in this PC's free memory | Enough memory is installed overall, but not enough was free right now (often other programs using it) | Close other programs, or restart your computer, then open aidevgen again |
 | No internet connection / the download failed | The first-run model download was interrupted | Check your connection and relaunch aidevgen — it resumes the download instead of starting over |
 | Another program is using the ports or the model | Something else has port 8080-8089 or the model file open | Close other AI programs and relaunch |
 
@@ -71,6 +82,17 @@ control over flags, or want to use a different GGUF model.
 folder. When you run `llama-server` yourself, say which backend to use with `-dev CUDA0`,
 `-dev Vulkan0`, or `-dev none` (CPU only); the launcher picks this automatically, but a manual
 command needs it spelled out.
+
+**Launcher vs. advanced-command speed:** the launcher uses its own default flags, not the
+hand-tuned commands below — the two numbers are not the same measurement. Both are from the same
+Windows reference machine (Ryzen 9 5900X / RTX 3060 12 GB):
+
+| Plan | Launcher defaults (warm, 3×~300 tok) | Advanced command below |
+|---|---|---|
+| Mango (CPU) | 18.4 tok/s *(pre-rebuild measurement — to be re-measured)* | ~22 tok/s |
+| Kiwi (CPU) | 21.9 tok/s *(pre-rebuild measurement — to be re-measured)* | not separately profiled |
+| Cherry (CUDA) | 45.5 tok/s *(pre-rebuild measurement — to be re-measured)* | 59-68 tok/s |
+| Cherry (Vulkan) | 39.8 tok/s *(pre-rebuild measurement — to be re-measured)* | ~40 tok/s |
 
 ### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
 
@@ -134,7 +156,7 @@ export AIDEV_SPEC_GATE=1
 Same flags on both operating systems; the tok/s figures are from the Windows build — Linux has no
 speed measurements yet, only functional testing in a clean Ubuntu 22.04 container.
 
-Windows:
+Windows — save this as a `.bat` file in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
@@ -176,8 +198,9 @@ models without Qwen4's draft head and n-gram table.
 ## 3. Talk to it
 
 `llama-server` serves an OpenAI-compatible API on `http://127.0.0.1:8080` (or the next free port)
-and a built-in chat page at the same address. From any OpenAI client, point the base URL there;
-from the command line:
+and a built-in chat page at the same address. Point the base URL there from non-browser
+OpenAI-compatible clients (curl, SDKs); browser pages on other sites are blocked on purpose. From
+the command line:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain speculative decoding in two sentences.\"}]}"
@@ -191,6 +214,7 @@ For one-off prompts without a server, use `llama-cli` with the same model option
 | Message or symptom | Meaning | What to do |
 |---|---|---|
 | Launcher: not enough memory | Your computer doesn't have enough RAM/VRAM for any model aidevgen can run | See the table in section 1; free memory or use a machine with more RAM |
+| Launcher: the model didn't fit in this PC's free memory | Enough memory is installed overall, but not enough was free right now | Close other programs, or restart, then relaunch |
 | Launcher: no internet connection / download failed | The first-run model download was interrupted | Check your connection and relaunch — it resumes |
 | Launcher: another program is using the ports or the model | Something else has port 8080-8089 or the model file open | Close other AI programs and relaunch |
 | A CPU instruction-set guard refuses to start | No CPU code path could load; a `ggml-cpu-*` file is missing | Re-extract the download; every `ggml-cpu-*` file must sit next to the exe |
