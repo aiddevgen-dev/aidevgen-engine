@@ -60,9 +60,9 @@ picks. That cache is the standard Hugging Face cache, not this download's own fo
 `LLAMA_CACHE` or `HF_HOME` is set). Deleting the aidevgen folder does **not** delete the
 downloaded model — delete the model's own folder in that cache instead to free the space.
 
-If your graphics card can't run the model, aidevgen switches to the processor model
-automatically — that model is a separate download (up to about 34 GB more), so keep extra disk
-space free in that case.
+If your graphics card can't run the model, aidevgen switches to the processor automatically; the
+Mango model it then uses is a separate download of about 34 GB, so keep that much extra disk
+space free in that case (Kiwi, about 21 GB, on PCs with less RAM).
 
 If something goes wrong:
 
@@ -93,10 +93,10 @@ Windows reference machine (Ryzen 9 5900X / RTX 3060 12 GB):
 
 | Plan | Launcher defaults (warm, 3×~300 tok) | Advanced command below |
 |---|---|---|
-| Mango (CPU) | 18.4 tok/s *(pre-rebuild measurement — to be re-measured)* | ~22 tok/s |
-| Kiwi (CPU) | 21.9 tok/s *(pre-rebuild measurement — to be re-measured)* | not separately profiled |
-| Cherry (CUDA) | 45.5 tok/s *(pre-rebuild measurement — to be re-measured)* | 59-68 tok/s |
-| Cherry (Vulkan) | 39.8 tok/s *(pre-rebuild measurement — to be re-measured)* | ~40 tok/s |
+| Mango (CPU) | 20.6 tok/s | ~22 tok/s |
+| Kiwi (CPU) | 22.7 tok/s | not separately profiled |
+| Cherry (CUDA) | 49.5 tok/s | 59-68 tok/s |
+| Cherry (Vulkan) | 40.7 tok/s | ~40 tok/s |
 
 ### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
 
