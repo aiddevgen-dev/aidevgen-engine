@@ -89,16 +89,8 @@ folder. When you run `llama-server` yourself, say which backend to use with `-de
 `-dev Vulkan0`, or `-dev none` (CPU only); the launcher picks this automatically, but a manual
 command needs it spelled out.
 
-**Launcher vs. advanced-command speed:** the launcher uses its own default flags, not the
-hand-tuned commands below — the two numbers are not the same measurement. Both are from the same
-Windows reference machine (Ryzen 9 5900X / RTX 3060 12 GB):
-
-| Plan | Launcher defaults (warm, 3×~300 tok) | Advanced command below |
-|---|---|---|
-| Mango (CPU) | 20.6 tok/s | ~22 tok/s |
-| Kiwi (CPU) | 22.7 tok/s | not separately profiled |
-| Cherry (CUDA) | 49.5 tok/s | 59-68 tok/s |
-| Cherry (Vulkan) | 40.7 tok/s | ~40 tok/s |
+The launcher uses settings close to the advanced commands below; its own speed is not published
+yet.
 
 ### CPU (Mango), the measured production setup, about 22 tok/s on a Ryzen 9 5900X (Windows)
 
