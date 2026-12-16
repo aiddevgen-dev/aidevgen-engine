@@ -93,7 +93,8 @@ above, on the dense Qwen4-35B-A3B GGUF:
 ## Using it
 
 The short version: download the zip for your hardware, get a model, run `llama-server`, and talk to it
-through the built-in chat page or the OpenAI-compatible API on http://127.0.0.1:8080.
+through the OpenAI-compatible API on http://127.0.0.1:8080 from any OpenAI-compatible client
+(v1.0.0 has no built-in chat page and no HTTPS auto-download; v1.1.0 adds both).
 
 ```bat
 :: CPU, Mango (set the ten AIDEV_* speed flags first; see docs/usage.md for the ready-made .bat)

@@ -19,14 +19,10 @@ NVIDIA driver (one that supports CUDA 12.x).
 
 ## 2. Get a model
 
-Each model is two files that must sit in the same folder. The quickest way is to let the engine
-download them (llama.cpp b12969 or newer):
-
-```
-llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF
-```
-
-Or download both parts from the model page on Hugging Face and pass part 1 with `-m`. The second part
+Each model is two files that must sit in the same folder. Download both parts from the model page on
+Hugging Face (for example https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) and pass part 1
+with `-m`. The v1.0.0 zips have no HTTPS support, so the `-hf` auto-download option does not work with
+them (v1.1.0 adds it). The second part
 (11.5 GB) is the same file for every aidevgen model and for Unsloth's Qwen4 GGUFs; if you already
 have it, copy it next to part 1 under the matching name instead of downloading it again.
 
@@ -89,8 +85,9 @@ without Qwen4's draft head and n-gram table.
 
 ## 4. Talk to it
 
-`llama-server` serves an OpenAI-compatible API on http://127.0.0.1:8080 and a built-in chat page at
-the same address. From any OpenAI client, point the base URL there; from the command line:
+`llama-server` serves an OpenAI-compatible API on http://127.0.0.1:8080. The v1.0.0 zips do not include
+the built-in chat page (opening the address in a browser returns 404; v1.1.0 adds the page), so use any
+OpenAI-compatible chat client with its base URL set to `http://127.0.0.1:8080/v1`, or the command line:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain speculative decoding in two sentences.\"}]}"
