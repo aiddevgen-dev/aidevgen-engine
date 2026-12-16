@@ -93,7 +93,7 @@ set AIDEV_AUTO_TOPOLOGY=1
 set AIDEV_SPEC_GATE=1
 
 llama-server.exe ^
-  -m "C:\models\Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none ^
+  -m "C:\path\to\Mango-Qwen4-35B-A3B-00001-of-00002.gguf" -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 ^
@@ -139,7 +139,7 @@ Windows:
 ```bat
 cd /d "%~dp0"
 llama-server.exe ^
-  -m "C:\models\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 ^
+  -m "C:\path\to\Cherry-Qwen4-35B-A3B-00001-of-00002.gguf" -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
   -c 8192 -t 12 -fa on -ub 1024 ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
