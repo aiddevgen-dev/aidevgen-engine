@@ -60,6 +60,10 @@ picks. That cache is the standard Hugging Face cache, not this download's own fo
 `LLAMA_CACHE` or `HF_HOME` is set). Deleting the aidevgen folder does **not** delete the
 downloaded model — delete the model's own folder in that cache instead to free the space.
 
+If your graphics card can't run the model, aidevgen switches to the processor model
+automatically — that model is a separate download (up to about 34 GB more), so keep extra disk
+space free in that case.
+
 If something goes wrong:
 
 | Message | Meaning | What to do |

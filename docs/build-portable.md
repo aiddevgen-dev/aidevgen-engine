@@ -76,7 +76,7 @@ Inside the container, the CMake options are the same as the Windows builds above
 `-DLLAMA_BUILD_LIBRESSL=ON`, `-DLLAMA_USE_PREBUILT_UI=ON`, `aidevgen-launcher` target, and CUDA
 architecture list), built with gcc/g++ instead of clang or MSVC.
 
-Two Linux-specific points:
+Three Linux-specific points:
 
 - **Rpath.** Every binary and shared library is built (or re-tagged after linking) with an
   `$ORIGIN`-relative rpath, so `llama-server`, `aidevgen` and the `.so` files all find each other
@@ -85,6 +85,10 @@ Two Linux-specific points:
 - **No NCCL.** The NVIDIA image does not link NCCL (multi-GPU collective communication) — this
   project only targets a single GPU, and skipping NCCL keeps the image build simpler and the
   shipped `.so` set smaller.
+- **Vulkan needs newer packages than Ubuntu 22.04 ships.** The Vulkan image additionally installs
+  the LunarG shaderc package (for `glslc`, used to compile the Vulkan shaders) and Vulkan-Headers
+  1.4.363, both pulled in from LunarG's own package repository — Ubuntu 22.04's built-in versions
+  of both are too old for this build.
 
 The three Linux images are packaged into one `aidevgen-linux-x64.tar.gz`, the same way the three
 Windows configurations are combined into one `aidevgen-windows-x64.zip`.
