@@ -152,6 +152,8 @@ Use the same two commands for any other CPU variant — just change the `-hf` re
 | Kiwi (1-bit, for low-RAM machines) | `aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF` |
 | Lemon, Lime, Yuzu, Pomelo, Citron (research variants, not recommended for production) | `aidevgen/Lemon-Qwen4-35B-A3B-GGUF`, `aidevgen/Lime-Qwen4-35B-A3B-GGUF`, `aidevgen/Yuzu-Qwen4-35B-A3B-GGUF`, `aidevgen/Pomelo-Qwen4-35B-A3B-GGUF`, `aidevgen/Citron-Qwen4-35B-A3B-GGUF` |
 
+On PCs with less than about 40 GB of RAM, add `--cache-ram 0` (the default 8 GB prompt cache competes with the model for RAM).
+
 ### GPU: the "max-speed" setup — 59-68 tok/s on an RTX 3060 via NVIDIA CUDA, about 40 tok/s via Vulkan (Windows)
 
 Same flags on both operating systems; the tok/s figures are from the Windows build — Linux has no
