@@ -1564,9 +1564,12 @@ llama_model::~llama_model() {
     // body returns -- join the prefetch pool first: shutdown() drains any still-queued prefetch
     // job to completion (the mmap is still valid right now) and joins both worker threads, so
     // none can later touch memory that is about to be unmapped (see aidev-ramtier.cpp's header
-    // comment for the full race this closes). aidev_ramtier::shutdown() checks AIDEV_RAM_TIER
-    // before doing anything, so this costs nothing when the feature is unset.
-    aidev_ramtier::shutdown();
+    // comment for the full race this closes). release_model() joins the pool the same way, but
+    // restores the working-set baseline only if this model owns the growth (llama-server's
+    // no_alloc memory-check probe is freed before the real model's floor lock and never owns
+    // it). aidev_ramtier::release_model() checks AIDEV_RAM_TIER before doing anything, so this
+    // costs nothing when the feature is unset.
+    aidev_ramtier::release_model(this);
 
     for (auto * lora : loras) {
         delete lora;
@@ -2028,9 +2031,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // done_getting_tensors(), is the earliest moment every tensor's size is known, which empirical
     // re-measurement confirmed precedes that first register_layer() call. All three calls are
     // no-ops when AIDEV_RAM_TIER is unset.
+    // floor_counts_tensor() gates which tensors actually count -- a routed-expert tensor never
+    // did (register_layer() tracks those separately), and a tensor that is itself read lazily
+    // (today, only per_layer_token_embd.weight can be) is excluded too whenever lazy mode is
+    // actually on for it (ml.lazy.has(), the loader's own authoritative per-tensor answer) -- a
+    // lazily-read tensor's rows come in on demand per token, so it was never really part of the
+    // always-resident floor the way an ordinary dense/attention/output tensor is. This stays a
+    // no-op (identical floor) whenever AIDEV_RAM_TIER is unset.
+    // Row-lookup tables are never floor, whatever the lazy mode (low-memory mode runs
+    // --lazy-mode off, which made the 11.5 GB per_layer_token_embd.weight count as floor and
+    // collapsed the expert budget to 256 MiB on a 16 GB PC). token_embd.weight is a row lookup
+    // only when the model has its own output head; with a tied output (output is token_embd) the
+    // output matmul reads it all every token, so it stays floor -- see floor_counts_tensor().
+    const bool aidev_tok_embd_lookup_only =
+        output != nullptr && output != tok_embd && strcmp(ggml_get_name(output), "token_embd.weight") != 0;
     aidev_ramtier::begin_model_floor();
     for (const auto & [name, w] : ml.weights_map) {
-        aidev_ramtier::note_model_tensor_for_floor(name.c_str(), ggml_nbytes(w.tensor));
+        if (aidev_ramtier::floor_counts_tensor(name.c_str(), aidev_tok_embd_lookup_only)) {
+            aidev_ramtier::note_model_tensor_for_floor(name.c_str(), ggml_nbytes(w.tensor));
+        }
     }
     aidev_ramtier::commit_model_floor();
 
@@ -2049,7 +2068,41 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // aidevgenengine: previously this passed prefetch=true unconditionally here, regardless of
+    // model size vs. any RAM budget. When the RAM tier is on, skip the whole-file prefetch if this
+    // model's bytes -- everything init_mappings() would actually walk, i.e. the whole file minus
+    // whatever the lazy loader already excludes as a lazy-read range (ml.lazy.has(); NOT the same
+    // exclusion as floor_counts_tensor()'s routed-expert case just above -- a routed expert
+    // tensor still counts here, since the whole-file prefetch pages it in too) -- do not fit the
+    // current expert-residency budget: prefetching pages this process's own accounting plans to
+    // evict again almost immediately is wasted I/O, and can outright fail under a tight
+    // per-process working-set cap (llama_prefetch()'s own Job-Object short-circuit,
+    // llama-mmap.cpp). Unchanged (always true, today's behaviour) whenever AIDEV_RAM_TIER is
+    // unset, the model fits, or the budget is unbounded (SIZE_MAX) -- see
+    // should_prefetch_whole_file()'s own comment.
+    bool aidev_prefetch_whole_file = true;
+    if (aidev_ramtier::enabled()) {
+        size_t aidev_model_bytes = 0;
+        for (const auto & [name, w] : ml.weights_map) {
+            if (!ml.lazy.has(w.tensor)) {
+                aidev_model_bytes += ggml_nbytes(w.tensor);
+            }
+        }
+        const size_t aidev_budget = aidev_ramtier::current_budget_bytes();
+        aidev_prefetch_whole_file = aidev_ramtier::should_prefetch_whole_file(aidev_model_bytes, aidev_budget);
+        if (!aidev_prefetch_whole_file) {
+            // should_prefetch_whole_file() only returns false for a known, finite budget
+            // smaller than the model (SIZE_MAX always prefetches) -- safe to print as a plain
+            // GiB figure here, no "unbounded" case to special-case.
+            LLAMA_LOG_WARN("aidev_ramtier: skipping the whole-file load-time prefetch (model is "
+                    "%.2f GiB, expert-residency budget is %.2f GiB) -- pages will be read in on "
+                    "demand instead\n",
+                    (double) aidev_model_bytes / (double) (1ull << 30),
+                    (double) aidev_budget / (double) (1ull << 30));
+        }
+    }
+
+    ml.init_mappings(aidev_prefetch_whole_file, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2217,6 +2270,46 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // aidevgenengine: lock the always-read ("floor") tensors
+    // resident, independent of the expert-residency budget -- these are read every token
+    // regardless of which experts are hot, so they should never be the thing a tight budget
+    // leaves unpinned. Must run here, after load_all_data()/apply_merged_gate_up_exps()/
+    // load_tensors_hadamard(), not up near begin_model_floor()/commit_model_floor() above: this
+    // model's tensors do not have a final host-visible data pointer until data is actually
+    // loaded (see that earlier call site's own comment for why the floor *sizing* pass must run
+    // early instead, before this point). Only ever touches a host-backed tensor's pointer (a
+    // tensor offloaded to a non-CPU device has nothing for VirtualLock to act on). No-op whenever
+    // AIDEV_RAM_TIER is unset -- identical output to before this patch.
+    // Same floor rule as the sizing pass (row-lookup tables are never
+    // locked), and the total locked is capped at current_floor_lock_limit_bytes() (the auto
+    // budget's pre-floor term minus the 256 MiB expert minimum), so the floor lock can never pin
+    // the RAM the rest of the PC needs. This model becomes the owner of the working-set growth,
+    // so only its own teardown (release_model()) restores the baseline. A no_alloc load (e.g.
+    // llama-server's startup memory check) has no tensor data, registers nothing, and skips this.
+    if (aidev_ramtier::enabled()) {
+        const bool aidev_tok_embd_lookup_only =
+            output != nullptr && output != tok_embd && strcmp(ggml_get_name(output), "token_embd.weight") != 0;
+        size_t aidev_floor_registered = 0;
+        for (const auto & [name, w] : ml.weights_map) {
+            if (aidev_ramtier::floor_counts_tensor(name.c_str(), aidev_tok_embd_lookup_only) &&
+                w.tensor->data != nullptr &&
+                (w.tensor->buffer == nullptr || ggml_backend_buffer_is_host(w.tensor->buffer))) {
+                aidev_ramtier::register_floor_tensor_range(w.tensor->data, ggml_nbytes(w.tensor));
+                aidev_floor_registered += ggml_nbytes(w.tensor);
+            }
+        }
+        if (aidev_floor_registered > 0) {
+            const size_t aidev_floor_limit  = aidev_ramtier::current_floor_lock_limit_bytes();
+            const size_t aidev_floor_locked = aidev_ramtier::lock_floor_ranges(
+                    aidev_floor_limit, static_cast<const llama_model *>(this));
+            LLAMA_LOG_WARN("aidev_ramtier: locked %.2f MiB of always-read tensors resident "
+                    "(%.2f MiB always-read in total; lock limit from RAM %.2f MiB)\n",
+                    (double) aidev_floor_locked / (1024.0 * 1024.0),
+                    (double) aidev_floor_registered / (1024.0 * 1024.0),
+                    (double) aidev_floor_limit / (1024.0 * 1024.0));
+        }
+    }
 
     return true;
 }

@@ -9,6 +9,7 @@
 // Windows' own DLLs: started alone (e.g. from inside Explorer's zip view) it can still say what to do
 
 #include "launcher-core.h"
+#include "launcher-memory.h"
 
 #include <atomic>
 #include <cerrno>
@@ -38,6 +39,7 @@
 #    include <objbase.h>
 #    include <shellapi.h>
 #    include <share.h>
+#    include <winioctl.h> // IOCTL_STORAGE_QUERY_PROPERTY: the model-disk type check (KERNEL32 only)
 #else
 #    include <arpa/inet.h>
 #    include <fcntl.h>
@@ -50,6 +52,7 @@
 #    include <sys/socket.h>
 #    include <sys/stat.h>
 #    include <sys/sysinfo.h>
+#    include <sys/sysmacros.h> // major()/minor(): the model-disk type check (st_dev -> /sys/dev/block/M:m)
 #    include <sys/time.h>
 #    include <sys/types.h>
 #    include <sys/wait.h>
@@ -61,8 +64,9 @@
 extern char ** environ;
 #endif
 
-static const char * ELLIPSIS = "\xe2\x80\xa6"; // U+2026
-static const char * EM_DASH  = "\xe2\x80\x94"; // U+2014
+// plain ASCII only in user-facing text (constraints.md): these used to be U+2026/U+2014
+static const char * ELLIPSIS = "...";
+static const char * EM_DASH  = "-";
 
 // only a hung driver should hit this: the first probe after unzipping took 26 s on an RTX 3060 PC
 // (about 1 GB of CUDA DLLs read and scanned once), later ones 0.4 s. this is the hard cap for a probe
@@ -420,6 +424,13 @@ static void detect_ram_and_cores(hw_info & hw) {
         hw.ram_bytes = ms.ullTotalPhys;
     }
 
+    // the RAM actually fitted (SMBIOS, via the sum of DIMM capacities), vs. ram_bytes above which is what
+    // Windows exposes to applications and can be less (e.g. some of it reserved for the built-in graphics)
+    ULONGLONG installed_kb = 0;
+    if (GetPhysicallyInstalledSystemMemory(&installed_kb)) {
+        hw.installed_ram_bytes = (uint64_t) installed_kb * 1024;
+    }
+
     // one RelationProcessorCore record per physical core, flagged when it runs two hardware threads
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -428,13 +439,31 @@ static void detect_ram_and_cores(hw_info & hw) {
             reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(buf.data()), &len)) {
         int logical  = 0;
         int physical = 0;
+        std::vector<cpu_core_class> perf_records; // for detect_perf_cores(): EfficiencyClass per core
         for (DWORD off = 0; off < len;) {
             const auto * info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(buf.data() + off);
             if (info->Relationship == RelationProcessorCore) {
                 ++physical; // one record per core, P or E, with or without SMT
+                cpu_core_class rec;
+                rec.efficiency_class = info->Processor.EfficiencyClass;
                 for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
-                    logical += count_bits((uint64_t) info->Processor.GroupMask[g].Mask);
+                    const auto & gm = info->Processor.GroupMask[g];
+                    logical += count_bits((uint64_t) gm.Mask);
+                    if (gm.Group != 0) {
+                        // a second Windows processor group (> 64 logical CPUs machine-wide): this core's
+                        // real ids can't go in a single 64-bit mask, and (aidev-topology.cpp's own rule)
+                        // a Group > 0 record isn't trusted anyway; 64 is detect_perf_cores()'s "doesn't
+                        // fit" signal, which blanks perf_core_mask for every core, not just this one
+                        rec.logical_cpus.push_back(64);
+                        continue;
+                    }
+                    for (int bit = 0; bit < 64; ++bit) {
+                        if (gm.Mask & ((KAFFINITY) 1 << bit)) {
+                            rec.logical_cpus.push_back(bit);
+                        }
+                    }
                 }
+                perf_records.push_back(rec);
                 if (info->Processor.Flags & LTP_PC_SMT) {
                     hw.smt = true;
                 }
@@ -445,6 +474,7 @@ static void detect_ram_and_cores(hw_info & hw) {
             hw.logical_cores = logical;
         }
         hw.physical_cores = physical;
+        detect_perf_cores(perf_records, hw.perf_cores, hw.perf_core_mask);
     }
 #else
     struct sysinfo si = {};
@@ -461,7 +491,212 @@ static void detect_ram_and_cores(hw_info & hw) {
     text << cpuinfo.rdbuf();
     hw.physical_cores = physical_cores_from_cpuinfo(text.str(), hw.logical_cores);
     hw.smt            = hw.physical_cores > 0 && hw.logical_cores > hw.physical_cores;
+
+    // hybrid P-cores: /sys/devices/system/cpu/cpu<n>/cpu_capacity (higher = faster), grouped into
+    // physical cores by topology/core_id + topology/physical_package_id (group_linux_cpus(), pure and
+    // unit-tested) so an HT P-core's two threads count as one core, not two. any of the three files
+    // missing for any online CPU -> unknown (perf_cores 0, perf_core_mask ""), rather than guessed from
+    // a partial read
+    if (hw.logical_cores > 0) {
+        std::vector<linux_cpu_info> cpus;
+        bool                        complete = true;
+        for (int cpu = 0; cpu < hw.logical_cores; ++cpu) {
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+            std::ifstream     cap(base + "/cpu_capacity");
+            std::ifstream     core_id(base + "/topology/core_id");
+            std::ifstream     package_id(base + "/topology/physical_package_id");
+            linux_cpu_info    info;
+            info.cpu = cpu;
+            if (!(cap >> info.capacity) || !(core_id >> info.core_id) || !(package_id >> info.package_id)) {
+                complete = false;
+                break;
+            }
+            cpus.push_back(info);
+        }
+        if (complete) {
+            detect_perf_cores(group_linux_cpus(cpus), hw.perf_cores, hw.perf_core_mask);
+        }
+    }
 #endif
+}
+
+#ifdef _WIN32
+// GetSystemFirmwareTable('RSMB', ...) hands back this header (Microsoft's own sample code defines it the
+// same way; it isn't in <windows.h>) followed by the raw SMBIOS structure table itself
+#pragma pack(push, 1)
+struct raw_smbios_data {
+    uint8_t  used20_calling_method;
+    uint8_t  smbios_major_version;
+    uint8_t  smbios_minor_version;
+    uint8_t  dmi_revision;
+    uint32_t length;
+};
+#pragma pack(pop)
+
+static std::vector<uint8_t> read_raw_smbios() {
+    const DWORD sig    = 'RSMB';
+    const DWORD needed = GetSystemFirmwareTable(sig, 0, nullptr, 0);
+    if (needed <= sizeof(raw_smbios_data)) {
+        return {};
+    }
+    std::vector<uint8_t> buf(needed);
+    const DWORD got = GetSystemFirmwareTable(sig, 0, buf.data(), (DWORD) buf.size());
+    if (got == 0 || got > buf.size() || got <= sizeof(raw_smbios_data)) {
+        return {};
+    }
+    buf.resize(got);
+    // strip the RawSMBIOSData header: parse_smbios_memory/smbios_is_virtual_machine expect only the
+    // structure table bytes, the same shape as /sys/firmware/dmi/tables/DMI on Linux
+    return std::vector<uint8_t>(buf.begin() + sizeof(raw_smbios_data), buf.end());
+}
+#else
+static std::vector<uint8_t> read_raw_smbios() {
+    std::ifstream f("/sys/firmware/dmi/tables/DMI", std::ios::binary);
+    if (!f) {
+        return {}; // not readable (permissions, or not present): treated as "unknown", not an error
+    }
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+#endif
+
+//
+// model disk: hdd/removable (spinning disk or a USB drive) vs. ssd, for the low-RAM plan's extra warning
+//
+
+#ifdef _WIN32
+// the volume opened with access 0 (no read/write rights needed, no admin): only IOCTL_STORAGE_QUERY_PROPERTY
+// is asked of it, first whether it incurs a seek penalty (a spinning disk, even over USB), then its bus type
+// (USB with no seek penalty: a removable flash/SSD drive). any failure to open or query it: unknown
+static disk_kind detect_model_disk(const model_drive & drive) {
+    if (drive.letter.empty()) {
+        return disk_kind::unknown; // no single drive letter to open (e.g. a non-drive-letter path)
+    }
+    const std::wstring path = L"\\\\.\\" + to_wide(drive.letter);
+    HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return disk_kind::unknown;
+    }
+
+    STORAGE_PROPERTY_QUERY seek_query = {};
+    seek_query.PropertyId = StorageDeviceSeekPenaltyProperty;
+    seek_query.QueryType  = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR seek = {};
+    DWORD bytes = 0;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &seek_query, sizeof(seek_query), &seek, sizeof(seek),
+                          &bytes, nullptr)) {
+        CloseHandle(h);
+        return disk_kind::unknown;
+    }
+    if (seek.IncursSeekPenalty) {
+        CloseHandle(h);
+        return disk_kind::hdd;
+    }
+
+    STORAGE_PROPERTY_QUERY dev_query = {};
+    dev_query.PropertyId = StorageDeviceProperty;
+    dev_query.QueryType  = PropertyStandardQuery;
+    BYTE dev_buf[1024]   = {};
+    const bool ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &dev_query, sizeof(dev_query), dev_buf,
+                                     sizeof(dev_buf), &bytes, nullptr) != 0;
+    CloseHandle(h);
+    if (!ok) {
+        return disk_kind::unknown;
+    }
+    const auto * desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR *>(dev_buf);
+    return desc->BusType == BusTypeUsb ? disk_kind::removable : disk_kind::ssd;
+}
+#else
+// the actual cache-directory path, for stat(): model_drive only keeps a drive letter / home bool, not
+// the path itself, so this mirrors locate_model_drive()'s env-var order (common/hf-cache.cpp
+// get_cache_directory()) to get one. USERPROFILE is harmless here (unset on Linux)
+static std::string model_cache_path(const std::function<std::string(const char *)> & getenv_fn) {
+    static const char * vars[] = {
+        "LLAMA_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "USERPROFILE", "HOME",
+    };
+    for (const char * var : vars) {
+        const std::string path = getenv_fn(var);
+        if (!path.empty()) {
+            return path;
+        }
+    }
+    return "";
+}
+
+// the nearest existing ancestor directory: the model cache folder may not exist yet (first run, nothing
+// downloaded); "" only if not even "/" can be stat'd
+static std::string nearest_existing_dir(std::string path) {
+    if (path.empty()) {
+        return "";
+    }
+    for (;;) {
+        struct stat st = {};
+        if (::stat(path.c_str(), &st) == 0) {
+            return path;
+        }
+        if (path == "/") {
+            return "";
+        }
+        const size_t slash = path.find_last_of('/');
+        path               = (slash == std::string::npos || slash == 0) ? std::string("/") : path.substr(0, slash);
+    }
+}
+
+// a sysfs attribute is one line, e.g. "0\n" or "1\n"; "" if it can't be opened (missing, no permission -
+// not expected here, no root needed, but fails open all the same)
+static std::string read_sysfs_line(const std::string & path) {
+    std::ifstream f(path);
+    if (!f) {
+        return "";
+    }
+    std::string line;
+    std::getline(f, line);
+    return line;
+}
+
+// stat()s the model cache folder (or its nearest existing parent) to its block device's major:minor,
+// resolves /sys/dev/block/<maj>:<min> (a partition first goes up to its parent device directory, the one
+// with a "queue" folder), then reads queue/rotational and removable there; disk_kind_from_sysfs
+// (launcher-core.cpp) does the classification so it stays unit-testable. any missing/unreadable step:
+// unknown. no root needed
+static disk_kind detect_model_disk(const model_drive &) {
+    const std::string dir = nearest_existing_dir(model_cache_path([](const char * name) { return get_env(name); }));
+    if (dir.empty()) {
+        return disk_kind::unknown;
+    }
+    struct stat st = {};
+    if (::stat(dir.c_str(), &st) != 0) {
+        return disk_kind::unknown;
+    }
+    const std::string sys_path =
+        "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+    char resolved[PATH_MAX];
+    if (::realpath(sys_path.c_str(), resolved) == nullptr) {
+        return disk_kind::unknown;
+    }
+    std::string device_dir = resolved;
+    // a partition's own directory has a "partition" file (and no "queue" one): go up to the whole disk
+    struct stat part_st = {};
+    if (::stat((device_dir + "/partition").c_str(), &part_st) == 0) {
+        const size_t slash = device_dir.find_last_of('/');
+        if (slash == std::string::npos) {
+            return disk_kind::unknown;
+        }
+        device_dir = device_dir.substr(0, slash);
+    }
+    const std::string rotational = read_sysfs_line(device_dir + "/queue/rotational");
+    const std::string removable  = read_sysfs_line(device_dir + "/removable");
+    return disk_kind_from_sysfs(rotational, removable, device_dir);
+}
+#endif
+
+static const char * disk_kind_name(disk_kind d) {
+    switch (d) {
+        case disk_kind::ssd:       return "ssd";
+        case disk_kind::hdd:       return "hdd";
+        case disk_kind::removable: return "removable";
+        case disk_kind::unknown:   break;
+    }
+    return "unknown";
 }
 
 //
@@ -1375,17 +1610,82 @@ static int relaunch_in_terminal(const std::string & self_exe, const std::vector<
 
 static void log_plan(const char * what, const launch_plan & plan) {
     log_line(std::string("[aidevgen] ") + what + ": " + model_name(plan.model) + " / " + plan.backend + " / -dev " +
-             plan.device + " / threads " + std::to_string(plan.threads) + " / moe cache " +
-             std::to_string(plan.moe_cache_mib) + " MiB; " + plan.reason);
+             plan.device + " / threads " + std::to_string(plan.threads) + " / threads_batch " +
+             (plan.cpu_mask_batch.empty() ? std::string("(none)") : std::to_string(plan.threads_batch) +
+              " mask " + plan.cpu_mask_batch) +
+             " / moe cache " + std::to_string(plan.moe_cache_mib) + " MiB; " + plan.reason);
 }
 
 static void log_hardware(const hw_info & hw) {
     log_line("[aidevgen] RAM bytes " + std::to_string(hw.ram_bytes) + ", logical cores " +
              std::to_string(hw.logical_cores) + ", smt " + (hw.smt ? "yes" : "no"));
+    // tester data for the open question (intel_hybrid_threads.md): every start, hybrid or not
+    log_line("[aidevgen] cores: P " + std::to_string(hw.perf_cores) + ", logical " +
+             std::to_string(hw.logical_cores));
+    log_line("[aidevgen] installed RAM " + std::to_string(hw.installed_ram_bytes) + ", model disk " +
+             disk_kind_name(hw.model_disk));
     for (const auto & g : hw.gpus) {
         log_line("[aidevgen] GPU " + g.dev_name + " (" + g.backend + ") " + g.description + ", VRAM free " +
                  std::to_string(g.vram_free) + " of " + std::to_string(g.vram_total));
     }
+}
+
+//
+// RAM-speed hint: SMBIOS type 17, read by read_raw_smbios() above and parsed by launcher-memory.cpp. the
+// hint always goes to the log; it's shown in the window only the first time this hardware (including the
+// memory state itself) is seen, tracked by a small hardware-change cache file next to aidevgen-log.txt
+//
+
+// the directory a log-style path lives in, so the hardware-cache file can sit next to it even when
+// open_log() fell back to the temp folder (a read-only install folder)
+static std::string dir_of_path(const std::string & path) {
+    const size_t sep = path.find_last_of("/\\");
+    return sep == std::string::npos ? std::string(".") : path.substr(0, sep);
+}
+
+static std::string hwcache_path() {
+    return path_join(dir_of_path(g_log_path), "aidevgen-hwcache.txt");
+}
+
+// unbounded (unlike read_small_file's 256-byte buffer): a fingerprint with several GPUs can run long
+static std::string read_hwcache() {
+    FILE * f = open_for_read(hwcache_path());
+    if (f == nullptr) {
+        return ""; // missing or unreadable: fingerprint_changed() treats this the same as "changed"
+    }
+    std::string out;
+    char        buf[1024];
+    size_t      n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    fclose(f);
+    return out;
+}
+
+static void write_hwcache(const std::string & fingerprint) {
+    FILE * f = open_for_write(hwcache_path());
+    if (f == nullptr) {
+        return; // a failed write must never stop the launcher: the hint just shows again next start
+    }
+    fwrite(fingerprint.data(), 1, fingerprint.size(), f);
+    fclose(f);
+}
+
+static void handle_memory_hint(const hw_info & hw) {
+    const memory_info m = parse_smbios_memory(read_raw_smbios());
+    log_line("[aidevgen] memory: " + memory_summary(m));
+
+    const std::string advice = memory_advice(m);
+    if (!advice.empty()) {
+        log_line("[aidevgen] memory advice: " + advice);
+    }
+
+    const std::string now = hardware_fingerprint(hw, m);
+    if (!advice.empty() && fingerprint_changed(read_hwcache(), now)) {
+        say(advice);
+    }
+    write_hwcache(now); // rewritten after every start, whether or not the advice was shown this time
 }
 
 struct run_result {
@@ -1399,6 +1699,42 @@ static bool is_windows() {
 #else
     return false;
 #endif
+}
+
+// Starts the plan's llama-server on the given port. The chat run (run_server) and --benchmark
+// (run_benchmark) both start the engine only through here, so the benchmark measures exactly the
+// setup a chat runs with: the same environment, the same arguments, the same Ctrl+C handle, and on
+// Windows the same power-throttling opt-out (with its log line). On failure, logs the reason and
+// returns false; the caller shows its own message.
+static bool start_engine(const launch_plan & plan, int port, const std::string & bindir, child_process & srv) {
+    for (const auto & kv : build_env(plan)) {
+        set_env(kv.first, kv.second);
+        log_line("[aidevgen] env " + kv.first + "=" + kv.second);
+    }
+    const std::vector<std::string> args = build_args(plan, port, bindir);
+    log_line("[aidevgen] command line: " + win_cmdline(args));
+
+    std::string err;
+    if (!spawn_child(args, bindir, srv, err)) {
+        log_line("[aidevgen] could not start " + path_join(bindir, server_exe_name()) + ": " + err);
+        return false;
+    }
+#ifdef _WIN32
+    g_server.store(srv.process);
+    // paired with --prio 1 in build_args (ABOVE_NORMAL_PRIORITY_CLASS, common.cpp:488-506): EcoQoS/power
+    // throttling can otherwise still slow the engine down on battery or under thermal pressure
+    {
+        PROCESS_POWER_THROTTLING_STATE pts = {};
+        pts.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask   = 0;
+        const BOOL ok_throttle = SetProcessInformation(srv.process, ProcessPowerThrottling, &pts, sizeof(pts));
+        log_line(std::string("[aidevgen] engine power throttling off: ") + (ok_throttle ? "yes" : "no"));
+    }
+#else
+    g_server_pid.store(srv.pid);
+#endif
+    return true;
 }
 
 static run_result run_server(const launch_plan & plan, const std::string & bindir, bool allow_gpu_retry) {
@@ -1418,26 +1754,12 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
     }
     const std::string url = "http://127.0.0.1:" + std::to_string(port);
 
-    for (const auto & kv : build_env(plan)) {
-        set_env(kv.first, kv.second);
-        log_line("[aidevgen] env " + kv.first + "=" + kv.second);
-    }
-    const std::vector<std::string> args = build_args(plan, port, bindir);
-    log_line("[aidevgen] command line: " + win_cmdline(args));
-
     child_process srv;
-    std::string err;
-    if (!spawn_child(args, bindir, srv, err)) {
-        log_line("[aidevgen] could not start " + server + ": " + err);
+    if (!start_engine(plan, port, bindir, srv)) {
         say(start_failed_message());
         wait_for_enter();
         return { 1, false };
     }
-#ifdef _WIN32
-    g_server.store(srv.process);
-#else
-    g_server_pid.store(srv.pid);
-#endif
     write_port_file(port); // a second copy opens this chat instead of starting another server
 
     shared_notices notices;
@@ -1556,10 +1878,219 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
     return { code == 0 ? 0 : 1, false };
 }
 
+//
+// --benchmark: a warm-up plus three fixed prompts via the server's own OpenAI-compatible endpoint, to
+// put a number on this PC's actual plan (a dev/test tool; not part of the normal consumer launch)
+//
+
+static const int BENCHMARK_REQUEST_TIMEOUT_MS = 180000; // per request (brief), warm-up included
+static const int BENCHMARK_RECV_SLICE_MS      = 2000;   // one recv()/SO_RCVTIMEO slice while it waits
+
+// minimal JSON string escaping: the fixed prompts below need none of this, but a future one might
+static std::string json_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += (char) c;
+                }
+        }
+    }
+    return out;
+}
+
+// one POST /v1/chat/completions; true and the reply's tokens/second (from the response's
+// "timings.predicted_per_second") on a 200 response that carries one; false (speed_out untouched) on
+// any connection failure, non-200 status, or the 180 s deadline
+static bool benchmark_one_request(int port, const std::string & prompt, int max_tokens, double & speed_out) {
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + json_escape(prompt) +
+                              "\"}],\"max_tokens\":" + std::to_string(max_tokens) +
+                              ",\"temperature\":0,\"stream\":false}";
+    const std::string request = "POST /v1/chat/completions HTTP/1.1\r\n"
+                                 "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                                 "Content-Type: application/json\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+
+    socket_t s = tcp_connect(port, 5000);
+    if (s == BAD_SOCKET) {
+        return false;
+    }
+#ifdef _WIN32
+    DWORD rcv_timeout = BENCHMARK_RECV_SLICE_MS;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&rcv_timeout), sizeof(rcv_timeout));
+    const bool sent = send(s, request.data(), (int) request.size(), 0) == (int) request.size();
+#else
+    timeval rcv_timeout = { BENCHMARK_RECV_SLICE_MS / 1000, (BENCHMARK_RECV_SLICE_MS % 1000) * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout));
+    const bool sent = send(s, request.data(), request.size(), MSG_NOSIGNAL) == (ssize_t) request.size();
+#endif
+    if (!sent) {
+        close_socket(s);
+        return false;
+    }
+
+    std::string response;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(BENCHMARK_REQUEST_TIMEOUT_MS);
+    for (;;) {
+        char buf[8192];
+        const int n = (int) recv(s, buf, sizeof(buf), 0);
+        if (n > 0) {
+            response.append(buf, (size_t) n);
+            continue;
+        }
+        if (n == 0) {
+            break; // the server closed the connection ("Connection: close"): the response is complete
+        }
+#ifdef _WIN32
+        const bool timed_out_slice = WSAGetLastError() == WSAETIMEDOUT;
+#else
+        const bool timed_out_slice = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+        if (!timed_out_slice || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+    }
+    close_socket(s);
+
+    const size_t head_end = response.find("\r\n\r\n");
+    if (head_end == std::string::npos || parse_http_status(response.substr(0, head_end)) != 200) {
+        return false;
+    }
+    return parse_predicted_per_second(response.substr(head_end + 4), speed_out);
+}
+
+// runs the plan's own llama-server, same as run_server() but unattended: no browser, no "press Enter"
+// wait, and it stops the server itself once the benchmark is done
+static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std::string & bindir) {
+    const std::string server = path_join(bindir, server_exe_name());
+    if (!file_exists(server)) {
+        log_line("[aidevgen] not found: " + server); // the full path only in the log
+        say(missing_server_message(is_windows()));
+        return 1;
+    }
+    const int port = pick_port(port_is_free);
+    if (port < 0) {
+        say(port_busy_message());
+        return 1;
+    }
+
+    // the same start as the chat run, power-throttling opt-out included
+    child_process srv;
+    if (!start_engine(plan, port, bindir, srv)) {
+        say(start_failed_message());
+        return 1;
+    }
+
+    std::atomic<bool> listening{ false };
+    std::atomic<bool> child_done{ false };
+    std::thread       reader([&]() {
+        std::string pending;
+        std::string chunk;
+        auto        on_line = [&](const std::string & line) {
+            log_line(line);
+            if (classify_line(line) == line_class::listening) {
+                listening.store(true);
+            }
+        };
+        while (read_child(srv, chunk)) {
+            feed_lines(pending, chunk, on_line);
+        }
+        if (!pending.empty()) {
+            on_line(pending);
+        }
+        child_done.store(true);
+    });
+
+    say(std::string("Starting the AI engine for the benchmark") + ELLIPSIS);
+    while (!listening.load() && !child_done.load() && !interrupted()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    std::vector<double> tok_s;
+    if (listening.load()) {
+        say(std::string("Running the benchmark") + ELLIPSIS);
+        double warm_speed = 0;
+        if (!benchmark_one_request(port, "Say hello.", 16, warm_speed)) {
+            log_line("[aidevgen] benchmark warm-up request failed or timed out");
+        }
+        static const char * prompts[] = {
+            "Explain how a refrigerator keeps food cold.",
+            "Write a Python function that checks whether a number is prime, with a short explanation.",
+            "Summarize the main causes of the French Revolution in one paragraph.",
+        };
+        for (const char * prompt : prompts) {
+            double speed = -1;
+            if (!benchmark_one_request(port, prompt, 300, speed)) {
+                speed = -1;
+                log_line(std::string("[aidevgen] benchmark request failed or timed out: ") + prompt);
+            }
+            tok_s.push_back(speed);
+        }
+    } else {
+        log_line("[aidevgen] benchmark: llama-server never reached listening; every run marked failed");
+        tok_s.assign(3, -1.0);
+    }
+
+    kill_child(srv);
+    reader.join();
+
+    long long code = 0;
+    wait_child(srv, -1, code);
+#ifdef _WIN32
+    g_server.store(nullptr);
+#else
+    g_server_pid.store(-1);
+#endif
+    close_child(srv);
+    remove_port_file();
+
+    // The same RAM-speed summary the normal start logs
+    // (handle_memory_hint() above); benchmark_report_text() prints "unknown" if this ever comes back ""
+    const memory_info  bench_mem = parse_smbios_memory(read_raw_smbios());
+    const std::string  report    = benchmark_report_text(hw, plan, tok_s, memory_summary(bench_mem));
+    const size_t      sep    = g_log_path.find_last_of("\\/");
+    const std::string log_dir = sep == std::string::npos ? std::string(".") : g_log_path.substr(0, sep);
+    const std::string report_path = path_join(log_dir, "aidevgen-benchmark.txt");
+    FILE *            f     = open_for_write(report_path);
+    bool              wrote = false;
+    if (f != nullptr) {
+        wrote = fwrite(report.data(), 1, report.size(), f) == report.size();
+        fclose(f);
+    }
+    if (wrote) {
+        say("Benchmark report written to " + report_path);
+    } else {
+        log_line("[aidevgen] could not write the benchmark report: " + report_path);
+        say("Could not write the benchmark report.");
+    }
+
+    bool any_failed = tok_s.empty();
+    for (double v : tok_s) {
+        any_failed = any_failed || v < 0;
+    }
+    return (wrote && !any_failed) ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     bool                     help       = false;
+    bool                     benchmark  = false;
     bool                     bad_option = false; // an unknown option, or a file dropped on aidevgen
     std::string              force;
+    std::string              threads_opt;        // --threads value, as given; "" = not given
+    bool                     threads_given = false;
     std::vector<std::string> args;               // as given, for a re-launch inside a terminal
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1568,11 +2099,20 @@ int main(int argc, char ** argv) {
             help = true;
         } else if (a == "--redetect") {
             // no saved choice this round: every start detects again
+        } else if (a == "--benchmark") {
+            benchmark = true;
         } else if (a == "--force" && i + 1 < argc) {
             force = argv[++i];
             args.push_back(force);
         } else if (a.rfind("--force=", 0) == 0) {
             force = a.substr(8);
+        } else if (a == "--threads" && i + 1 < argc) {
+            threads_opt   = argv[++i];
+            threads_given = true;
+            args.push_back(threads_opt);
+        } else if (a.rfind("--threads=", 0) == 0) {
+            threads_opt   = a.substr(10);
+            threads_given = true;
         } else {
             bad_option = true;
         }
@@ -1609,6 +2149,15 @@ int main(int argc, char ** argv) {
         wait_for_enter();
         return 2;
     }
+    if (threads_given) {
+        launch_plan dummy;
+        std::string error;
+        if (!apply_threads_override(dummy, threads_opt, error)) {
+            say(error);
+            wait_for_enter();
+            return 2;
+        }
+    }
 
 #ifdef _WIN32
     // no "missing DLL" or crash dialogs, for this process or its children: they report through exit codes
@@ -1631,7 +2180,16 @@ int main(int argc, char ** argv) {
     set_console_title();
     open_log(bindir);
     log_line("[aidevgen] folder: " + bindir);
-    log_line("[aidevgen] options: " + std::string(force.empty() ? "(none)" : "--force " + force));
+    {
+        std::string options_text;
+        if (!force.empty()) {
+            options_text += "--force " + force;
+        }
+        if (threads_given) {
+            options_text += std::string(options_text.empty() ? "" : " ") + "--threads " + threads_opt;
+        }
+        log_line("[aidevgen] options: " + (options_text.empty() ? std::string("(none)") : options_text));
+    }
 
     const std::string server = path_join(bindir, server_exe_name());
     const std::string server_impl = path_join(bindir, server_impl_lib_name());
@@ -1651,17 +2209,23 @@ int main(int argc, char ** argv) {
 
     hw_info hw;
     detect_ram_and_cores(hw);
+    hw.model_disk = detect_model_disk(locate_model_drive([](const char * name) { return get_env(name); }));
     // a forced CPU plan needs no GPU; skipping the probe also keeps GPU-less test machines quick
     if (force.empty() || force.rfind("cpu-", 0) != 0) {
         say(checking_text()); // the first probe after unzipping took 26 s on the test PC
         hw.gpus = probe_gpus(server, bindir);
     }
     log_hardware(hw);
+    handle_memory_hint(hw); // RAM-speed hint: logged always, shown in the window once per hardware change
     if (interrupted()) {
         return 130;
     }
 
-    const launch_plan plan = force.empty() ? choose(hw) : force_plan(force, hw);
+    launch_plan plan = force.empty() ? choose(hw) : force_plan(force, hw);
+    if (threads_given) {
+        std::string error; // already validated above; this can't fail
+        apply_threads_override(plan, threads_opt, error);
+    }
     // the one summary line; loading takes a while even when the model is already downloaded
     say(summary_line(hw, plan) + (plan.model != model_kind::none ? std::string(". Starting, please wait") + ELLIPSIS : std::string()));
     log_plan("plan", plan);
@@ -1669,6 +2233,11 @@ int main(int argc, char ** argv) {
         say(plan.reason);
         wait_for_enter();
         return 1;
+    }
+
+    if (benchmark) {
+        // unattended: no browser, no "press Enter" wait, no switching to the processor on a GPU failure
+        return run_benchmark(plan, hw, bindir);
     }
 
     // a forced plan is a test of exactly that plan: no switching

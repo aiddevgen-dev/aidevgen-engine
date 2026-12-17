@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <map>
 #include <set>
 
 // pure logic only: no OS calls in this file, so the unit test builds with nothing but this file
@@ -21,14 +22,28 @@ static const uint64_t CHERRY_MIN_VRAM = 7680 * MiB;
 static const uint64_t CHERRY_MIN_RAM  = 23 * GiB + 512 * MiB; // "24 GB"
 static const uint64_t MANGO_MIN_RAM   = 39 * GiB;             // "40 GB"
 static const uint64_t KIWI_MIN_RAM    = 25 * GiB + 512 * MiB; // "26 GB"
+// low-memory mode: no fractional tolerance (like MANGO_MIN_RAM, not the 0.5 GiB CHERRY/KIWI ones) - a
+// "16 GB" PC reports a little less than 16 GiB, so the cutoff sits a full GiB below the nominal number
+static const uint64_t LOWRAM_MIN_RAM  = 15 * GiB;             // "16 GB"
 static const int      MOE_CACHE_CAP   = 7488; // MiB
+// the engine keeps up to 8 GiB of old prompts in RAM by default (common.h:669); --cache-ram sizes that
+// down from free RAM instead, so a tight PC isn't left thrashing on a model that barely fits (upstream
+// issue #33970: 30 GB RAM, mmap'd experts, 3s -> 364s per request until --cache-ram 0)
+static const int      CACHE_RAM_FLOOR_MIB = 1024;
+static const int      CACHE_RAM_CAP_MIB   = 8192;
 static const int      MIN_THREADS     = 4;
 static const int      PORT_FIRST      = 8080;
 static const int      PORT_LAST       = 8089;
 
-static const char * ARROW    = "\xe2\x86\x92"; // U+2192
-static const char * ELLIPSIS = "\xe2\x80\xa6"; // U+2026
-static const char * EM_DASH  = "\xe2\x80\x94"; // U+2014
+// Same cutoff as LOWRAM_MIN_RAM above, as one constant, so
+// the iGPU-gap wording in refusal_text() appears exactly when cpu_rows() refuses the PC (< LOWRAM_MIN_RAM)
+static const uint64_t REFUSAL_VISIBLE_RAM_MAX   = LOWRAM_MIN_RAM; // below this, visible RAM alone could be the gap
+static const uint64_t REFUSAL_INSTALLED_RAM_MIN = 16 * GiB; // at/above this, a gap this big must be the iGPU
+
+// plain ASCII only in user-facing text (constraints.md): these used to be U+2192/U+2026/U+2014
+static const char * ARROW    = "->";
+static const char * ELLIPSIS = "...";
+static const char * EM_DASH  = "-";
 
 //
 // helpers
@@ -85,8 +100,16 @@ static int physical_cores(const hw_info & hw) {
     return hw.smt ? hw.logical_cores / 2 : hw.logical_cores;
 }
 
-static int pick_threads(const hw_info & hw) {
-    return std::max(MIN_THREADS, physical_cores(hw));
+// reply threads: unchanged (today's rule, P+E physical core count, floored at MIN_THREADS). prompt-
+// reading (batch) threads: the P-core-only mask, only once there are at least 4 of them - the research
+// round found a hard P-core mask a loss for replies on newer hybrid chips (decode stays on every core),
+// but still a win for prompt reading (intel_hybrid_threads.md verdict for decision 1)
+static void pick_threads(launch_plan & p, const hw_info & hw) {
+    p.threads = std::max(MIN_THREADS, physical_cores(hw));
+    if (hw.perf_cores >= 4) {
+        p.threads_batch  = hw.perf_cores;
+        p.cpu_mask_batch = hw.perf_core_mask;
+    }
 }
 
 // min(7488, floor(0.6 * free VRAM in MiB)), exact in integers: floor(free * 3 / 5 / MiB)
@@ -109,22 +132,25 @@ static const hw_info::gpu * best_gpu(const hw_info & hw, const std::string & bac
     return best;
 }
 
-static launch_plan cpu_plan(model_kind m, const hw_info & hw) {
+static launch_plan cpu_plan(model_kind m, const hw_info & hw, bool low_ram = false) {
     launch_plan p;
-    p.model   = m;
-    p.backend = "CPU";
-    p.device  = "none";
-    p.threads = pick_threads(hw);
+    p.model            = m;
+    p.backend          = "CPU";
+    p.device           = "none";
+    pick_threads(p, hw);
+    p.low_ram          = low_ram;
+    p.prompt_cache_mib = cache_ram_mib(m, hw.ram_bytes, low_ram);
     return p;
 }
 
 static launch_plan gpu_plan(const hw_info::gpu & g, const hw_info & hw) {
     launch_plan p;
-    p.model         = model_kind::cherry;
-    p.backend       = g.backend;
-    p.device        = g.dev_name;
-    p.threads       = pick_threads(hw);
-    p.moe_cache_mib = moe_cache_mib(g.vram_free);
+    p.model            = model_kind::cherry;
+    p.backend          = g.backend;
+    p.device           = g.dev_name;
+    pick_threads(p, hw);
+    p.moe_cache_mib    = moe_cache_mib(g.vram_free);
+    p.prompt_cache_mib = cache_ram_mib(model_kind::cherry, hw.ram_bytes, false); // never low-RAM
     return p;
 }
 
@@ -132,7 +158,9 @@ static launch_plan gpu_plan(const hw_info::gpu & g, const hw_info & hw) {
 // decision table
 //
 
-// rows 3-5: Mango, else Kiwi, else none with the CPU not-enough-memory sentence
+// rows 3-6: Mango, else Kiwi, else low-memory Kiwi (15 GiB <= RAM < KIWI_MIN_RAM, whether or not a usable
+// graphics card is present - a GPU alongside too little RAM gets no GPU-specific sentence any more), else
+// none with the not-enough-memory sentence
 static launch_plan cpu_rows(const hw_info & hw) {
     if (hw.ram_bytes >= MANGO_MIN_RAM) {
         launch_plan p = cpu_plan(model_kind::mango, hw);
@@ -144,10 +172,22 @@ static launch_plan cpu_rows(const hw_info & hw) {
         p.reason = "This PC has " + gb_rounded(hw.ram_bytes) + " of RAM, so the AI runs on the processor using the smaller model.";
         return p;
     }
+    if (hw.ram_bytes >= LOWRAM_MIN_RAM) {
+        launch_plan p = cpu_plan(model_kind::kiwi, hw, /* low_ram = */ true);
+        // A spinning/USB disk replaces the generic "slow
+        // replies" sentence with the specific disk warning; launcher-main.cpp fills hw.model_disk before
+        // choose()/cpu_fallback_plan() run, so this is never stale
+        const std::string disk_sentence = disk_warning_sentence(hw.model_disk);
+        p.reason = "This PC has " + gb_rounded(hw.ram_bytes) +
+                   " of RAM, so the AI runs in low-memory mode with the smaller model. " +
+                   (disk_sentence.empty() ? "Replies will be slow." : disk_sentence);
+        return p;
+    }
     launch_plan p;
-    p.threads = pick_threads(hw);
-    p.reason  = "This PC doesn't have enough memory to run this AI model. "
-                "It needs at least 26 GB of RAM; this PC has " + ram_below(hw.ram_bytes, KIWI_MIN_RAM) + ".";
+    pick_threads(p, hw);
+    // refusal_text() adds the iGPU-gap wording when
+    // installed RAM is well above what's visible, else the same plain not-enough-memory sentence as before
+    p.reason = refusal_text(hw.ram_bytes, hw.installed_ram_bytes);
     return p;
 }
 
@@ -163,14 +203,7 @@ launch_plan choose(const hw_info & hw) {
                    " of video memory, so the AI runs on it (" + g->backend + ").";
         return p;
     }
-    launch_plan p = cpu_rows(hw);
-    if (p.model == model_kind::none && g != nullptr) {
-        // a usable graphics card, but not even the RAM it needs alongside
-        p.reason = "This PC doesn't have enough memory to run this AI model. "
-                   "With its graphics card it needs at least 24 GB of RAM; this PC has " +
-                   ram_below(hw.ram_bytes, CHERRY_MIN_RAM) + ".";
-    }
-    return p;
+    return cpu_rows(hw);
 }
 
 launch_plan cpu_fallback_plan(const hw_info & hw) {
@@ -189,12 +222,14 @@ std::string gpu_fallback_text(model_kind cpu_model) {
 }
 
 bool is_force_name(const std::string & which) {
-    return which == "cpu-kiwi" || which == "cpu-mango" || which == "cuda-cherry" || which == "vulkan-cherry";
+    return which == "cpu-kiwi" || which == "cpu-mango" || which == "cpu-lowram" || which == "cuda-cherry" ||
+           which == "vulkan-cherry";
 }
 
 launch_plan force_plan(const std::string & which, const hw_info & hw) {
-    if (which == "cpu-kiwi" || which == "cpu-mango") {
-        launch_plan p = cpu_plan(which == "cpu-kiwi" ? model_kind::kiwi : model_kind::mango, hw);
+    if (which == "cpu-kiwi" || which == "cpu-mango" || which == "cpu-lowram") {
+        const model_kind m = which == "cpu-mango" ? model_kind::mango : model_kind::kiwi;
+        launch_plan p = cpu_plan(m, hw, /* low_ram = */ which == "cpu-lowram");
         p.reason = "Plan forced with --force " + which + ".";
         return p;
     }
@@ -203,7 +238,7 @@ launch_plan force_plan(const std::string & which, const hw_info & hw) {
         const hw_info::gpu * g = best_gpu(hw, backend, 0);
         if (g == nullptr) {
             launch_plan p;
-            p.threads = pick_threads(hw);
+            pick_threads(p, hw);
             p.reason  = "No " + backend + " graphics card was found, so --force " + which +
                         " can't run; start aidevgen without --force to let it choose.";
             return p;
@@ -213,9 +248,9 @@ launch_plan force_plan(const std::string & which, const hw_info & hw) {
         return p;
     }
     launch_plan p;
-    p.threads = pick_threads(hw);
+    pick_threads(p, hw);
     // the value is not echoed: it can be a dragged-in file path
-    p.reason  = "Unknown --force value; use one of cpu-kiwi, cpu-mango, cuda-cherry, vulkan-cherry.";
+    p.reason  = "Unknown --force value; use one of cpu-kiwi, cpu-mango, cpu-lowram, cuda-cherry, vulkan-cherry.";
     return p;
 }
 
@@ -271,26 +306,77 @@ std::string model_name(model_kind m) {
     return "";
 }
 
+uint64_t model_file_bytes(model_kind m) {
+    switch (m) {
+        case model_kind::kiwi:   return 21150000000ull;
+        case model_kind::mango:  return 34100000000ull;
+        case model_kind::cherry: return 31140000000ull;
+        case model_kind::none:   break;
+    }
+    return 0;
+}
+
+int cache_ram_mib(model_kind m, uint64_t ram_bytes, bool low_ram) {
+    if (low_ram) {
+        return 0; // low-memory mode: the model barely fits already, so no prompt cache at all
+    }
+    const int64_t avail = (int64_t) ram_bytes - (int64_t) model_file_bytes(m) - (int64_t) (8 * GiB);
+    if (avail <= 0) {
+        return 0;
+    }
+    const int64_t mib = avail / (int64_t) MiB; // floor: avail > 0, so truncation toward zero is floor
+    if (mib < CACHE_RAM_FLOOR_MIB) {
+        return 0;
+    }
+    if (mib > CACHE_RAM_CAP_MIB) {
+        return CACHE_RAM_CAP_MIB;
+    }
+    return (int) mib;
+}
+
 std::vector<std::string> build_args(const launch_plan & p, int port, const std::string & bindir) {
     if (p.model == model_kind::none) {
         return {};
     }
 
-    // the verified production configs; only -hf, -dev, -t, --moe-cache-mib and --port vary
+    // the verified production configs; only -hf, -dev, -t, --moe-cache-mib, --cache-ram and --port vary.
+    // low_ram keeps -nr (repacked tensors are not mmap-backed) but switches -lm to
+    // mmap and adds --ctx-checkpoints 1; it is the only measured 16 GiB config, so it also drops every
+    // --spec-* flag below (MTP with CPU-resident experts lost 27-50% there, upstream #34485)
     std::vector<std::string> args = {
         join_path(bindir, server_exe_name()),
         "-hf", hf_repo(p.model),
         "-dev", p.device,
         "-ngl", p.model == model_kind::cherry ? "99" : "0",
         "-ot", "per_layer_token_embd.weight=CPU",
-        "-lm", "none",
+        "-lm", p.low_ram ? "mmap" : "none",
         "--lazy-mode", "off",
         "-nr",
         "-c", "8192",
         "-np", "1",
         "--jinja",
         "-t", std::to_string(p.threads),
+#ifdef _WIN32
+        // the engine itself maps this to ABOVE_NORMAL_PRIORITY_CLASS (common.cpp:488-506); paired with
+        // the launcher turning off power throttling for the child process, see launcher-main.cpp
+        "--prio", "1",
+#endif
     };
+
+    if (!p.cpu_mask_batch.empty()) {
+        // prompt reading only, on hybrid CPUs' P-cores; reply threads above are untouched (non-strict
+        // default - no --cpu-strict-batch - so the OS still picks which P-core logical CPU each thread
+        // lands on, see intel_hybrid_threads.md section 0)
+        args.push_back("-tb");
+        args.push_back(std::to_string(p.threads_batch));
+        args.push_back("-Cb");
+        args.push_back(p.cpu_mask_batch);
+    }
+
+    if (p.low_ram) {
+        args.push_back("--ctx-checkpoints");
+        args.push_back("1");
+    }
 
     if (p.model == model_kind::cherry) {
         const std::vector<std::string> gpu = {
@@ -305,7 +391,7 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
             "--spec-draft-n-ubatch", "32",
         };
         args.insert(args.end(), gpu.begin(), gpu.end());
-    } else {
+    } else if (!p.low_ram) {
         const std::vector<std::string> cpu = {
             "--spec-type", "draft-mtp",
             "--spec-draft-n-min", "0",
@@ -317,6 +403,11 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
         };
         args.insert(args.end(), cpu.begin(), cpu.end());
     }
+
+    // the engine keeps up to 8 GiB of old prompts in RAM by default; always set explicitly so a tight PC
+    // never inherits that (prompt_cache_mib is sized from free RAM by cache_ram_mib(), 0 in low_ram)
+    args.push_back("--cache-ram");
+    args.push_back(std::to_string(p.prompt_cache_mib));
 
     const std::vector<std::string> net = {
         "--port", std::to_string(port),
@@ -340,6 +431,10 @@ std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p
     std::vector<std::pair<std::string, std::string>> env;
     for (const char * f : flags) {
         env.emplace_back(f, "1");
+    }
+    if (p.low_ram) {
+        env.emplace_back("AIDEV_RAM_TIER", "auto");
+        env.emplace_back("AIDEV_EXPERT_PREFETCH", "1");
     }
     return env;
 }
@@ -524,6 +619,36 @@ bool sse_download_over(const std::string & sse_line) {
     // the server notifies "status_change" (loading) only after the download step, cached model or not
     return sse_line.rfind("data:", 0) == 0 &&
            (contains(sse_line, "\"status_change\"") || contains(sse_line, "\"download_finished\""));
+}
+
+bool parse_predicted_per_second(const std::string & json_response_body, double & out) {
+    const std::string pat = "\"predicted_per_second\"";
+    const size_t      pos = json_response_body.find(pat);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    size_t i = pos + pat.size();
+    while (i < json_response_body.size() && (json_response_body[i] == ' ' || json_response_body[i] == ':')) {
+        ++i;
+    }
+    const size_t start = i;
+    while (i < json_response_body.size() &&
+           (std::isdigit((unsigned char) json_response_body[i]) || json_response_body[i] == '.' ||
+            json_response_body[i] == '-' || json_response_body[i] == '+' || json_response_body[i] == 'e' ||
+            json_response_body[i] == 'E')) {
+        ++i;
+    }
+    if (i == start) {
+        return false;
+    }
+    const std::string number = json_response_body.substr(start, i - start);
+    char *            end    = nullptr;
+    const double      v      = std::strtod(number.c_str(), &end);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    out = v;
+    return true;
 }
 
 std::string model_download_size(model_kind m) {
@@ -791,6 +916,83 @@ int physical_cores_from_cpuinfo(const std::string & cpuinfo, int logical) {
     return 0;
 }
 
+void detect_perf_cores(const std::vector<cpu_core_class> & cores, int & perf_cores, std::string & perf_core_mask) {
+    perf_cores = 0;
+    perf_core_mask.clear();
+    if (cores.empty()) {
+        return; // topology unknown: nothing to report
+    }
+
+    int  max_class = cores.front().efficiency_class;
+    int  min_class = cores.front().efficiency_class;
+    bool over_64   = false;
+    for (const auto & c : cores) {
+        max_class = std::max(max_class, c.efficiency_class);
+        min_class = std::min(min_class, c.efficiency_class);
+        for (int id : c.logical_cpus) {
+            if (id < 0 || id >= 64) {
+                over_64 = true;
+            }
+        }
+    }
+    if (max_class == min_class) {
+        return; // every core reports the same class: no hybrid split
+    }
+
+    int      count = 0;
+    uint64_t mask  = 0;
+    for (const auto & c : cores) {
+        if (c.efficiency_class != max_class) {
+            continue;
+        }
+        ++count;
+        for (int id : c.logical_cpus) {
+            if (id >= 0 && id < 64) {
+                mask |= (1ull << id);
+            }
+        }
+    }
+    perf_cores = count;
+    if (!over_64) {
+        char buf[20];
+        snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long) mask);
+        perf_core_mask = buf;
+    }
+}
+
+std::vector<cpu_core_class> group_linux_cpus(const std::vector<linux_cpu_info> & cpus) {
+    // (package_id, core_id) -> index into `out`: groups every HT sibling into the one physical core it
+    // belongs to, in first-seen order
+    std::map<std::pair<int, int>, size_t> index;
+    std::vector<cpu_core_class>           out;
+    for (const auto & c : cpus) {
+        const auto key = std::make_pair(c.package_id, c.core_id);
+        const auto it  = index.find(key);
+        if (it == index.end()) {
+            index.emplace(key, out.size());
+            cpu_core_class rec;
+            rec.efficiency_class = c.capacity; // real siblings always agree; the first one wins either way
+            rec.logical_cpus.push_back(c.cpu);
+            out.push_back(rec);
+        } else {
+            out[it->second].logical_cpus.push_back(c.cpu);
+        }
+    }
+    return out;
+}
+
+bool apply_threads_override(launch_plan & p, const std::string & value, std::string & error) {
+    uint64_t n = 0;
+    if (!parse_u64(value, n) || n < 1 || n > 256) {
+        error = "--threads needs a whole number from 1 to 256.";
+        return false;
+    }
+    p.threads = (int) n;
+    p.threads_batch = 0;
+    p.cpu_mask_batch.clear();
+    return true;
+}
+
 //
 // console text
 //
@@ -819,6 +1021,70 @@ std::string summary_line(const hw_info & hw, const launch_plan & p) {
     return s;
 }
 
+// one decimal place, "failed" for a negative value (--benchmark's per-run rows and median)
+static std::string tok_s_text(double v) {
+    if (v < 0) {
+        return "failed";
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.2f tokens per second", v);
+    return buf;
+}
+
+// the median of the non-negative entries (failed runs, < 0, are left out); "no successful runs" when
+// every run failed
+static std::string median_tok_s_text(const std::vector<double> & tok_s) {
+    std::vector<double> good;
+    for (double v : tok_s) {
+        if (v >= 0) {
+            good.push_back(v);
+        }
+    }
+    if (good.empty()) {
+        return "no successful runs";
+    }
+    std::sort(good.begin(), good.end());
+    const size_t n = good.size();
+    const double median = (n % 2 == 1) ? good[n / 2] : (good[n / 2 - 1] + good[n / 2]) / 2.0;
+    return tok_s_text(median);
+}
+
+std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, const std::vector<double> & tok_s,
+                                   const std::string & memory_line) {
+    // the GPU in use, the same way summary_line() picks it
+    const hw_info::gpu * g = nullptr;
+    for (const auto & cand : hw.gpus) {
+        if (p.model == model_kind::cherry) {
+            if (cand.dev_name == p.device) {
+                g = &cand;
+            }
+        } else if (g == nullptr || cand.vram_total > g->vram_total) {
+            g = &cand;
+        }
+    }
+
+    std::string s;
+    s += "aidevgen benchmark report\n";
+    s += "Cores: " + std::to_string(physical_cores(hw)) + " physical, " + std::to_string(hw.perf_cores) +
+         " P-cores\n";
+    s += "RAM: " + gb_rounded(hw.ram_bytes) + "\n";
+    s += "GPU: " + std::string(g != nullptr ? (g->description.empty() ? g->dev_name : g->description) : "none") +
+         "\n";
+    s += "Model: " + model_name(p.model) + "\n";
+    s += "Backend: " + p.backend + "\n";
+    s += "Threads: " + std::to_string(p.threads) + "\n";
+    s += "Batch threads: " + std::to_string(p.threads_batch) + "\n";
+    s += "Cache: " + std::to_string(p.moe_cache_mib) + " MiB\n";
+    s += "Prompt cache: " + std::to_string(p.prompt_cache_mib) + " MiB\n";
+    s += std::string("Low-RAM mode: ") + (p.low_ram ? "yes" : "no") + "\n";
+    s += "Memory: " + (memory_line.empty() ? std::string("unknown") : memory_line) + "\n";
+    for (size_t i = 0; i < tok_s.size(); ++i) {
+        s += "Run " + std::to_string(i + 1) + ": " + tok_s_text(tok_s[i]) + "\n";
+    }
+    s += "Median: " + median_tok_s_text(tok_s) + "\n";
+    return s;
+}
+
 std::string help_text() {
     return
         "aidevgen runs the Qwen4-35B-A3B AI model on this computer and opens a chat page in your browser.\n"
@@ -829,8 +1095,12 @@ std::string help_text() {
         "Options:\n"
         "  --help              show this text and exit\n"
         "  --force <plan>      skip the automatic choice (for testing); <plan> is one of\n"
-        "                      cpu-kiwi, cpu-mango, cuda-cherry, vulkan-cherry\n"
+        "                      cpu-kiwi, cpu-mango, cpu-lowram, cuda-cherry, vulkan-cherry\n"
         "  --redetect          same as no options (the hardware is checked on every start)\n"
+        "  --threads N         use N reply threads instead of the automatic count (a whole number from\n"
+        "                      1 to 256); also turns off the automatic prompt-reading speedup on hybrid\n"
+        "                      Intel processors\n"
+        "  --benchmark         run a few test prompts and write a speed report, then exit (no chat)\n"
         "\n"
         "How aidevgen chooses (first row that fits wins):\n"
         "  1. NVIDIA graphics card (CUDA) with at least 8 GB of video memory, and at least 24 GB of RAM\n"
@@ -839,7 +1109,8 @@ std::string help_text() {
         "     and at least 24 GB of RAM -> Cherry on the graphics card (Vulkan)\n"
         "  3. At least 40 GB of RAM -> Mango on the processor (CPU)\n"
         "  4. At least 26 GB of RAM -> Kiwi on the processor (CPU)\n"
-        "  5. Less than that: aidevgen says what is missing and stops.\n"
+        "  5. At least 16 GB of RAM -> Kiwi on the processor, in low-memory mode\n"
+        "  6. Less than that: aidevgen says what is missing and stops.\n"
         "\n"
         "Models (downloaded on first start, then reused):\n"
         "  Cherry  " + hf_repo(model_kind::cherry) + "  " + model_download_size(model_kind::cherry) +
@@ -901,6 +1172,50 @@ std::string disk_full_message(const model_drive & drive) {
         return std::string("Your home folder's drive, where the AI model is saved,") + what_to_do;
     }
     return std::string("The drive where the AI model is saved") + what_to_do;
+}
+
+disk_kind disk_kind_from_sysfs(const std::string & rotational, const std::string & removable,
+                                const std::string & device_path) {
+    const std::string rot = trim(rotational);
+    if (rot == "1") {
+        return disk_kind::hdd; // a spinning disk is slow even over USB, so this wins outright
+    }
+    if (rot != "0") {
+        return disk_kind::unknown; // missing/unreadable/garbage: fail open
+    }
+    if (contains(device_path, "/usb")) {
+        return disk_kind::removable;
+    }
+    const std::string rem = trim(removable);
+    if (rem == "1") {
+        return disk_kind::removable;
+    }
+    if (rem == "0") {
+        return disk_kind::ssd;
+    }
+    return disk_kind::unknown; // removable missing/unreadable/garbage, and no "/usb" in the path either
+}
+
+std::string disk_warning_sentence(disk_kind d) {
+    if (d == disk_kind::hdd || d == disk_kind::removable) {
+        return "This PC keeps the AI model on a hard disk or USB drive, not a solid-state drive, so each "
+               "reply could take several minutes.";
+    }
+    return ""; // ssd, unknown: fail open, keep today's wording
+}
+
+std::string refusal_text(uint64_t visible_bytes, uint64_t installed_bytes) {
+    if (visible_bytes < REFUSAL_VISIBLE_RAM_MAX && installed_bytes >= REFUSAL_INSTALLED_RAM_MIN) {
+        return "This PC shows " + gb_rounded(visible_bytes) + " of memory to Windows, but " +
+               gb_rounded(installed_bytes) + " is installed. Some of it may be reserved for the built-in "
+               "graphics. If your BIOS has a setting for shared graphics memory (UMA Frame Buffer, DVMT or "
+               "Shared Memory), lowering it leaves more for the AI.";
+    }
+    // ram_below()'s own escape threshold must be the real cutoff this PC failed to
+    // reach (REFUSAL_VISIBLE_RAM_MAX, same constant as LOWRAM_MIN_RAM), not the "16 GB" wording value -
+    // otherwise a PC at e.g. 14.5 GiB rounds to the literal "15 GB" instead of escaping to one decimal
+    return "This PC doesn't have enough memory to run this AI model. It needs at least 16 GB of RAM; this "
+           "PC has " + ram_below(visible_bytes, REFUSAL_VISIBLE_RAM_MAX) + ".";
 }
 
 // why llama-server stopped, from its exit code and E-level lines; the checks run in this order

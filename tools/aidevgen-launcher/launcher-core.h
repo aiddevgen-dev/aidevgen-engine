@@ -7,11 +7,15 @@
 //   else Vulkan GPU of the 8 GB class and a "24 GB" PC    -> Cherry on Vulkan
 //   else a "40 GB" PC                                     -> Mango on CPU
 //   else a "26 GB" PC                                     -> Kiwi on CPU
+//   else a "16 GB" PC                                     -> Kiwi on CPU, low-memory mode
 //   else                                                  -> none, with a plain-English reason
 // "8 GB class" = total VRAM >= 7.5 GiB (an 8 GB card reports about 8191 MiB); the MoE cache is
 // min(7488, floor(0.6 * FREE VRAM in MiB)). an "N GB" PC reports a little less than N GiB of total physical
-// RAM, so the RAM cutoffs carry a tolerance too: 24 GB = 23.5 GiB, 26 GB = 25.5 GiB, 40 GB = 39 GiB (the
-// sentences keep the nominal 24 / 26 / 40 GB)
+// RAM, so the RAM cutoffs carry a tolerance too: 24 GB = 23.5 GiB, 26 GB = 25.5 GiB, 40 GB = 39 GiB, 16 GB =
+// 15 GiB (the sentences keep the nominal 24 / 26 / 40 / 16 GB). low-memory mode (15 GiB <= RAM < the Kiwi
+// cutoff, or --force cpu-lowram) sets --cache-ram 0 and drops the MTP draft model; a usable graphics card
+// alongside too little RAM for it gets no GPU-specific sentence any more - the low-memory row above already
+// covers that whole band, with or without a GPU
 
 #include <cstddef>
 #include <cstdint>
@@ -20,12 +24,27 @@
 #include <utility>
 #include <vector>
 
+// the drive llama-server's -hf cache lives on (see locate_model_drive): what kind of disk it is, so a
+// low-RAM plan can warn that a reply will be extra slow on a spinning disk. "removable" covers USB disks,
+// spinning or not alike, there isn't a separate category for it. unknown fails open: never used to refuse
+enum class disk_kind { unknown, ssd, hdd, removable };
+
 struct hw_info {
     uint64_t ram_bytes      = 0;     // total physical RAM
     int      logical_cores  = 0;
     bool     smt            = false; // true when (some) cores run two hardware threads
     int      physical_cores = 0;     // measured core count (hybrid CPUs: P + E cores); 0 = unknown,
                                      // then logical / 2 with SMT, else logical
+    int      perf_cores     = 0;     // cores in the highest EfficiencyClass, when classes differ across
+                                     // the machine (a hybrid CPU); 0 = no hybrid split found, or unknown
+    std::string perf_core_mask;      // hex ("0x..", same format --cpu-mask/-Cb accept) of those cores'
+                                     // logical CPU ids; "" when perf_cores is 0, or the machine has more
+                                     // than 64 logical CPUs (a single hex value can't address a second
+                                     // Windows processor group)
+
+    uint64_t  installed_ram_bytes = 0;                   // GetPhysicallyInstalledSystemMemory (Windows);
+                                                          // 0 = unknown (always 0 on Linux this release)
+    disk_kind model_disk          = disk_kind::unknown;  // the drive the model cache is on; see disk_kind
 
     struct gpu {
         std::string backend;          // "CUDA" | "Vulkan"
@@ -44,7 +63,11 @@ struct launch_plan {
     std::string backend;            // "CUDA" | "Vulkan" | "CPU" (empty for none)
     std::string device;             // "-dev" value: CUDA0 | Vulkan0 | none
     int         threads       = 4;
+    int         threads_batch = 0;  // prompt-reading (batch) threads on hybrid CPUs; 0 = don't pass -tb/-Cb
+    std::string cpu_mask_batch;     // for -Cb; "" = don't pass -tb/-Cb either (build_args' only gate)
     int         moe_cache_mib = 0;  // GPU plans only
+    bool        low_ram       = false; // CPU plans only: 15 GiB <= RAM < the Kiwi cutoff, or --force cpu-lowram
+    int         prompt_cache_mib = 0;  // --cache-ram value for any plan with a model; see cache_ram_mib()
     std::string reason;             // one plain sentence: why this plan, or why nothing can run
 };
 
@@ -61,8 +84,9 @@ bool        should_retry_on_cpu(long long exit_code, const std::vector<std::stri
 // load (and, via model_download_size(), its separate download size if it isn't cached yet)
 std::string gpu_fallback_text(model_kind cpu_model);
 
-// test-only override: "cpu-kiwi" | "cpu-mango" | "cuda-cherry" | "vulkan-cherry"; keeps the real thread
-// count and the VRAM-derived cache size. returns model none + reason for an unknown name or a missing GPU
+// test-only override: "cpu-kiwi" | "cpu-mango" | "cpu-lowram" | "cuda-cherry" | "vulkan-cherry"; keeps the
+// real thread count and the VRAM-derived cache size. returns model none + reason for an unknown name or a
+// missing GPU
 bool        is_force_name(const std::string & which);
 launch_plan force_plan(const std::string & which, const hw_info & hw);
 
@@ -74,6 +98,13 @@ std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p
 
 std::string hf_repo(model_kind m);
 std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | ""
+// a model's .gguf download size on disk, decimal bytes (the model file plus the shared part); 0 for model none
+uint64_t model_file_bytes(model_kind m);
+// the --cache-ram value (MiB): 0 when low_ram (the engine's prompt cache is skipped entirely - see
+// upstream issue #33970), else floor((ram_bytes - model_file_bytes(m) - 8 GiB) / MiB),
+// below 1024 -> 0, above 8192 -> 8192 (so a big-RAM PC keeps today's behaviour: the cap matches the 8 GiB
+// the engine already keeps by default)
+int cache_ram_mib(model_kind m, uint64_t ram_bytes, bool low_ram);
 std::string server_exe_name();         // "llama-server.exe" on Windows, "llama-server" elsewhere
 // the engine code, next to the server: llama-server.exe is a small stub on Windows that loads it
 std::string server_impl_lib_name();    // "llama-server-impl.dll" on Windows, "libllama-server-impl.so" elsewhere
@@ -103,6 +134,17 @@ bool        parse_download_progress(const std::string & sse_line, uint64_t & don
 std::string download_text(uint64_t done, uint64_t total);
 // true for the events that end the download phase (status change to loading, download finished)
 bool        sse_download_over(const std::string & sse_line);
+
+// the "predicted_per_second" number in a /v1/chat/completions JSON response's "timings" object (a
+// non-streamed response always carries one final "timings" object); false if it isn't there or doesn't
+// parse as a number. used by --benchmark (aidevgen --benchmark)
+bool parse_predicted_per_second(const std::string & json_response_body, double & out);
+
+// --benchmark's report: one line per field, one row per run (tok_s entry < 0 = that run failed), then
+// the median of the runs that didn't fail. memory_line "" prints as "unknown" (memory_summary()
+// fills it in; "" here keeps this function testable on its own)
+std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, const std::vector<double> & tok_s,
+                                   const std::string & memory_line);
 // a model's download size as Hugging Face lists it (decimal GB), e.g. "about 34 GB";
 // "about 21-34 GB" for model none
 std::string model_download_size(model_kind m);
@@ -156,6 +198,52 @@ bool list_devices_complete(const std::vector<std::string> & lines, const std::st
 // logical * "cpu cores" / "siblings"; 0 when neither is present
 int physical_cores_from_cpuinfo(const std::string & cpuinfo, int logical);
 
+// one physical core's hybrid-CPU class and logical CPU ids, for detect_perf_cores() below. built in
+// launcher-main.cpp from GetLogicalProcessorInformationEx(RelationProcessorCore) on Windows (one record
+// per physical core, EfficiencyClass + GroupMask - the only Win32 call this feature needs, kept there so
+// this struct and detect_perf_cores() stay pure and unit-testable), or on Linux via group_linux_cpus()
+// below (one record per physical core there too, siblings grouped by core_id + physical_package_id)
+struct cpu_core_class {
+    int              efficiency_class = 0;
+    std::vector<int> logical_cpus;   // this core's logical CPU ids (both HT siblings, if any); an id of
+                                     // 64 or more is this function's signal for "doesn't fit a single
+                                     // 64-bit --cpu-mask-batch value" (a second Windows processor group,
+                                     // or a real id past 63) - it blanks perf_core_mask for every core,
+                                     // not just this one, same "can't trust it, don't guess" rule as
+                                     // common/aidev-topology.cpp's own Group-0-only check
+};
+
+// hybrid P-core detection, pure (no OS call - see cpu_core_class above for where callers build `cores`):
+// perf_cores = the count of cores in the highest efficiency_class, when classes differ across `cores`
+// (0 = no hybrid split, or `cores` is empty = topology unknown); perf_core_mask = hex ("0x..") of those
+// cores' logical_cpus bits ORed together, "" whenever perf_cores is 0 or any core anywhere in `cores`
+// lists a logical CPU id >= 64
+void detect_perf_cores(const std::vector<cpu_core_class> & cores, int & perf_cores, std::string & perf_core_mask);
+
+// one Linux logical CPU's raw topology, read from /sys/devices/system/cpu/cpu<n>/{cpu_capacity,
+// topology/core_id,topology/physical_package_id} in launcher-main.cpp (the only file I/O this feature
+// needs there); grouped into physical cores by group_linux_cpus() below before detect_perf_cores() sees
+// them, so an HT sibling is never double-counted as its own core
+struct linux_cpu_info {
+    int cpu        = 0; // logical CPU id (0-based, matches the cpuN in the /sys path)
+    int core_id    = 0; // topology/core_id
+    int package_id = 0; // topology/physical_package_id (core_id alone repeats across packages)
+    int capacity   = 0; // cpu_capacity (higher = faster); detect_perf_cores()'s efficiency_class input
+};
+
+// groups `cpus` by (package_id, core_id) into one cpu_core_class record per physical core, each holding
+// every sibling's logical cpu id (so the mask still covers every HT thread) and the group's capacity
+// value (its first member's; real siblings always agree). pure - the /sys reads stay in
+// launcher-main.cpp. an empty `cpus` list (or one grouped from a machine with no topology files) yields
+// an empty result, which detect_perf_cores() already treats as "unknown"
+std::vector<cpu_core_class> group_linux_cpus(const std::vector<linux_cpu_info> & cpus);
+
+// --threads N: overrides the reply-thread count by hand and clears the batch mask (today's hybrid-CPU
+// prompt-reading rule no longer applies once the user picks a count themselves). false + a plain-English
+// error for anything but a whole number from 1 to 256; `value` is never echoed in the error (it can be a
+// dragged-in file path, same reasoning as --force's unknown-value message)
+bool apply_threads_override(launch_plan & p, const std::string & value, std::string & error);
+
 // "Found: NVIDIA GeForce RTX 3060 12 GB, 64 GB RAM, 12 cores -> Cherry on CUDA"
 std::string summary_line(const hw_info & hw, const launch_plan & p);
 
@@ -170,6 +258,29 @@ struct model_drive {
 };
 model_drive locate_model_drive(const std::function<std::string(const char *)> & getenv);
 std::string disk_full_message(const model_drive & drive); // names the drive, never a path
+
+// Linux model-disk classification (fix round 1): the pure part of detect_model_disk()'s non-Windows
+// branch (launcher-main.cpp), so it's testable without a real filesystem. `rotational`/`removable` are
+// the raw contents of /sys/.../queue/rotational and /sys/.../removable for the resolved whole-disk
+// device (a partition's own directory, which has no "queue", is resolved to its parent first);
+// `device_path` is that device directory's realpath(). priority: rotational "1" -> hdd (a spinning
+// drive is slow over USB too, so this wins outright); else a resolved path containing "/usb" or
+// removable "1" -> removable; else removable "0" -> ssd; anything missing/unreadable/garbage -> unknown
+disk_kind disk_kind_from_sysfs(const std::string & rotational, const std::string & removable,
+                                const std::string & device_path);
+
+// the model-disk warning's last sentence, or "" to leave today's wording alone (ssd, and unknown: fail
+// open, never warn/refuse on an unidentified disk). the coordinator appends this to the low-RAM reason
+// (choose()/cpu_rows()) in place of "Replies will be slow." at merge time; this function is standalone
+// and untouched by that wiring
+std::string disk_warning_sentence(disk_kind d);
+
+// the low-memory refusal message: names the iGPU-reserved-memory gap when Windows shows less RAM than is
+// physically installed (visible < 15 GiB and installed >= 16 GB), else today's plain "needs at least
+// 16 GB" wording. `visible_bytes` is the OS-visible RAM (hw_info::ram_bytes); `installed_bytes` is
+// hw_info::installed_ram_bytes (0 = unknown, which always takes the plain branch). standalone: the
+// coordinator wires this into cpu_rows()'s refusal text at merge time
+std::string refusal_text(uint64_t visible_bytes, uint64_t installed_bytes);
 
 // plain-English messages: each is one sentence plus what to do. none of them carries a local path
 // (paths contain the user name); full paths go to the log only

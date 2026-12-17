@@ -1,9 +1,11 @@
-// tests for the pure part of the aidevgen launcher (tools/aidevgen-launcher/launcher-core.cpp)
+// tests for the pure part of the aidevgen launcher (tools/aidevgen-launcher/launcher-core.cpp,
+// tools/aidevgen-launcher/launcher-memory.cpp)
 //
 // standalone build, no CMake tree needed:
-//   clang++ -std=c++17 -I tools/aidevgen-launcher tests/test-aidevgen-launcher.cpp tools/aidevgen-launcher/launcher-core.cpp -o test-launcher
+//   clang++ -std=c++17 -I tools/aidevgen-launcher tests/test-aidevgen-launcher.cpp tools/aidevgen-launcher/launcher-core.cpp tools/aidevgen-launcher/launcher-memory.cpp -o test-launcher
 
 #include "launcher-core.h"
+#include "launcher-memory.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -78,6 +80,23 @@ static hw_info make_hw_phys(uint64_t ram, int logical, int physical, bool smt) {
     return hw;
 }
 
+// also carries the hybrid-CPU P-core fields (as detect_perf_cores() would have filled them)
+static hw_info make_hw_hybrid(uint64_t ram, int logical, int physical, bool smt, int perf_cores,
+                               const std::string & perf_core_mask) {
+    hw_info hw          = make_hw_phys(ram, logical, physical, smt);
+    hw.perf_cores       = perf_cores;
+    hw.perf_core_mask   = perf_core_mask;
+    return hw;
+}
+
+// one physical core's (EfficiencyClass, logical CPU ids) pair, for detect_perf_cores()
+static cpu_core_class core(int efficiency_class, std::vector<int> logical_cpus) {
+    cpu_core_class c;
+    c.efficiency_class = efficiency_class;
+    c.logical_cpus     = std::move(logical_cpus);
+    return c;
+}
+
 static hw_info::gpu make_gpu(const std::string & backend, const std::string & dev, uint64_t free_b, uint64_t total_b) {
     hw_info::gpu g;
     g.backend     = backend;
@@ -146,10 +165,15 @@ static void test_choose_gpu_too_small_falls_to_cpu() {
 }
 
 static void test_choose_gpu_ok_but_ram_low() {
+    // RAM too low for Cherry even with a usable GPU, but inside the low-memory band (15 GiB <= RAM < the
+    // Kiwi cutoff): Kiwi on the CPU, low_ram true - not a refusal, and no GPU-specific sentence any more
     auto p = choose(make_hw(16 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
-    CHECK(p.model == model_kind::none);
-    CHECK(contains(p.reason, "24 GB"));
-    CHECK(contains(p.reason, "16 GB"));
+    CHECK(p.model == model_kind::kiwi);
+    CHECK(p.low_ram);
+    CHECK(p.backend == "CPU");
+    CHECK(p.device == "none");
+    CHECK(!contains(p.reason, "24 GB"));
+    CHECK(!contains(p.reason, "graphics card"));
 }
 
 static void test_choose_vram_8gb_class() {
@@ -178,14 +202,31 @@ static void test_choose_vram_8gb_class() {
 
 static void test_choose_thresholds_exact() {
     // "24/26/40 GB" PCs report a little less than that many GiB of total physical RAM, so the cutoffs carry a
-    // tolerance (like the 7.5 GiB VRAM one): Cherry >= 23.5 GiB, Kiwi >= 25.5 GiB, Mango >= 39 GiB; each inclusive
+    // tolerance (like the 7.5 GiB VRAM one): Cherry >= 23.5 GiB, Kiwi (normal) >= 25.5 GiB, Mango >= 39 GiB;
+    // low-memory Kiwi is the row below that, down to exactly 15 GiB ("16 GB", no fractional tolerance); each
+    // threshold inclusive
     const auto gpu8 = make_gpu("CUDA", "CUDA0", 7 * GiB, 8 * GiB);
     CHECK(choose(make_hw(23 * GiB + 512 * MiB, 8, false, { gpu8 })).model == model_kind::cherry);
-    CHECK(choose(make_hw(23 * GiB + 512 * MiB - 1, 8, false, { gpu8 })).model == model_kind::none);
+    // just below the Cherry cutoff, but still well inside the low-memory band: Kiwi on the CPU, not a
+    // refusal (this is the case the old "with its graphics card it needs at least 24 GB" sentence covered)
+    {
+        const auto p = choose(make_hw(23 * GiB + 512 * MiB - 1, 8, false, { gpu8 }));
+        CHECK(p.model == model_kind::kiwi && p.low_ram);
+    }
     CHECK(choose(make_hw(39 * GiB, 8, false, {})).model == model_kind::mango);
     CHECK(choose(make_hw(39 * GiB - 1, 8, false, {})).model == model_kind::kiwi);
     CHECK(choose(make_hw(25 * GiB + 512 * MiB, 8, false, {})).model == model_kind::kiwi);
-    CHECK(choose(make_hw(25 * GiB + 512 * MiB - 1, 8, false, {})).model == model_kind::none);
+    CHECK(!choose(make_hw(25 * GiB + 512 * MiB, 8, false, {})).low_ram);
+    // just below the normal-Kiwi cutoff: low-memory Kiwi, not a refusal
+    {
+        const auto p = choose(make_hw(25 * GiB + 512 * MiB - 1, 8, false, {}));
+        CHECK(p.model == model_kind::kiwi && p.low_ram);
+    }
+
+    // the low-memory cutoff itself (15 GiB, "16 GB"), both sides
+    CHECK(choose(make_hw(15 * GiB, 8, false, {})).model == model_kind::kiwi);
+    CHECK(choose(make_hw(15 * GiB, 8, false, {})).low_ram);
+    CHECK(choose(make_hw(15 * GiB - 1, 8, false, {})).model == model_kind::none);
 
     // real reports of "24 / 32 / 40 / 64 GB" PCs (total physical RAM slightly under the nominal size)
     CHECK(choose(make_hw(23 * GiB + 800 * MiB, 8, false, { gpu8 })).model == model_kind::cherry); // "24 GB"
@@ -193,11 +234,23 @@ static void test_choose_thresholds_exact() {
     CHECK(choose(make_hw(39 * GiB + 800 * MiB, 8, false, {})).model == model_kind::mango);          // "40 GB"
     CHECK(choose(make_hw(63 * GiB + 800 * MiB, 8, false, {})).model == model_kind::mango);          // "64 GB"
 
-    // the sentences still name the nominal sizes
+    // below the Cherry cutoff but inside the low-memory band, even with a usable graphics card present:
+    // the old GPU-specific sentence is gone - this is the plain low-memory reason, naming the smaller
+    // model, not a refusal
     const auto low_gpu = choose(make_hw(23 * GiB, 8, false, { gpu8 }));
-    CHECK(contains(low_gpu.reason, "at least 24 GB") && contains(low_gpu.reason, "this PC has 23 GB"));
+    CHECK(low_gpu.model == model_kind::kiwi && low_gpu.low_ram);
+    CHECK(contains(low_gpu.reason, "This PC has 23 GB")); // sentence-initial now (it names no GPU any more)
+    CHECK(!contains(low_gpu.reason, "graphics card") && !contains(low_gpu.reason, "24 GB"));
+
+    // below the normal-Kiwi cutoff but inside the low-memory band, with no GPU either: likewise no refusal
     const auto low_cpu = choose(make_hw(25 * GiB, 8, false, {}));
-    CHECK(contains(low_cpu.reason, "at least 26 GB") && contains(low_cpu.reason, "this PC has 25 GB"));
+    CHECK(low_cpu.model == model_kind::kiwi && low_cpu.low_ram);
+    CHECK(contains(low_cpu.reason, "This PC has 25 GB"));
+
+    // truly below the low-memory band: the new refusal names the nominal 16 GB, not 26 GB
+    const auto refused = choose(make_hw(14 * GiB, 8, false, {}));
+    CHECK(refused.model == model_kind::none);
+    CHECK(contains(refused.reason, "at least 16 GB") && contains(refused.reason, "this PC has 14 GB"));
 }
 
 static void test_choose_no_gpu_backend() {
@@ -208,22 +261,35 @@ static void test_choose_no_gpu_backend() {
 
     auto p30 = choose(make_hw(30 * GiB, 24, true, {}));
     CHECK(p30.model == model_kind::kiwi);
+    CHECK(!p30.low_ram);
     CHECK(p30.backend == "CPU");
     CHECK(p30.device == "none");
 
+    // the low-memory band (15 GiB <= RAM < the Kiwi cutoff, "16-26 GB"): still Kiwi, flagged low_ram
     auto p20 = choose(make_hw(20 * GiB, 24, true, {}));
-    CHECK(p20.model == model_kind::none);
-    CHECK(contains(p20.reason, "26 GB"));
-    CHECK(contains(p20.reason, "20 GB"));
-    CHECK(contains(p20.reason, "doesn't have enough memory"));
+    CHECK(p20.model == model_kind::kiwi);
+    CHECK(p20.low_ram);
+    CHECK(p20.backend == "CPU");
+    CHECK(p20.device == "none");
+    CHECK(contains(p20.reason, "low-memory mode"));
+    CHECK(contains(p20.reason, "Replies will be slow."));
+
+    // below that: the new refusal text names 16 GB, not 26 GB
+    auto p12 = choose(make_hw(12 * GiB, 24, true, {}));
+    CHECK(p12.model == model_kind::none);
+    CHECK(contains(p12.reason, "16 GB"));
+    CHECK(contains(p12.reason, "12 GB"));
+    CHECK(contains(p12.reason, "doesn't have enough memory"));
 }
 
 static void test_choose_ram_display_never_contradicts() {
-    // just under the Kiwi cutoff (25.49 GiB): shown as "25 GB", never as "26 GB" next to "needs at least 26 GB"
-    auto p = choose(make_hw(25 * GiB + 500 * MiB, 8, false, {}));
+    // just under the low-memory cutoff (14.5 GiB): shown as "14.5 GB", never as "15 GB" next to "needs at
+    // least 16 GB" - ram_below()'s one-decimal escape, since round-half-up would otherwise show 15 (the
+    // internal cutoff value this PC failed to reach)
+    auto p = choose(make_hw(14 * GiB + 512 * MiB, 8, false, {}));
     CHECK(p.model == model_kind::none);
-    CHECK(contains(p.reason, "this PC has 25 GB"));
-    CHECK(!contains(p.reason, "has 26 GB"));
+    CHECK(contains(p.reason, "this PC has 14.5 GB"));
+    CHECK(!contains(p.reason, "has 15 GB"));
 }
 
 // a GPU plan whose server dies before it listens is retried once on the processor, with the CPU row the
@@ -233,10 +299,15 @@ static void test_cpu_fallback() {
     const auto big = cpu_fallback_plan(make_hw(64 * GiB, 24, true, { gpu }));
     CHECK(big.model == model_kind::mango && big.backend == "CPU" && big.device == "none" && big.threads == 12);
     CHECK(cpu_fallback_plan(make_hw(32 * GiB, 24, true, { gpu })).model == model_kind::kiwi);
-    // enough RAM for Cherry (>= 23.5 GiB) but not for a CPU model: the not-enough-memory sentence (26 GB)
+    // enough RAM for Cherry (>= 23.5 GiB), but this is the CPU-only fallback path: 24 GiB is inside the
+    // low-memory band, so it still runs (Kiwi, flagged low_ram) rather than refusing
     const auto small = cpu_fallback_plan(make_hw(24 * GiB, 8, false, { gpu }));
-    CHECK(small.model == model_kind::none);
-    CHECK(contains(small.reason, "at least 26 GB"));
+    CHECK(small.model == model_kind::kiwi);
+    CHECK(small.low_ram);
+    // truly not enough RAM, even for the CPU fallback: the new 16 GB refusal
+    const auto tiny = cpu_fallback_plan(make_hw(12 * GiB, 8, false, { gpu }));
+    CHECK(tiny.model == model_kind::none);
+    CHECK(contains(tiny.reason, "at least 16 GB"));
 
     CHECK(contains(gpu_fallback_text(model_kind::mango), "The graphics card couldn't run the AI model"));
     CHECK(contains(gpu_fallback_text(model_kind::mango), "switching to the processor"));
@@ -283,6 +354,197 @@ static void test_threads_physical_cores() {
     CHECK(choose(make_hw_phys(48 * GiB, 4, 4, false)).threads == 4);
     CHECK(choose(make_hw_phys(48 * GiB, 2, 2, false)).threads == 4);
     CHECK(force_plan("cpu-kiwi", hybrid).threads == 14);
+}
+
+// detect_perf_cores(): the pure topology parser, fed a synthetic (EfficiencyClass, logical-CPU ids) list
+// instead of the real Win32/sysfs call (which stays in launcher-main.cpp)
+static void test_detect_perf_cores() {
+    int         perf_cores;
+    std::string mask;
+
+    // 8 cores, no E-cores: every core the same class -> no hybrid split
+    {
+        std::vector<cpu_core_class> cores;
+        for (int i = 0; i < 8; ++i) {
+            cores.push_back(core(0, { i }));
+        }
+        detect_perf_cores(cores, perf_cores, mask);
+        CHECK(perf_cores == 0);
+        CHECK(mask.empty());
+    }
+
+    // 16 cores, 2 L3/cache groups (AMD-CCD style), still no E-cores: a cache-domain split must not be
+    // mistaken for a P/E split - only EfficiencyClass matters, and this struct carries no cache info at all
+    {
+        std::vector<cpu_core_class> cores;
+        for (int i = 0; i < 16; ++i) {
+            cores.push_back(core(0, { i }));
+        }
+        detect_perf_cores(cores, perf_cores, mask);
+        CHECK(perf_cores == 0);
+        CHECK(mask.empty());
+    }
+
+    // hybrid_mask_applies_to_batch_only: 6 P-cores (HT, logical ids 0-11) + 8 E-cores (ids 12-19)
+    {
+        std::vector<cpu_core_class> cores;
+        for (int i = 0; i < 6; ++i) {
+            cores.push_back(core(1, { 2 * i, 2 * i + 1 })); // P-core, both HT siblings
+        }
+        for (int i = 0; i < 8; ++i) {
+            cores.push_back(core(0, { 12 + i }));
+        }
+        detect_perf_cores(cores, perf_cores, mask);
+        CHECK(perf_cores == 6);
+        CHECK(mask == "0xfff"); // bits 0-11
+    }
+
+    // two_p_cores_keeps_today: 2 P-cores + 8 E-cores - a valid, nonzero mask, but perf_cores stays below
+    // the >= 4 gate pick_threads() applies (checked in test_threads_hybrid_batch below)
+    {
+        std::vector<cpu_core_class> cores = {
+            core(1, { 0, 1 }), core(1, { 2, 3 }),
+        };
+        for (int i = 0; i < 8; ++i) {
+            cores.push_back(core(0, { 4 + i }));
+        }
+        detect_perf_cores(cores, perf_cores, mask);
+        CHECK(perf_cores == 2);
+        CHECK(mask == "0xf");
+    }
+
+    // topology_unknown_keeps_today: no records at all
+    {
+        detect_perf_cores({}, perf_cores, mask);
+        CHECK(perf_cores == 0);
+        CHECK(mask.empty());
+    }
+
+    // perf_core_mask_empty_above_64_logical_cpus: 40 P-cores (ids 0-39) + 30 E-cores (ids 40-69, past 63)
+    {
+        std::vector<cpu_core_class> cores;
+        for (int i = 0; i < 40; ++i) {
+            cores.push_back(core(1, { i }));
+        }
+        for (int i = 0; i < 30; ++i) {
+            cores.push_back(core(0, { 40 + i }));
+        }
+        detect_perf_cores(cores, perf_cores, mask);
+        CHECK(perf_cores == 40); // the count is still known...
+        CHECK(mask.empty());     // ...but no single 64-bit mask can be trusted for the whole machine
+    }
+}
+
+// group_linux_cpus(): fix round 1 - an HT sibling must collapse into its physical core's one record,
+// never count as a second core (the bug the reviewer caught: 6 P-cores x 2 threads previously produced
+// perf_cores 12, not 6)
+static void test_group_linux_cpus() {
+    std::vector<linux_cpu_info> cpus;
+    // 6 P-cores, 2 threads each: logical ids 0-11, core_id 0-5, one package, capacity 1024
+    for (int c = 0; c < 6; ++c) {
+        for (int t = 0; t < 2; ++t) {
+            linux_cpu_info info;
+            info.cpu        = c * 2 + t;
+            info.core_id    = c;
+            info.package_id = 0;
+            info.capacity   = 1024;
+            cpus.push_back(info);
+        }
+    }
+    // 8 E-cores, 1 thread each: logical ids 12-19, core_id 6-13, same package, capacity 512
+    for (int c = 0; c < 8; ++c) {
+        linux_cpu_info info;
+        info.cpu        = 12 + c;
+        info.core_id    = 6 + c;
+        info.package_id = 0;
+        info.capacity   = 512;
+        cpus.push_back(info);
+    }
+    CHECK(cpus.size() == 20); // 12 P logical ids + 8 E logical ids
+
+    auto records = group_linux_cpus(cpus);
+    CHECK(records.size() == 14); // 6 P-core records + 8 E-core records, siblings merged
+
+    int         perf_cores;
+    std::string mask;
+    detect_perf_cores(records, perf_cores, mask);
+    CHECK(perf_cores == 6);
+    CHECK(mask == "0xfff"); // every P-core sibling id, 0-11, both threads of all 6 P-cores
+
+    // no cpus at all (a missing /sys file upstream never calls this with any data): empty in, empty out,
+    // which detect_perf_cores() already reports as "unknown"
+    CHECK(group_linux_cpus({}).empty());
+}
+
+// pick_threads()'s batch-thread side effect, end to end through choose()/cpu_fallback_plan()/force_plan()
+// and build_args()
+static void test_threads_hybrid_batch() {
+    // 6P(HT)+8E, P-core mask 0xfff: threads unchanged (14, reply threads use the P+E physical count),
+    // threads_batch/cpu_mask_batch filled in because perf_cores (6) >= 4
+    auto hybrid = make_hw_hybrid(48 * GiB, 20, 14, true, 6, "0xfff");
+    auto p      = choose(hybrid);
+    CHECK(p.threads == 14);
+    CHECK(p.threads_batch == 6);
+    CHECK(p.cpu_mask_batch == "0xfff");
+
+    auto args = build_args(p, 8080, "D:/x");
+    CHECK(has_pair(args, "-tb", "6"));
+    CHECK(has_pair(args, "-Cb", "0xfff"));
+    CHECK(!has_token(args, "--cpu-strict-batch")); // non-strict default
+    CHECK(!has_token(args, "-C"));                 // no mask on the decode/reply thread pool
+    CHECK(!has_token(args, "--cpu-strict"));
+
+    CHECK(force_plan("cpu-kiwi", hybrid).threads_batch == 6);
+
+    // two_p_cores_keeps_today: perf_cores (2) is below the >= 4 gate - no mask on either pool, even
+    // though perf_core_mask itself is a valid, nonzero value
+    auto two_p = make_hw_hybrid(48 * GiB, 10, 10, false, 2, "0xf");
+    auto p2    = choose(two_p);
+    CHECK(p2.threads == 10);
+    CHECK(p2.threads_batch == 0);
+    CHECK(p2.cpu_mask_batch.empty());
+    CHECK(!has_token(build_args(p2, 8080, "D:/x"), "-tb"));
+
+    // topology_unknown_keeps_today: defaults (perf_cores 0, mask "") - today's count, no batch mask
+    auto unknown = make_hw(48 * GiB, 8, false, {});
+    auto p3      = choose(unknown);
+    CHECK(p3.threads == 8);
+    CHECK(p3.threads_batch == 0);
+    CHECK(p3.cpu_mask_batch.empty());
+
+    // perf_core_mask_empty_above_64_logical_cpus: perf_cores known (40, so threads_batch gets set) but
+    // the mask stays empty - build_args must not emit a bare -tb without the -Cb that makes it safe
+    auto over64 = make_hw_hybrid(48 * GiB, 70, 70, false, 40, "");
+    auto p4     = choose(over64);
+    CHECK(p4.threads_batch == 40);
+    CHECK(p4.cpu_mask_batch.empty());
+    CHECK(!has_token(build_args(p4, 8080, "D:/x"), "-tb"));
+    CHECK(!has_token(build_args(p4, 8080, "D:/x"), "-Cb"));
+}
+
+static void test_threads_override() {
+    launch_plan p;
+    p.threads        = 14;
+    p.threads_batch  = 6;
+    p.cpu_mask_batch = "0xfff";
+
+    for (const std::string & bad : { std::string("0"), std::string("abc"), std::string("9999"),
+                                      std::string("C:\\x.gguf") }) {
+        std::string error;
+        CHECK(!apply_threads_override(p, bad, error));
+        CHECK(error == "--threads needs a whole number from 1 to 256.");
+        CHECK(!contains(error, bad)); // the value is never echoed
+        // a rejected value leaves the plan untouched
+        CHECK(p.threads == 14);
+        CHECK(p.threads_batch == 6);
+        CHECK(p.cpu_mask_batch == "0xfff");
+    }
+
+    std::string ok_error;
+    CHECK(apply_threads_override(p, "10", ok_error));
+    CHECK(p.threads == 10);
+    CHECK(p.threads_batch == 0);
+    CHECK(p.cpu_mask_batch.empty());
 }
 
 static void test_physical_cores_from_cpuinfo() {
@@ -353,7 +615,13 @@ static void test_build_args_cpu_mango() {
     CHECK(!has_token(args, "-cmoe"));
     CHECK(!has_token(args, "-fa"));
     CHECK(!has_token(args, "--moe-cache-mib"));
-    CHECK(args.size() == 37); // exe + 34 tokens of the verified CPU config + --cors-origins localhost
+    // the prompt cache is always set explicitly; 48 GiB RAM - Mango's file - 8 GiB headroom, capped at 8192
+    CHECK(has_pair(args, "--cache-ram", "8192"));
+#ifdef _WIN32
+    CHECK(args.size() == 41); // exe + 34 CPU tokens + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+#else
+    CHECK(args.size() == 39); // exe + 34 tokens of the verified CPU config + --cache-ram N + --cors-origins localhost
+#endif
 }
 
 static void test_build_args_cpu_kiwi() {
@@ -364,6 +632,7 @@ static void test_build_args_cpu_kiwi() {
     CHECK(has_pair(args, "-t", "8"));
     CHECK(has_pair(args, "--port", "8083"));
     CHECK(has_pair(args, "--spec-draft-vocab", "draft_vocab_65536.txt"));
+    CHECK(has_pair(args, "--cache-ram", "2357")); // cache_ram_mib(kiwi, 30 GiB, false)
 }
 
 static void test_build_args_cuda_cherry() {
@@ -395,7 +664,13 @@ static void test_build_args_cuda_cherry() {
     // CPU-only drafter flags must not leak into the GPU plan
     CHECK(!has_token(args, "--spec-draft-vocab"));
     CHECK(!has_token(args, "--spec-draft-n-min"));
-    CHECK(args.size() == 44); // exe + 41 tokens of the verified GPU config + --cors-origins localhost
+    // 64 GiB RAM - Cherry's file - 8 GiB headroom is well past the cap
+    CHECK(has_pair(args, "--cache-ram", "8192"));
+#ifdef _WIN32
+    CHECK(args.size() == 48); // exe + 41 GPU tokens + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+#else
+    CHECK(args.size() == 46); // exe + 41 tokens of the verified GPU config + --cache-ram N + --cors-origins localhost
+#endif
 }
 
 static void test_build_args_vulkan_cherry() {
@@ -404,6 +679,8 @@ static void test_build_args_vulkan_cherry() {
     CHECK(has_pair(args, "-dev", "Vulkan0"));
     CHECK(has_pair(args, "-t", "8"));
     CHECK(has_pair(args, "--moe-cache-mib", "6758"));
+    // 32 GiB RAM is barely enough for Cherry's own eligibility; nothing is left over for the prompt cache
+    CHECK(has_pair(args, "--cache-ram", "0"));
 }
 
 static void test_build_args_none_is_empty() {
@@ -423,6 +700,21 @@ static void test_build_args_quotes_paths() {
     for (size_t i = 1; i < args.size(); ++i) {
         CHECK(!contains(args[i], bindir));
     }
+}
+
+// the engine itself sets ABOVE_NORMAL_PRIORITY_CLASS for --prio 1 (common.cpp:488-506); only meaningful
+// on Windows, where the launcher also turns off power throttling for the child (see launcher-main.cpp)
+static void test_build_args_has_prio_on_windows_only() {
+    auto cpu_args = build_args(choose(make_hw(48 * GiB, 24, true, {})), 8080, "D:/x");
+    auto gpu_args = build_args(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })),
+                                8080, "D:/x");
+#ifdef _WIN32
+    CHECK(has_pair(cpu_args, "--prio", "1"));
+    CHECK(has_pair(gpu_args, "--prio", "1"));
+#else
+    CHECK(!has_token(cpu_args, "--prio"));
+    CHECK(!has_token(gpu_args, "--prio"));
+#endif
 }
 
 static void test_win_cmdline() {
@@ -537,7 +829,7 @@ static void test_classify_line() {
     CHECK(classify_line("0.00.111.913 E srv  server_run: failed to fetch model metadata: HTTPLIB failed: Could not establish connection") == line_class::error);
     // a warning that happens to say "failed" is not shown to the user (this one is printed on every GPU start)
     CHECK(classify_line("0.00.090.978 W srv  server_setup: something failed, falling back") == line_class::noise);
-    CHECK(classify_line("0.35.027.447 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort") == line_class::noise);
+    CHECK(classify_line("0.35.027.447 W common_fit_params: could not shrink the settings to fit free memory (n_gpu_layers already set by user to 99, abort); continuing with the settings as given") == line_class::noise);
 
     CHECK(classify_line("0.36.087.237 I slot print_timing: id  0 | task 0 |       total time =    1574.66 ms /    32 tokens") == line_class::noise);
     CHECK(classify_line("0.30.828.465 I srv  load_model: initializing, n_slots = 1, n_ctx_slot = 8192") == line_class::noise);
@@ -613,7 +905,7 @@ static void test_download_progress() {
     CHECK(contains(getting_ready_text(model_kind::cherry), "(about 31 GB)"));
     CHECK(contains(getting_ready_text(model_kind::mango), "(about 34 GB)"));
     CHECK(contains(getting_ready_text(model_kind::none), "(about 21-34 GB)"));
-    CHECK(loading_text() == "Loading the AI model into memory\xe2\x80\xa6 (this can take a minute or two)");
+    CHECK(loading_text() == "Loading the AI model into memory... (this can take a minute or two)");
     CHECK(model_download_size(model_kind::kiwi) == "about 21 GB");
     CHECK(model_download_size(model_kind::cherry) == "about 31 GB");
     CHECK(model_download_size(model_kind::mango) == "about 34 GB");
@@ -786,15 +1078,16 @@ static void test_summary_line() {
     CHECK(contains(s_cpu, "16 cores"));
     CHECK(contains(s_cpu, "Mango on CPU"));
 
-    auto hw_low = make_hw(16 * GiB, 8, true, {});
+    // below the low-memory cutoff too: still no model chosen
+    auto hw_low = make_hw(8 * GiB, 8, true, {});
     auto s_low  = summary_line(hw_low, choose(hw_low));
-    CHECK(contains(s_low, "16 GB RAM"));
+    CHECK(contains(s_low, "8 GB RAM"));
     CHECK(!contains(s_low, " on "));
 }
 
 static void test_force_override() {
-    // RAM too low for the automatic choice: --force still runs the named plan
-    auto hw = make_hw(16 * GiB, 24, true, {
+    // RAM too low for the automatic choice (below the low-memory band too): --force still runs the named plan
+    auto hw = make_hw(12 * GiB, 24, true, {
         make_gpu("CUDA",   "CUDA0",   11 * GiB, 12 * GiB),
         make_gpu("Vulkan", "Vulkan0", 10 * GiB, 12 * GiB),
     });
@@ -837,16 +1130,164 @@ static void test_force_override() {
     CHECK(bogus.model == model_kind::none);
     CHECK(contains(bogus.reason, "--force"));
     CHECK(!is_force_name("gpu-banana"));
-    CHECK(is_force_name("cpu-kiwi") && is_force_name("cpu-mango") && is_force_name("cuda-cherry") && is_force_name("vulkan-cherry"));
+    CHECK(is_force_name("cpu-kiwi") && is_force_name("cpu-mango") && is_force_name("cpu-lowram") &&
+          is_force_name("cuda-cherry") && is_force_name("vulkan-cherry"));
+
+    // --force cpu-lowram: always low-RAM Kiwi, even on a PC with plenty of RAM
+    auto lowram = force_plan("cpu-lowram", make_hw(64 * GiB, 24, true, {}));
+    CHECK(lowram.model == model_kind::kiwi);
+    CHECK(lowram.low_ram);
+    CHECK(lowram.backend == "CPU");
+    CHECK(lowram.device == "none");
+    CHECK(lowram.threads == 12);
+    CHECK(lowram.prompt_cache_mib == 0);
+    CHECK(has_pair(build_args(lowram, 8080, "D:/x"), "--cache-ram", "0"));
+}
+
+// Low-memory mode for 16-26 GB PCs (15 GiB <= RAM < the Kiwi cutoff, with no usable GPU plan)
+static void test_low_ram_mode() {
+    // 16/20/24 GiB, no GPU: low-memory Kiwi
+    for (uint64_t ram : { 16 * GiB, 20 * GiB, 24 * GiB }) {
+        auto p = choose(make_hw(ram, 8, false, {}));
+        CHECK(p.model == model_kind::kiwi);
+        CHECK(p.low_ram);
+        CHECK(p.backend == "CPU");
+        CHECK(p.device == "none");
+        CHECK(contains(p.reason, "low-memory mode"));
+        CHECK(contains(p.reason, "Replies will be slow."));
+    }
+
+    // the tester PC's real measured RAM (a little under 16 GiB)
+    auto tester = choose(make_hw((uint64_t) (15.88 * (double) GiB), 8, false, {}));
+    CHECK(tester.model == model_kind::kiwi);
+    CHECK(tester.low_ram);
+
+    // below the band: the new 16 GB refusal, with or without a usable graphics card
+    auto refuse = choose(make_hw(12 * GiB, 8, false, {}));
+    CHECK(refuse.model == model_kind::none);
+    CHECK(contains(refuse.reason, "It needs at least 16 GB of RAM"));
+
+    auto refuse_gpu = choose(make_hw(12 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
+    CHECK(refuse_gpu.model == model_kind::none);
+    CHECK(contains(refuse_gpu.reason, "It needs at least 16 GB of RAM"));
+    CHECK(!contains(refuse_gpu.reason, "graphics card"));
+    CHECK(!contains(refuse_gpu.reason, "24 GB"));
+
+    // a usable GPU (8 GB class), but not enough RAM for Cherry alongside it: low-memory Kiwi on the CPU
+    auto gpu_low_ram = choose(make_hw(20 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 8 * GiB) }));
+    CHECK(gpu_low_ram.model == model_kind::kiwi);
+    CHECK(gpu_low_ram.low_ram);
+    CHECK(gpu_low_ram.backend == "CPU");
+    CHECK(gpu_low_ram.device == "none");
+
+    // 26 GiB: normal Kiwi, unchanged
+    auto normal = choose(make_hw(26 * GiB, 8, false, {}));
+    CHECK(normal.model == model_kind::kiwi);
+    CHECK(!normal.low_ram);
+}
+
+static void test_cache_ram_mib() {
+    CHECK(model_file_bytes(model_kind::kiwi)   == 21150000000ull);
+    CHECK(model_file_bytes(model_kind::mango)  == 34100000000ull);
+    CHECK(model_file_bytes(model_kind::cherry) == 31140000000ull);
+    CHECK(model_file_bytes(model_kind::none)   == 0);
+
+    // cache_ram_rule: sized from free RAM, floor((ram - model_file_bytes - 8 GiB) / MiB), below 1024 -> 0,
+    // above 8192 -> 8192 (so a big-RAM PC keeps today's behaviour: the engine's own 8 GiB default)
+    CHECK(cache_ram_mib(model_kind::mango, 64 * GiB, false) == 8192);
+    CHECK(cache_ram_mib(model_kind::mango, 40 * GiB, false) == 0);
+    CHECK(cache_ram_mib(model_kind::kiwi,  26 * GiB, false) == 0);
+    CHECK(cache_ram_mib(model_kind::kiwi,  32 * GiB, false) == 4405);
+    CHECK(cache_ram_mib(model_kind::cherry, 24 * GiB, false) == 0);
+    CHECK(cache_ram_mib(model_kind::cherry, 64 * GiB, false) == 8192);
+
+    // any plan in low-RAM mode: always 0, whatever the model or the RAM
+    CHECK(cache_ram_mib(model_kind::kiwi,   64 * GiB, true) == 0);
+    CHECK(cache_ram_mib(model_kind::mango,  64 * GiB, true) == 0);
+    CHECK(cache_ram_mib(model_kind::cherry, 64 * GiB, true) == 0);
+}
+
+// build_args_always_sets_cache_ram: every plan's args contain --cache-ram <cache_ram_mib(...)>
+static void test_build_args_always_sets_cache_ram() {
+    auto p_mango = choose(make_hw(48 * GiB, 24, true, {}));
+    CHECK(has_pair(build_args(p_mango, 8080, "D:/x"), "--cache-ram", std::to_string(p_mango.prompt_cache_mib)));
+
+    auto p_kiwi = choose(make_hw(30 * GiB, 8, false, {}));
+    CHECK(has_pair(build_args(p_kiwi, 8080, "D:/x"), "--cache-ram", std::to_string(p_kiwi.prompt_cache_mib)));
+
+    auto p_low = choose(make_hw(20 * GiB, 8, false, {}));
+    CHECK(p_low.low_ram);
+    CHECK(has_pair(build_args(p_low, 8080, "D:/x"), "--cache-ram", "0"));
+
+    auto p_cherry = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
+    CHECK(has_pair(build_args(p_cherry, 8080, "D:/x"), "--cache-ram", std::to_string(p_cherry.prompt_cache_mib)));
+
+    auto p_forced = force_plan("cpu-lowram", make_hw(64 * GiB, 24, true, {}));
+    CHECK(has_pair(build_args(p_forced, 8080, "D:/x"), "--cache-ram", "0"));
+
+    // model none never gets any args, so no --cache-ram token to check either
+    CHECK(build_args(choose(make_hw(8 * GiB, 4, false, {})), 8080, "D:/x").empty());
+}
+
+// low_ram_args: as the CPU plan but -lm mmap --lazy-mode off -nr --ctx-checkpoints 1 --cache-ram 0, no --spec-*
+static void test_build_args_low_ram() {
+    auto p = choose(make_hw(20 * GiB, 8, false, {}));
+    CHECK(p.model == model_kind::kiwi);
+    CHECK(p.low_ram);
+    auto args = build_args(p, 8080, "D:/x");
+    CHECK(has_pair(args, "-lm", "mmap"));
+    CHECK(has_pair(args, "--lazy-mode", "off"));
+    CHECK(has_token(args, "-nr")); // repacked tensors are not mmap-backed
+    CHECK(has_pair(args, "--ctx-checkpoints", "1"));
+    CHECK(has_pair(args, "--cache-ram", "0"));
+    // no --spec-* flags at all (MTP with CPU-resident experts lost 27-50%, upstream #34485)
+    CHECK(!has_token(args, "--spec-type"));
+    CHECK(!has_token(args, "--spec-draft-n-min"));
+    CHECK(!has_token(args, "--spec-draft-n-max"));
+    CHECK(!has_token(args, "--spec-draft-p-min"));
+    CHECK(!has_token(args, "--spec-draft-vocab"));
+    CHECK(!has_token(args, "--spec-draft-n-ubatch"));
+    // GPU-only flags still never leak in
+    CHECK(!has_token(args, "-cmoe"));
+    CHECK(!has_token(args, "-fa"));
+    // the rest of the CPU plan is unchanged
+    CHECK(has_pair(args, "-hf", "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF"));
+    CHECK(has_pair(args, "-ngl", "0"));
+    CHECK(has_pair(args, "-ot", "per_layer_token_embd.weight=CPU"));
+    CHECK(has_pair(args, "-c", "8192"));
+    CHECK(has_pair(args, "-np", "1"));
+    CHECK(has_token(args, "--jinja"));
+
+    // env: the 10 CPU flags plus the two low-RAM-only ones
+    auto env = build_env(p);
+    CHECK(env.size() == 12);
+    bool tier = false, prefetch = false;
+    for (const auto & kv : env) {
+        if (kv.first == "AIDEV_RAM_TIER" && kv.second == "auto") {
+            tier = true;
+        }
+        if (kv.first == "AIDEV_EXPERT_PREFETCH" && kv.second == "1") {
+            prefetch = true;
+        }
+    }
+    CHECK(tier && prefetch);
+
+    // a non-low-RAM CPU plan never gets the two extra vars
+    CHECK(build_env(choose(make_hw(30 * GiB, 8, false, {}))).size() == 10);
 }
 
 static void test_help_text() {
     auto h = help_text();
     CHECK(contains(h, "--help"));
     CHECK(contains(h, "--force"));
-    CHECK(contains(h, "cpu-kiwi") && contains(h, "cpu-mango") && contains(h, "cuda-cherry") && contains(h, "vulkan-cherry"));
+    CHECK(contains(h, "--threads"));
+    CHECK(contains(h, "--benchmark"));
+    CHECK(contains(h, "cpu-lowram"));
+    CHECK(contains(h, "cpu-kiwi") && contains(h, "cpu-mango") && contains(h, "cpu-lowram") &&
+          contains(h, "cuda-cherry") && contains(h, "vulkan-cherry"));
     CHECK(contains(h, "Cherry") && contains(h, "Mango") && contains(h, "Kiwi"));
-    CHECK(contains(h, "8 GB") && contains(h, "24 GB") && contains(h, "40 GB") && contains(h, "26 GB"));
+    CHECK(contains(h, "8 GB") && contains(h, "24 GB") && contains(h, "40 GB") && contains(h, "26 GB") && contains(h, "16 GB"));
+    CHECK(contains(h, "low-memory mode"));
     CHECK(contains(h, hf_repo(model_kind::mango)) && contains(h, hf_repo(model_kind::kiwi)) && contains(h, hf_repo(model_kind::cherry)));
     CHECK(contains(h, "aidevgen-log.txt"));
     // the download size of each model, and no stale size
@@ -926,7 +1367,7 @@ static void test_exit_message() {
     CHECK(contains(port_busy_message(), "8080"));
     CHECK(contains(port_busy_message(), "8089"));
     // run from inside Explorer's zip view, aidevgen.exe is extracted alone: say to extract the zip first
-    CHECK(missing_server_message(true) == "This folder is incomplete. Right-click the downloaded zip \xe2\x86\x92 Extract All, "
+    CHECK(missing_server_message(true) == "This folder is incomplete. Right-click the downloaded zip -> Extract All, "
                                           "then open aidevgen in the extracted folder.");
     CHECK(missing_server_message(false) == "This folder is incomplete. Extract the whole downloaded archive, "
                                            "then open aidevgen in the extracted folder.");
@@ -1126,7 +1567,7 @@ static void test_second_launch() {
     CHECK(parse_http_status("garbage") == -1);
     CHECK(parse_http_status("") == -1);
 
-    CHECK(already_running_opening_text() == "aidevgen is already running \xe2\x80\x94 opening the chat again.");
+    CHECK(already_running_opening_text() == "aidevgen is already running - opening the chat again.");
 }
 
 // the build identity's third line: the engine DLL/so next to llama-server, same naming contract as
@@ -1197,6 +1638,417 @@ static void test_no_paths_in_console_text() {
     }
 }
 
+//
+// SMBIOS byte fixtures (hand-built type 1 + type 17 structures, plus the end marker) for launcher-memory.cpp
+//
+
+static void put_u16(std::vector<uint8_t> & body, size_t off, uint16_t v) {
+    body[off] = (uint8_t) (v & 0xFF);
+    body[off + 1] = (uint8_t) (v >> 8);
+}
+
+// one SMBIOS structure: 4-byte header (type, length, handle) + `body` + the string-set (NUL-terminated
+// strings, 1-indexed, followed by one extra NUL; no strings at all is just the double-NUL)
+static void append_structure(std::vector<uint8_t> & raw, uint8_t type, const std::vector<uint8_t> & body,
+                              const std::vector<std::string> & strings) {
+    raw.push_back(type);
+    raw.push_back((uint8_t) (body.size() + 4));
+    raw.push_back(0);
+    raw.push_back(0); // handle, unused by our parser
+    raw.insert(raw.end(), body.begin(), body.end());
+    for (const auto & s : strings) {
+        raw.insert(raw.end(), s.begin(), s.end());
+        raw.push_back(0);
+    }
+    raw.push_back(0); // the extra terminator (the only byte when `strings` is empty)
+}
+
+static void append_end_marker(std::vector<uint8_t> & raw) {
+    append_structure(raw, 127, {}, {});
+}
+
+// SMBIOS type 1 (System Information): Manufacturer (offset 0x04) and Product Name (offset 0x05), the two
+// fields smbios_is_virtual_machine looks at
+static std::vector<uint8_t> make_type1(const std::string & manufacturer, const std::string & product) {
+    std::vector<uint8_t> raw;
+    append_structure(raw, 1, { 1, 2, 0, 0 }, { manufacturer, product });
+    return raw;
+}
+
+// SMBIOS type 17 (Memory Device), SMBIOS 2.3+ layout through Configured Memory Speed (offset 0x20,
+// structure length 0x22): Size at 0x0C (0 = no module installed, counted in `slots` only), Speed at 0x15,
+// Configured Memory Speed at 0x20. `size_nonzero` only ever needs to be zero or non-zero - memory_info
+// never reports a module's actual capacity
+static std::vector<uint8_t> make_type17(int size_nonzero, int speed_mts, int configured_mts) {
+    std::vector<uint8_t> body(0x1E, 0); // body offsets correspond to structure offsets 0x04..0x21
+    put_u16(body, 0x0C - 4, (uint16_t) size_nonzero);
+    put_u16(body, 0x15 - 4, (uint16_t) speed_mts);
+    put_u16(body, 0x20 - 4, (uint16_t) configured_mts);
+    std::vector<uint8_t> raw;
+    append_structure(raw, 17, body, {});
+    return raw;
+}
+
+static std::vector<uint8_t> make_table(const std::vector<uint8_t> & type1,
+                                        const std::vector<std::vector<uint8_t>> & type17s) {
+    std::vector<uint8_t> raw = type1;
+    for (const auto & t : type17s) {
+        raw.insert(raw.end(), t.begin(), t.end());
+    }
+    append_end_marker(raw);
+    return raw;
+}
+
+static const std::vector<uint8_t> NORMAL_PC = make_type1("ASUSTeK COMPUTER INC.", "ROG STRIX B550-F GAMING");
+
+static void test_smbios_is_virtual_machine() {
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("VMware, Inc.", "VMware Virtual Platform"), {})));
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("innotek GmbH", "VirtualBox"), {})));
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("QEMU", "Standard PC (i440FX + PIIX, 1996)"), {})));
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("Xen", "HVM domU"), {})));
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("Parallels Software International Inc.", "Parallels Virtual Platform"), {})));
+    CHECK(smbios_is_virtual_machine(make_table(make_type1("Microsoft Corporation", "Virtual Machine"), {}))); // Hyper-V
+    // manufacturer "Microsoft Corporation" alone is a Surface laptop, not a VM
+    CHECK(!smbios_is_virtual_machine(make_table(make_type1("Microsoft Corporation", "Surface Laptop 5"), {})));
+    CHECK(!smbios_is_virtual_machine(make_table(NORMAL_PC, {})));
+    CHECK(!smbios_is_virtual_machine({})); // empty table: no type 1 structure found
+}
+
+// "our PC" from the research plan: 2 x 32 GB, 3200/3200, 4 slots (2 populated, 2 empty)
+static void test_smbios_our_pc_known_no_advice() {
+    const auto raw = make_table(NORMAL_PC, {
+        make_type17(0x8000, 3200, 3200),
+        make_type17(0x8000, 3200, 3200),
+        make_type17(0, 0, 0),
+        make_type17(0, 0, 0),
+    });
+    const memory_info m = parse_smbios_memory(raw);
+    CHECK(m.known);
+    CHECK(m.dimms_populated == 2);
+    CHECK(m.slots == 4);
+    CHECK(m.rated_mts == 3200);
+    CHECK(m.running_mts == 3200);
+    CHECK(memory_advice(m).empty());
+}
+
+// 2 sticks rated 3200, running 2133 (XMP/EXPO off, or at least a platform ceiling below 3200)
+static void test_smbios_slow_speed_advice() {
+    const auto raw = make_table(NORMAL_PC, { make_type17(0x8000, 3200, 2133), make_type17(0x8000, 3200, 2133) });
+    const memory_info m      = parse_smbios_memory(raw);
+    const std::string advice = memory_advice(m);
+    CHECK(m.known);
+    CHECK(contains(advice, "XMP"));
+    CHECK(contains(advice, "EXPO"));
+    CHECK(contains(advice, "If your CPU and motherboard"));
+    CHECK(!contains(advice, "second stick")); // both slots populated: no single-stick advice too
+}
+
+// 1 of 2 slots populated, running at its own rated speed (no slowdown to report)
+static void test_smbios_single_stick_advice() {
+    const auto raw = make_table(NORMAL_PC, { make_type17(0x8000, 3200, 3200), make_type17(0, 0, 0) });
+    const memory_info m      = parse_smbios_memory(raw);
+    const std::string advice = memory_advice(m);
+    CHECK(m.known);
+    CHECK(m.dimms_populated == 1);
+    CHECK(m.slots == 2);
+    CHECK(contains(advice, "second stick"));
+    CHECK(!contains(advice, "XMP"));
+}
+
+static void test_smbios_unknown_cases() {
+    // empty table
+    CHECK(!parse_smbios_memory({}).known);
+    CHECK(memory_advice(parse_smbios_memory({})).empty());
+
+    // truncated table: a type 17 header claims a length (0x22) longer than the bytes actually present
+    std::vector<uint8_t> truncated = { 17, 0x22, 0, 0, 0, 0, 0, 0 }; // header + a few body bytes, then nothing
+    CHECK(!parse_smbios_memory(truncated).known);
+    CHECK(memory_advice(parse_smbios_memory(truncated)).empty());
+
+    // all speeds 0 (SMBIOS's own "unknown" sentinel, not a real 0 MT/s)
+    const auto raw = make_table(NORMAL_PC, { make_type17(0x8000, 0, 0), make_type17(0x8000, 0, 0) });
+    const memory_info m = parse_smbios_memory(raw);
+    CHECK(!m.known);
+    CHECK(memory_advice(m).empty());
+}
+
+static void test_smbios_rejects_implausible_speed() {
+    const auto low  = make_table(NORMAL_PC, { make_type17(0x8000, 266, 266) });
+    const auto high = make_table(NORMAL_PC, { make_type17(0x8000, 50000, 50000) });
+    CHECK(!parse_smbios_memory(low).known);
+    CHECK(!parse_smbios_memory(high).known);
+    CHECK(memory_advice(parse_smbios_memory(low)).empty());
+    CHECK(memory_advice(parse_smbios_memory(high)).empty());
+}
+
+static void test_smbios_vm_skips_advice() {
+    // a VM fixture built with the same "slow + single stick" numbers that trigger both sentences on real
+    // hardware: inside a VM, advice must still come back empty
+    const auto vmware = make_table(make_type1("VMware, Inc.", "VMware Virtual Platform"),
+                                    { make_type17(0x8000, 3200, 2133), make_type17(0, 0, 0) });
+    const auto hyperv  = make_table(make_type1("Microsoft Corporation", "Virtual Machine"),
+                                    { make_type17(0x8000, 3200, 2133), make_type17(0, 0, 0) });
+    CHECK(!parse_smbios_memory(vmware).known);
+    CHECK(memory_advice(parse_smbios_memory(vmware)).empty());
+    CHECK(!parse_smbios_memory(hyperv).known);
+    CHECK(memory_advice(parse_smbios_memory(hyperv)).empty());
+
+    // a real Surface laptop (manufacturer "Microsoft Corporation", not a VM): advice is still computed
+    const auto surface = make_table(make_type1("Microsoft Corporation", "Surface Laptop 5"),
+                                     { make_type17(0x8000, 3200, 3200), make_type17(0, 0, 0) });
+    const memory_info sm = parse_smbios_memory(surface);
+    CHECK(sm.known);
+    CHECK(contains(memory_advice(sm), "second stick"));
+}
+
+static void test_memory_summary() {
+    const memory_info known_m{ /*dimms_populated=*/2, /*slots=*/4, /*rated_mts=*/3200, /*running_mts=*/3200, /*known=*/true };
+    CHECK(memory_summary(known_m) == "rated 3200 MT/s, running 3200 MT/s, 2 of 4 slots used");
+    const memory_info unknown_m;
+    CHECK(memory_summary(unknown_m) == "unknown");
+}
+
+// the hint is shown in the window only once per hardware change: the same fingerprint twice must not
+// show it again, but a changed, missing or corrupt cache must
+static void test_memory_advice_shown_only_on_hardware_change() {
+    const auto raw = make_table(NORMAL_PC, { make_type17(0x8000, 3200, 3200), make_type17(0, 0, 0) });
+    const memory_info m  = parse_smbios_memory(raw);
+    const hw_info      hw = make_hw(48 * GiB, 24, true, {});
+    const std::string  now    = hardware_fingerprint(hw, m);
+    const std::string  advice = memory_advice(m);
+    CHECK(!advice.empty()); // single-stick: there is something to show in the first place
+
+    auto would_show = [&](const std::string & cached) { return !advice.empty() && fingerprint_changed(cached, now); };
+
+    CHECK(!would_show(now));  // same fingerprint twice: not shown again
+    CHECK(would_show(""));   // missing cache: shown
+    CHECK(would_show("not a real fingerprint")); // corrupt cache: shown
+
+    // a genuine hardware change (a GPU added) changes the fingerprint too, so the old cache no longer
+    // matches and the hint is shown again on the next start
+    const hw_info      hw2  = make_hw(48 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
+    const std::string  now2 = hardware_fingerprint(hw2, m);
+    CHECK(now2 != now);
+    CHECK(fingerprint_changed(now /* stale cache from before the GPU was added */, now2));
+}
+
+//
+// --benchmark report, plain-ASCII text
+//
+
+static void test_benchmark_report_has_all_fields() {
+    hw_info hw = make_hw(32 * GiB, 16, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
+    hw.physical_cores = 8;
+    hw.perf_cores      = 6;
+
+    launch_plan p;
+    p.model            = model_kind::kiwi;
+    p.backend          = "CPU";
+    p.device           = "none";
+    p.threads          = 8;
+    p.threads_batch    = 8;
+    p.moe_cache_mib    = 0;
+    p.prompt_cache_mib = 4405;
+    p.low_ram          = true;
+
+    const auto report = benchmark_report_text(
+        hw, p, { 18.5, 19.0, 17.75 }, "rated 3200 MT/s, running 3200 MT/s, 2 of 4 slots used");
+
+    CHECK(contains(report, "Cores: 8 physical, 6 P-cores"));
+    CHECK(contains(report, "RAM: 32 GB"));
+    CHECK(contains(report, "GPU: NVIDIA GeForce RTX 3060"));
+    CHECK(contains(report, "Model: Kiwi"));
+    CHECK(contains(report, "Backend: CPU"));
+    CHECK(contains(report, "Threads: 8"));
+    CHECK(contains(report, "Batch threads: 8"));
+    CHECK(contains(report, "Cache: 0 MiB"));
+    CHECK(contains(report, "Prompt cache: 4405 MiB"));
+    CHECK(contains(report, "Low-RAM mode: yes"));
+    CHECK(contains(report, "Memory: rated 3200 MT/s, running 3200 MT/s, 2 of 4 slots used"));
+    CHECK(contains(report, "Run 1: 18.50 tokens per second"));
+    CHECK(contains(report, "Run 2: 19.00 tokens per second"));
+    CHECK(contains(report, "Run 3: 17.75 tokens per second"));
+    CHECK(contains(report, "Median: 18.50 tokens per second"));
+
+    // no GPU found ("none"), and an empty memory line prints as "unknown"
+    const hw_info hw_cpu = make_hw(48 * GiB, 12, true, {});
+    launch_plan    p_cpu;
+    p_cpu.model   = model_kind::mango;
+    p_cpu.backend = "CPU";
+    const auto report2 = benchmark_report_text(hw_cpu, p_cpu, {}, "");
+    CHECK(contains(report2, "GPU: none"));
+    CHECK(contains(report2, "Memory: unknown"));
+    CHECK(contains(report2, "Low-RAM mode: no"));
+}
+
+static void test_benchmark_report_marks_failed_runs() {
+    const hw_info   hw = make_hw(32 * GiB, 8, false, {});
+    launch_plan     p;
+    p.model   = model_kind::kiwi;
+    p.backend = "CPU";
+    const auto report = benchmark_report_text(hw, p, { 21.0, -1, 20.0 }, "");
+    CHECK(contains(report, "Run 1: 21.00 tokens per second"));
+    CHECK(contains(report, "Run 2: failed"));
+    CHECK(contains(report, "Run 3: 20.00 tokens per second"));
+    CHECK(contains(report, "Median: 20.50 tokens per second")); // median of the 2 good runs
+}
+
+static bool is_ascii_text(const std::string & s) {
+    for (unsigned char c : s) {
+        if (c == 0x09 || c == 0x0A) {
+            continue;
+        }
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_all_user_text_is_ascii() {
+    std::vector<std::string> texts = {
+        checking_text(),
+        loading_text(),
+        getting_ready_text(model_kind::mango),
+        getting_ready_text(model_kind::kiwi),
+        getting_ready_text(model_kind::cherry),
+        getting_ready_text(model_kind::none),
+        still_checking_gpu_text(),
+        help_text(),
+        download_text(1, 2),
+        gpu_fallback_text(model_kind::mango),
+        gpu_fallback_text(model_kind::kiwi),
+        gpu_fallback_text(model_kind::cherry),
+        gpu_fallback_text(model_kind::none),
+    };
+
+    // every row of the decision table, plus both refusal branches (no GPU, and a GPU without enough RAM)
+    const std::vector<hw_info> rows = {
+        make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }), // cherry
+        make_hw(48 * GiB, 24, true, {}),                                               // mango
+        make_hw(30 * GiB, 24, true, {}),                                               // kiwi
+        make_hw(20 * GiB, 24, true, {}),                                               // none (no GPU)
+        make_hw(16 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }), // none (GPU, low RAM)
+    };
+    for (const auto & hw : rows) {
+        const auto plan = choose(hw);
+        texts.push_back(plan.reason);
+        texts.push_back(summary_line(hw, plan));
+    }
+
+    for (const auto & t : texts) {
+        CHECK(is_ascii_text(t));
+    }
+}
+
+//
+// Installed-RAM and disk-type checks
+//
+
+static void test_refuse_message_names_igpu_gap() {
+    const uint64_t visible   = (uint64_t) (13.9 * (double) GiB);
+    const uint64_t installed = 16 * GiB;
+    CHECK(refusal_text(visible, installed) ==
+          "This PC shows 14 GB of memory to Windows, but 16 GB is installed. Some of it may be reserved "
+          "for the built-in graphics. If your BIOS has a setting for shared graphics memory (UMA Frame "
+          "Buffer, DVMT or Shared Memory), lowering it leaves more for the AI.");
+}
+
+static void test_refuse_message_plain() {
+    const uint64_t    visible  = (uint64_t) (13.9 * (double) GiB);
+    const std::string expected = "This PC doesn't have enough memory to run this AI model. It needs at "
+                                  "least 16 GB of RAM; this PC has 14 GB.";
+    CHECK(refusal_text(visible, 8 * GiB) == expected); // installed also below 16 GB
+    CHECK(refusal_text(visible, 0) == expected);       // installed unknown
+}
+
+static void test_disk_type_hdd_changes_message() {
+    const std::string expected = "This PC keeps the AI model on a hard disk or USB drive, not a "
+                                  "solid-state drive, so each reply could take several minutes.";
+    CHECK(disk_warning_sentence(disk_kind::hdd) == expected);
+    CHECK(disk_warning_sentence(disk_kind::removable) == expected);
+}
+
+static void test_disk_type_ssd_keeps_default_message() {
+    CHECK(disk_warning_sentence(disk_kind::ssd).empty());
+}
+
+static void test_disk_type_unknown_keeps_default_message() {
+    // fail open: an unidentified disk never changes the message, let alone refuses
+    CHECK(disk_warning_sentence(disk_kind::unknown).empty());
+}
+
+//
+// Cross-feature wiring checks (refusal_text()/disk_warning_sentence() wired into cpu_rows()/choose())
+//
+
+static void test_refusal_uses_igpu_text_when_installed_16gb() {
+    // below LOWRAM_MIN_RAM (15 GiB) visible RAM, but 16 GiB actually installed: choose() must pass
+    // hw.installed_ram_bytes through to refusal_text() so the iGPU-gap wording appears here too, not
+    // just when refusal_text() is called directly (see test_refuse_message_names_igpu_gap above)
+    hw_info hw              = make_hw(12 * GiB, 8, false, {});
+    hw.installed_ram_bytes  = 16 * GiB;
+    auto refused = choose(hw);
+    CHECK(refused.model == model_kind::none);
+    CHECK(contains(refused.reason, "is installed"));
+    CHECK(contains(refused.reason, "BIOS"));
+    CHECK(!contains(refused.reason, "It needs at least 16 GB of RAM"));
+}
+
+static void test_low_ram_reason_on_hdd() {
+    // low-memory band (15 GiB <= RAM < the Kiwi cutoff) with the model on a spinning/USB disk: cpu_rows()
+    // must swap in disk_warning_sentence()'s text instead of the generic "Replies will be slow."
+    hw_info hw    = make_hw(20 * GiB, 8, false, {});
+    hw.model_disk = disk_kind::hdd;
+    auto p = choose(hw);
+    CHECK(p.model == model_kind::kiwi);
+    CHECK(p.low_ram);
+    CHECK(contains(p.reason, "low-memory mode"));
+    CHECK(contains(p.reason, "hard disk or USB drive"));
+    CHECK(!contains(p.reason, "Replies will be slow."));
+}
+
+static void test_low_ram_reason_on_ssd() {
+    // same band, but an SSD (or unknown, the default): the "Replies will be slow." sentence is unchanged
+    hw_info hw    = make_hw(20 * GiB, 8, false, {});
+    hw.model_disk = disk_kind::ssd;
+    auto p = choose(hw);
+    CHECK(p.model == model_kind::kiwi);
+    CHECK(p.low_ram);
+    CHECK(contains(p.reason, "low-memory mode"));
+    CHECK(contains(p.reason, "Replies will be slow."));
+    CHECK(!contains(p.reason, "hard disk"));
+}
+
+// fix round 1: the pure half of detect_model_disk()'s Linux branch (launcher-main.cpp), which reads
+// /sys/.../queue/rotational and /sys/.../removable for the resolved whole-disk device
+static void test_disk_kind_from_sysfs() {
+    // rotational "1": hdd, regardless of removable or the path (a spinning disk is slow over USB too)
+    CHECK(disk_kind_from_sysfs("1", "0", "/sys/devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0/"
+                                          "0:0:0:0/block/sda") == disk_kind::hdd);
+    CHECK(disk_kind_from_sysfs("1\n", "1\n", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/.../block/sdb") ==
+          disk_kind::hdd);
+
+    // not rotational, not removable, no "/usb" in the path: ssd
+    CHECK(disk_kind_from_sysfs("0", "0", "/sys/devices/pci0000:00/0000:00:1d.0/.../nvme/nvme0/nvme0n1") ==
+          disk_kind::ssd);
+
+    // not rotational, removable "1": a USB flash/SSD drive that reports itself as removable
+    CHECK(disk_kind_from_sysfs("0", "1", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/.../block/sdc") ==
+          disk_kind::removable);
+
+    // not rotational, removable "0", but the resolved sysfs path itself goes through "/usb": still
+    // removable (some USB-attached drives don't set the removable flag)
+    CHECK(disk_kind_from_sysfs("0", "0", "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/.../block/sdd") ==
+          disk_kind::removable);
+
+    // missing/unreadable/garbage: fail open to unknown, never guess
+    CHECK(disk_kind_from_sysfs("", "", "") == disk_kind::unknown);
+    CHECK(disk_kind_from_sysfs("x", "y", "/sys/block/sda") == disk_kind::unknown);
+    // rotational "0" (not hdd), but removable is garbage and the path has no "/usb" hint either
+    CHECK(disk_kind_from_sysfs("0", "garbage", "/sys/devices/pci0000:00/.../nvme0n1") == disk_kind::unknown);
+}
+
 int main() {
     test_choose_cuda_12gb_64gb();
     test_choose_cuda_cap_7488();
@@ -1213,6 +2065,10 @@ int main() {
     test_cpu_fallback();
     test_threads();
     test_threads_physical_cores();
+    test_detect_perf_cores();
+    test_group_linux_cpus();
+    test_threads_hybrid_batch();
+    test_threads_override();
     test_physical_cores_from_cpuinfo();
     test_hf_repo();
     test_build_args_cpu_mango();
@@ -1221,6 +2077,7 @@ int main() {
     test_build_args_vulkan_cherry();
     test_build_args_none_is_empty();
     test_build_args_quotes_paths();
+    test_build_args_has_prio_on_windows_only();
     test_win_cmdline();
 #ifdef _WIN32
     test_win_cmdline_roundtrip();
@@ -1237,6 +2094,10 @@ int main() {
     test_startup_notices();
     test_summary_line();
     test_force_override();
+    test_low_ram_mode();
+    test_cache_ram_mib();
+    test_build_args_always_sets_cache_ram();
+    test_build_args_low_ram();
     test_help_text();
     test_status_messages();
     test_exit_message();
@@ -1252,6 +2113,27 @@ int main() {
     test_server_impl_lib_name();
     test_sha256();
     test_no_paths_in_console_text();
+    test_smbios_is_virtual_machine();
+    test_smbios_our_pc_known_no_advice();
+    test_smbios_slow_speed_advice();
+    test_smbios_single_stick_advice();
+    test_smbios_unknown_cases();
+    test_smbios_rejects_implausible_speed();
+    test_smbios_vm_skips_advice();
+    test_memory_summary();
+    test_memory_advice_shown_only_on_hardware_change();
+    test_benchmark_report_has_all_fields();
+    test_benchmark_report_marks_failed_runs();
+    test_all_user_text_is_ascii();
+    test_refuse_message_names_igpu_gap();
+    test_refuse_message_plain();
+    test_disk_type_hdd_changes_message();
+    test_disk_type_ssd_keeps_default_message();
+    test_disk_type_unknown_keeps_default_message();
+    test_refusal_uses_igpu_text_when_installed_16gb();
+    test_low_ram_reason_on_hdd();
+    test_low_ram_reason_on_ssd();
+    test_disk_kind_from_sysfs();
 
     if (g_failed != 0) {
         fprintf(stderr, "test-aidevgen-launcher: %d of %d checks FAILED\n", g_failed, g_checks);

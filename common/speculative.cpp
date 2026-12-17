@@ -2517,7 +2517,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                // aidevgenengine: dp.n_max is the per-request override that
+                // server-context.cpp sets to the slot's remaining token budget (get_n_draft_max(),
+                // n_remaining() - 1); without this OR term the MTP drafter only ever stopped at the
+                // drafter-wide params.n_max (the --draft config, unrelated to any one request's
+                // max_tokens), so it could keep drafting past the budget on a request close to its
+                // limit. Matches the draft-simple implementation's check above (same file).
+                if ((params.n_max <= (int) result.size()) ||
+                    (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

@@ -37,6 +37,13 @@ struct evicted_key {
     int e;
 };
 
+// A (layer, expert) pair waiting for the single-threaded lock pass in ram_tier::harvest() --
+// experts a prefetch worker brought in, see mark_prefetched().
+struct expert_key {
+    int il;
+    int e;
+};
+
 // Not thread-safe by itself: every method here is called by aidev-ramtier.cpp's ram_tier while
 // its own mutex is held (matching the original, pre-refactor code, which protected these same
 // fields the same way) -- see that file for the locking discipline.
@@ -100,6 +107,7 @@ public:
         last_used_.clear();
         hot_pos_.clear();
         hot_keys_.clear();
+        pending_lock_.clear();
         clock_ = 0;
         budget_bytes_ = 0;
         resident_bytes_ = 0;
@@ -132,6 +140,14 @@ public:
     // policy and the recency clock, and promotes any expert that was cold. Returns the subset of
     // ids[0..k) that transitioned cold -> hot this call, so the caller can lock_range on exactly
     // those (and only those) tensor ranges.
+    //
+    // Review ruling (fix round 1): this promotes to hot *before* the caller's real OS lock
+    // attempt runs (note_lock_result() below reports back afterward) -- "hot" means "in use /
+    // not a fresh pick for touch() to keep re-selecting", not "successfully pinned". Only
+    // resident_bytes_ (grown here optimistically, rolled back by note_lock_result() on a lock
+    // failure) tracks the locked-bytes budget this tracker enforces against budget_bytes_; is_hot()
+    // can be true for an expert whose bytes are not counted in resident_bytes_ at all ("hot-
+    // unlocked", see note_lock_result()'s own comment).
     std::vector<int> touch(int il, const int * ids, int k) {
         std::vector<int> promoted;
         if (il < 0 || il >= n_layer_) {
@@ -158,8 +174,14 @@ public:
     // Marks (il, e) resident because a background prefetch (not a demand touch) completed.
     // Unlike touch(), this does not feed the LFRU policy or the recency clock -- aidev_qcp_touch's
     // own comment: "Prefetch (demand==0) changes neither frequency nor the demand-reference
-    // clock." Returns true on a cold -> hot transition (the only case the caller needs to act on
-    // with its own lock_range step).
+    // clock." Returns true on a cold -> hot transition.
+    //
+    // Like touch(), this counts the bytes optimistically; unlike touch(), its
+    // caller (a prefetch worker thread) never locks. So every cold -> hot transition here is also
+    // queued in pending_lock_, and ram_tier::harvest() drains the queue (take_pending_locks())
+    // into its one single-threaded lock pass, reporting each outcome through note_lock_result()
+    // exactly as for a demand promotion. Without this, a correctly predicted expert was hot and
+    // counted but never pinned: the later demand touch() saw it already hot and did nothing.
     bool mark_prefetched(int il, int e) {
         if (il < 0 || il >= n_layer_ || e < 0 || (int64_t) e >= n_expert_) {
             return false;
@@ -170,11 +192,54 @@ public:
         }
         resident_bytes_ += layer_bytes_per_expert_[il];
         promote_hot(ky);
+        pending_lock_.push_back({ il, e });
         return true;
+    }
+
+    bool has_pending_locks() const { return !pending_lock_.empty(); }
+
+    // Hands back (and clears) every expert mark_prefetched() queued since the last call, keeping
+    // only those still hot (one evicted in between needs no lock). A key is queued at most once
+    // between two calls: it can only go cold again through evict_if_over_budget(), which
+    // ram_tier::harvest() runs in the same critical section, just before this.
+    std::vector<expert_key> take_pending_locks() {
+        std::vector<expert_key> out;
+        out.reserve(pending_lock_.size());
+        for (const expert_key & k : pending_lock_) {
+            if (is_hot(k.il, k.e)) {
+                out.push_back(k);
+            }
+        }
+        pending_lock_.clear();
+        return out;
     }
 
     void resolve(int il, const int * ids, int k) {
         el_resolve(&ledger_, il, ids, k);
+    }
+
+    // touch() above already grew resident_bytes_ for (il, e)
+    // optimistically the moment it transitioned cold -> hot (the common case: the caller's real
+    // OS lock attempt, run afterward and outside any lock this tracker needs, then succeeds, so
+    // `locked=true` here is a no-op). Call this once per key touch() returned as newly promoted,
+    // after that real lock attempt (src/aidev-ramtier.cpp's lock_range_best_effort(), via
+    // ram_tier::lock_newly_promoted()) is known to have succeeded or failed.
+    //
+    // `locked=false` means the OS never actually pinned this expert's pages: the optimistic byte
+    // count was wrong, so it is rolled back out of resident_bytes_ here -- but the key is left
+    // hot (hot_keys_ keeps it, is_hot() stays true) so touch() does not keep re-selecting it as a
+    // fresh "promoted" candidate on every later token, which would just retry the same doomed
+    // lock call forever. This is the "hot-unlocked" state: tracked as in-use, never counted
+    // toward the locked-bytes budget this tracker enforces against budget_bytes_.
+    void note_lock_result(int il, int e, bool locked) {
+        if (locked || il < 0 || il >= n_layer_ || e < 0 || (int64_t) e >= n_expert_) {
+            return;
+        }
+        const size_t ky = key(il, e);
+        if (!hot_[ky]) {
+            return; // evicted (or never promoted) before this lock result came back
+        }
+        resident_bytes_ -= std::min(resident_bytes_, layer_bytes_per_expert_[il]);
     }
 
     // LFRU + hysteresis eviction (qcp_score), like colibri's qll_victim_locked/qgc_retained_slot:
@@ -302,6 +367,7 @@ private:
     // hot_[ky] is set; kept the same size as hot_/last_used_ (one entry per (layer, expert) key).
     std::vector<size_t> hot_keys_;
     std::vector<size_t> hot_pos_;
+    std::vector<expert_key> pending_lock_; // mark_prefetched() promotions not yet lock-attempted
     uint64_t clock_ = 0;
     AidevQcpPolicy policy_{};
     ExpertLedger   ledger_{};

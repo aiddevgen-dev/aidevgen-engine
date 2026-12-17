@@ -546,30 +546,7 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 //    that get packed to int8), matching the reference which computes bsums from the already-clamped
 //    qs[] in a second pass -- not from the pre-clamp raw rounded values.
 #if defined(__AVX2__)
-// aidevgenengine: proof-of-execution logging (round 7). This path has no env var -- it is always on
-// when the build has AVX2 -- so the only question is whether the build actually compiled and linked
-// this AVX2 definition (vs. the generic ggml-quants.c reference one). One-time stderr line, guarded
-// by a static atomic_int with a relaxed exchange (test-and-set): one predictable branch per call
-// after the first hit. MSVC (without clang) has no <stdatomic.h>; it gets the same relaxed-exchange
-// semantics via the InterlockedExchange intrinsic instead.
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-static volatile long ggml_aidev_q8kquant_logged = 0;
-static int ggml_aidev_q8kquant_log_test_and_set(void) {
-    return (int) _InterlockedExchange(&ggml_aidev_q8kquant_logged, 1);
-}
-#else
-#include <stdatomic.h>
-static atomic_int ggml_aidev_q8kquant_logged = 0;
-static int ggml_aidev_q8kquant_log_test_and_set(void) {
-    return atomic_exchange_explicit(&ggml_aidev_q8kquant_logged, 1, memory_order_relaxed);
-}
-#endif
-
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    if (!ggml_aidev_q8kquant_log_test_and_set()) {
-        fprintf(stderr, "aidev: q8kquant AVX2 quantize_row_q8_K ran\n");
-    }
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 

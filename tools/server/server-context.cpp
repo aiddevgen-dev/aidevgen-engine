@@ -6056,6 +6056,20 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    // aidevgenengine: process_token() just checked has_budget() for
+                    // this one accepted/replayed token, so the loop stops right here - any remaining
+                    // ids[i+1..] (already verified or replayed draft tokens) are discarded instead of
+                    // being appended past max_tokens. Log the first time the stop actually lands
+                    // inside an accepted draft (tokens left to discard), as proof this per-token check
+                    // - not just the per-step draft cap (get_n_draft_max()) - is what stopped it.
+                    if (i + 1 < ids.size()) {
+                        static std::atomic<bool> aidev_logged_mid_draft_stop{false};
+                        if (!aidev_logged_mid_draft_stop.exchange(true)) {
+                            SLT_WRN(slot, "stopped at max_tokens inside an accepted draft (token %zu of %zu, %zu discarded)\n",
+                                    i + 1, ids.size(), ids.size() - i - 1);
+                        }
+                    }
+
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();

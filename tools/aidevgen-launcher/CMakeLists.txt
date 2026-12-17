@@ -6,6 +6,8 @@ add_executable(${TARGET}
     launcher-main.cpp
     launcher-core.cpp
     launcher-core.h
+    launcher-memory.cpp
+    launcher-memory.h
 )
 set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME aidevgen)
 
