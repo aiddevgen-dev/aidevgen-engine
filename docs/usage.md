@@ -52,7 +52,8 @@ aidevgen picks the model for you based on your hardware:
 | Other GPU (AMD/Intel) with 8 GB+ VRAM, via Vulkan, 24 GB+ system RAM | [Cherry](https://huggingface.co/aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF) (GPU) | ~8 GB VRAM + ~20 GB RAM |
 | No suitable GPU, 40 GB+ system RAM | [Mango](https://huggingface.co/aidevgen/Mango-Qwen4-35B-A3B-GGUF) (CPU) | ~36 GB RAM |
 | No suitable GPU, 26-40 GB system RAM | [Kiwi](https://huggingface.co/aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF) (CPU, 1-bit, lower quality) | ~24 GB RAM |
-| Less than 26 GB system RAM | — | aidevgen reports it needs at least 26 GB of RAM |
+| No suitable GPU, 16-26 GB system RAM | Kiwi in low-memory mode (CPU, slow; much slower from a hard disk) | ~21 GB RAM |
+| Less than 16 GB system RAM | — | aidevgen reports it needs at least 16 GB of RAM |
 
 The model downloads once — about 34 GB for Mango, about 31 GB for Cherry, or about 21 GB for
 Kiwi — into llama.cpp's shared model cache on your computer. Every later launch reuses it. Make
@@ -224,9 +225,9 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 
 ### Low-memory PCs (16-26 GB)
 
-If your PC has 16-26 GB of system RAM, the launcher picks Kiwi (the smaller, lower-quality model) and runs in a special low-memory mode automatically. Replies will be slow, and much slower if the model is on a hard disk instead of an SSD.
+If your PC has 16-26 GB of system RAM, the launcher picks Kiwi (the smaller, lower-quality model) and runs in a special low-memory mode automatically. Replies will be slow, and much slower if the model is on a hard disk instead of an SSD. The default 8 GB prompt cache competes with the model for RAM, so `--cache-ram 0` disables it.
 
-If you want to run the full Mango model on a low-memory PC, use this equivalent hand-run command:
+This is the equivalent hand-run command:
 
 Windows:
 
@@ -234,7 +235,7 @@ Windows:
 cd /d "%~dp0"
 set AIDEV_RAM_TIER=auto
 set AIDEV_EXPERT_PREFETCH=1
-llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
+llama-server.exe -hf aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF -dev none ^
   -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 ^
   --ctx-checkpoints 1 --cache-ram 0 ^
   --port 8080 --host 127.0.0.1
@@ -246,7 +247,7 @@ Linux:
 ```sh
 cd "$(dirname "$0")"
 export AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1
-./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
+./llama-server -hf aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF -dev none \
   -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 \
   --ctx-checkpoints 1 --cache-ram 0 \
   --port 8080 --host 127.0.0.1

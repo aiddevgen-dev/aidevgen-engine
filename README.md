@@ -164,8 +164,9 @@ wins:
 | An NVIDIA GPU with 8 GB+ video memory and 24 GB+ system RAM | Cherry on the GPU (CUDA) | ~8 GB VRAM + ~20 GB RAM |
 | Another Vulkan-capable GPU (AMD/Intel) with 8 GB+ video memory and 24 GB+ system RAM | Cherry on the GPU (Vulkan) | ~8 GB VRAM + ~20 GB RAM |
 | 40 GB+ system RAM (no suitable GPU) | Mango on the CPU | ~36 GB RAM |
-| 26 GB+ system RAM (no suitable GPU) | Kiwi on the CPU (1-bit, lower quality) | ~24 GB RAM |
-| Less than that | — | aidevgen tells you what's missing and stops |
+| 26-40 GB system RAM (no suitable GPU) | Kiwi on the CPU (1-bit, lower quality) | ~24 GB RAM |
+| 16-26 GB system RAM (no suitable GPU) | Kiwi on the CPU in low-memory mode (slow; much slower from a hard disk) | ~21 GB RAM |
+| Less than 16 GB system RAM | — | aidevgen tells you what's missing and stops |
 
 Graphics built into the processor (integrated graphics) are never used for the model: on a PC
 with only those, aidevgen runs on the CPU.
