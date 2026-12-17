@@ -120,10 +120,13 @@ set AIDEV_SPEC_GATE=1
 llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
+  --port 8080 --host 127.0.0.1 ^
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 ^
   --spec-draft-vocab draft_vocab_65536.txt
 pause
 ```
+
+The launcher opens the chat at the address it shows in the window (or open `http://127.0.0.1:8080` in your browser).
 
 Linux — save as `run-cpu.sh` in the aidevgen folder, `chmod +x run-cpu.sh`, then run it:
 
@@ -134,6 +137,7 @@ export AIDEV_SMALLFOLDS=1 AIDEV_QSAHOIST=1 AIDEV_MASK_SKIP=1 AIDEV_AUTO_TOPOLOGY
 ./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr \
   -c 8192 -np 1 --jinja -t 8 \
+  --port 8080 --host 127.0.0.1 \
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 \
   --spec-draft-vocab draft_vocab_65536.txt
 ```
@@ -161,6 +165,7 @@ cd /d "%~dp0"
 llama-server.exe -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
   -c 8192 -t 8 -fa on -ub 1024 ^
+  --port 8080 --host 127.0.0.1 ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 pause
@@ -173,6 +178,7 @@ cd "$(dirname "$0")"
 ./llama-server -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 \
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
   -c 8192 -t 8 -fa on -ub 1024 \
+  --port 8080 --host 127.0.0.1 \
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 \
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 ```
@@ -215,6 +221,44 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 | A laptop on battery / power-saving mode | Slower | Plug in and use best-performance power mode |
 | RAM running at its slow default speed, or as a single stick | CPU speed is limited by memory speed | Check Task Manager → Performance → Memory "Speed" and "Slots used"; enable XMP/EXPO in the BIOS |
 | Two servers running at once | Slower | Run one copy at a time |
+
+### Low-memory PCs (16-26 GB)
+
+If your PC has 16-26 GB of system RAM, the launcher picks Kiwi (the smaller, lower-quality model) and runs in a special low-memory mode automatically. Replies will be slow, and much slower if the model is on a hard disk instead of an SSD.
+
+If you want to run the full Mango model on a low-memory PC, use this equivalent hand-run command:
+
+Windows:
+
+```bat
+cd /d "%~dp0"
+set AIDEV_RAM_TIER=auto
+set AIDEV_EXPERT_PREFETCH=1
+llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
+  -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 ^
+  --ctx-checkpoints 1 --cache-ram 0 ^
+  --port 8080 --host 127.0.0.1
+pause
+```
+
+Linux:
+
+```sh
+cd "$(dirname "$0")"
+export AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1
+./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
+  -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 \
+  --ctx-checkpoints 1 --cache-ram 0 \
+  --port 8080 --host 127.0.0.1
+```
+
+### For testers
+
+To benchmark your machine's performance, run `aidevgen --benchmark`. Results are written to `aidevgen-benchmark.txt` next to `aidevgen-log.txt`. Send that file with any performance report.
+
+**Thread count:** use `--threads N` to override the default thread count (the launcher picks physical core count automatically).
+
+**Low-memory testing:** use `--force cpu-lowram` to force the low-memory configuration regardless of available RAM.
 
 ### Other GGUF models
 
