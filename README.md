@@ -285,6 +285,28 @@ GGUF weights on [huggingface.co/aidevgen](https://huggingface.co/aidevgen), all 
 Five more research variants (Lemon, Lime, Yuzu, Pomelo, Citron) are kept for transparency; each
 card says what it tested and why it wasn't chosen.
 
+## Is this safe to run?
+
+- **The engine is open source.** Every optimization in this fork lives in this repository, under
+  its own `AIDEV_*` flag; anyone can read it, build it, and compare the result against the
+  prebuilt binaries.
+- **The download makes no network calls you didn't ask for.** It talks to Hugging Face to fetch
+  the model the first time, and to your own browser to show the chat page. Nothing else.
+- **Every file has a published SHA256 checksum.** `SHA256SUMS.txt` ships inside each download and
+  is attached to the [release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest);
+  the launcher also prints the checksum of every file it loads to `aidevgen-log.txt` — compare
+  both against what you actually downloaded.
+- **The model files are plain weights, not executable code.** A GGUF file holds numbers and
+  metadata; `llama-server` reads it and does math with it. It cannot run arbitrary code the way
+  loading a file in some other formats can.
+- **Every model is a documented, mechanical edit of a public base model** — quantization, and, for
+  the uncensored `Durian` variant, a published "abliteration" edit that removes built-in refusals.
+  Neither process adds any new capability or hidden behavior; each model's own page lists the
+  exact starting file(s) under "Built from".
+- Found something that doesn't match this? Report it privately to hello@aidevgen.org (see
+  [`SECURITY.md`](SECURITY.md)) rather than posting it publicly first, so we can check it and fix
+  it if it's real.
+
 ## Local LLM deployment
 
 Want models like these running privately on your own machines? aidevgen builds [private AI](https://aidevgen.org/private-ai/)

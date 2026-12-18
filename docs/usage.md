@@ -263,6 +263,21 @@ To benchmark your machine's performance, run `aidevgen --benchmark`. Results are
 
 **Low-memory testing:** use `--force cpu-lowram` to force the low-memory configuration regardless of available RAM.
 
+**AVX2 vs AVX-512:** on a CPU with AVX-512, the launcher picks the highest-tier AVX-512 variant
+automatically. To compare it against the plain AVX2 path:
+
+1. Run `aidevgen --benchmark` once normally.
+2. Temporarily move these seven CPU variant files out of the aidevgen folder (all AVX-512
+   variants) — Windows: `ggml-cpu-icelake.dll`, `ggml-cpu-cascadelake.dll`,
+   `ggml-cpu-cannonlake.dll`, `ggml-cpu-skylakex.dll`, `ggml-cpu-cooperlake.dll`,
+   `ggml-cpu-zen4.dll`, `ggml-cpu-sapphirerapids.dll`; Linux: the same names with
+   `libggml-cpu-*.so` instead of `ggml-cpu-*.dll`.
+3. Run `aidevgen --benchmark` again — the launcher falls back to the `haswell` variant, the AVX2
+   baseline.
+4. Check the startup log shows "SSE3 SSSE3 AVX AVX2 F16C FMA ..." with no AVX512 flags; if it
+   still shows AVX512, the test didn't take effect.
+5. Restore the seven files.
+
 ### Other GGUF models
 
 The engine runs any GGUF that llama.cpp b12969 runs. Drop the `--spec-*` and `-ot` options for
