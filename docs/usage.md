@@ -118,10 +118,10 @@ set AIDEV_QSAHOIST=1
 set AIDEV_MASK_SKIP=1
 set AIDEV_AUTO_TOPOLOGY=1
 set AIDEV_SPEC_GATE=1
-llama-server.exe -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
+"%~dp0llama-server.exe" -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
-  --port 8080 --host 127.0.0.1 ^
+  --port 8080 --host 127.0.0.1 --cors-origins localhost ^
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 ^
   --spec-draft-vocab draft_vocab_65536.txt
 pause
@@ -138,7 +138,7 @@ export AIDEV_SMALLFOLDS=1 AIDEV_QSAHOIST=1 AIDEV_MASK_SKIP=1 AIDEV_AUTO_TOPOLOGY
 ./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr \
   -c 8192 -np 1 --jinja -t 8 \
-  --port 8080 --host 127.0.0.1 \
+  --port 8080 --host 127.0.0.1 --cors-origins localhost \
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 \
   --spec-draft-vocab draft_vocab_65536.txt
 ```
@@ -165,10 +165,10 @@ Windows — save as `run-gpu.bat` in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
-llama-server.exe -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 ^
+"%~dp0llama-server.exe" -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
   -c 8192 -t 8 -fa on -ub 1024 ^
-  --port 8080 --host 127.0.0.1 ^
+  --port 8080 --host 127.0.0.1 --cors-origins localhost ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 pause
@@ -181,7 +181,7 @@ cd "$(dirname "$0")"
 ./llama-server -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 \
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
   -c 8192 -t 8 -fa on -ub 1024 \
-  --port 8080 --host 127.0.0.1 \
+  --port 8080 --host 127.0.0.1 --cors-origins localhost \
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 \
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 ```
@@ -237,10 +237,10 @@ Windows:
 cd /d "%~dp0"
 set AIDEV_RAM_TIER=auto
 set AIDEV_EXPERT_PREFETCH=1
-llama-server.exe -hf aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF -dev none ^
+"%~dp0llama-server.exe" -hf aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF -dev none ^
   -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 ^
   --ctx-checkpoints 1 --cache-ram 0 ^
-  --port 8080 --host 127.0.0.1
+  --port 8080 --host 127.0.0.1 --cors-origins localhost
 pause
 ```
 
@@ -252,7 +252,7 @@ export AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1
 ./llama-server -hf aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF -dev none \
   -lm mmap --lazy-mode off -nr -c 8192 -np 1 --jinja -t 8 \
   --ctx-checkpoints 1 --cache-ram 0 \
-  --port 8080 --host 127.0.0.1
+  --port 8080 --host 127.0.0.1 --cors-origins localhost
 ```
 
 ### For testers
@@ -310,6 +310,9 @@ For one-off prompts without a server, use `llama-cli` with the same model option
 | Out of memory on the GPU | The expert cache is too large for the card | Lower `--moe-cache-mib`; as a fallback use `-cmoe` without a cache |
 | Slow on CPU | Too many or too few threads, or the speed stack is off | Set `-t` to your physical core count and use the script above |
 | Garbled text with repacked expert weights | `AIDEV_REPACK_IQ` is experimental and off by default | Leave it off |
+| `llama-server --version` shows a number like `1.1.0-dev` | That's llama.cpp's own internal version scheme, unrelated to this project's release number | Check the SHA256 of your downloaded file against `SHA256SUMS.txt` on the [release page](https://github.com/aiddevgen-dev/aidevgen-engine/releases) to confirm which aidevgen release you have |
+| Batch file fails with `'llama-server.exe' is not recognized` | Some systems set `NoDefaultCurrentDirectoryInExePath`, which stops Windows from finding a program in the current folder by name alone | The commands on this page call `"%~dp0llama-server.exe"` (the full path to the folder the script is in) for exactly this reason — make sure you're using the current command, not an older copy |
+| Startup warning: "no API key is set and CORS allows all origins" | Normal upstream `llama-server` behavior when no `--api-key` is set; harmless with `--host 127.0.0.1` (not reachable from the network), but a malicious page open in the same browser could still read responses over CORS | The commands on this page already add `--cors-origins localhost`, which closes this; add `--api-key` yourself for extra protection if you want it |
 
 The startup log prints which CPU variant loaded (`CPU backend loaded, features: ...`), which is
 the first thing to check when speed is lower than expected.
