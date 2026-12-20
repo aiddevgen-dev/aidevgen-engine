@@ -57,6 +57,7 @@
 //    a follow-up if the coordinator wants this build's server tool to report it the same way.
 #include "aidev-isa-check.h"
 
+#include "aidevgen-version.h"
 #include "ggml-backend.h"
 
 #include <cstdio>
@@ -174,7 +175,8 @@ void aidev_isa_check() {
         const char * e = getenv("AIDEV_ISA_CHECK");
         // AIDEV_ISA_CHECK (hardening, 2026-12-09): default flipped from off to on --
         // unset used to mean disabled, so this guard protected nobody in an unmodified
-        // distribution; unset now means enabled, AIDEV_ISA_CHECK=0 still explicitly disables it,
+        // distribution (engine/wt-logs/hardening_prep/ggml_native_portability.md, "Gap
+        // 1"); unset now means enabled, AIDEV_ISA_CHECK=0 still explicitly disables it,
         // and any other explicitly-set value keeps its prior on/off meaning unchanged.
         enabled = e ? (atoi(e) ? 1 : 0) : 1;
     }
@@ -226,6 +228,9 @@ void aidev_isa_check() {
         }
         fprintf(stderr, "aidevgenengine: CPU backend loaded, features: %s\n",
                 have_buf[0] ? have_buf : "(none)");
+        // the aidevgen release tag, distinct from llama.cpp's own internal build-number scheme
+        // printed elsewhere (llama_print_build_info) -- real outside testers have confused the two.
+        fprintf(stderr, "aidevgenengine: release %s\n", AIDEVGEN_VERSION);
     }
 
     const aidev_isa_cpu_features have = aidev_isa_read_cpu_features();

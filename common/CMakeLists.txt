@@ -80,6 +80,8 @@ add_library(${TARGET}
     console.h
     debug.cpp
     debug.h
+    dld-profiles.cpp
+    dld-profiles.h
     download.cpp
     download.h
     fit.cpp
@@ -99,6 +101,8 @@ add_library(${TARGET}
     llguidance.cpp
     log.cpp
     log.h
+    mtp-override.cpp
+    mtp-override.h
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp

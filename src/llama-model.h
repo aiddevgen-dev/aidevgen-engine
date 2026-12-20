@@ -1052,6 +1052,10 @@ struct llama_model {
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
+    // same lookup as get_tensor(), non-const -- for a deliberate post-load data patch
+    // (e.g. aidev_apply_mtp_override), not a general-purpose mutable accessor
+    struct ggml_tensor * get_tensor_mut(const char * name);
+
     // see llama_model_set_draft_vocab and llama_model_set_moe_experts_per_layer
     int32_t set_draft_vocab(const llama_token * ids, int32_t n_ids);
     int32_t set_moe_experts_per_layer(const char * spec);

@@ -1,8 +1,10 @@
 #include "arg.h"
 
+#include "aidevgen-version.h"
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
+#include "dld-profiles.h"
 #include "download.h"
 #include "http.h"
 #include "json-schema-to-grammar.h"
@@ -1445,6 +1447,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--version"},
         "show version and build info",
         [](common_params &) {
+            // llama_print_build_info's "version" is llama.cpp's own upstream numbering (LLAMA_VERSION),
+            // unrelated to the aidevgen release tag -- printed separately so the two are never
+            // confused (a real outside tester hit exactly this ambiguity before this line existed).
+            fprintf(stdout, "aidevgen: %s\n", AIDEVGEN_VERSION);
             llama_print_build_info(llama_version());
             exit(0);
         }
@@ -2793,6 +2799,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_EXPERTS_PER_LAYER"));
     add_opt(common_arg(
+        {"--dld-profile"}, "NAME",
+        "qwen4exp DLD load-time recipe, speed order: exact, high, balanced, fast, faster, turbo, turbo_plus,\n"
+        "extra_fast (extra_fast: known broken, do not use for real output -- speed ceiling reference only).\n"
+        "Sets --moe-experts-per-layer, the qwen4exp.expert_weights_norm_topk override, and the\n"
+        "AIDEV_DLD_SKIP_LAYERS / AIDEV_DLD_HEAD_SHORTLIST env vars for the named recipe; a later\n"
+        "--moe-experts-per-layer or --override-kv on the same command line overrides this profile's own setting",
+        [](common_params & params, const std::string & value) {
+            std::string warning_or_error;
+            if (!aidev_dld_apply_profile(value, params, warning_or_error)) {
+                throw std::invalid_argument(warning_or_error);
+            }
+            if (!warning_or_error.empty()) {
+                LOG_WRN("%s\n", warning_or_error.c_str());
+            }
+        }
+    ).set_env("LLAMA_ARG_DLD_PROFILE"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
@@ -2995,6 +3018,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
+    add_opt(common_arg(
+        {"--mtp-override"}, "FNAME",
+        "path to a companion GGUF whose block-N (MTP/nextn drafter-head) tensors overwrite the\n"
+        "model's own after load (lossless: only the draft head changes, final accepted tokens don't)",
+        [](common_params & params, const std::string & value) {
+            params.mtp_override_path = value;
+            // the nextn/MTP block's own tensors are only loaded into the model at all when
+            // load_mtp is set (see common_init_from_params: mparams.load_mtp = params.load_mtp ||
+            // --spec-type draft-mtp) -- without this, there is nothing for the override to patch,
+            // since the block's tensors never entered tensors_by_name in the first place.
+            params.load_mtp = true;
+        }
+    ).set_env("LLAMA_ARG_MTP_OVERRIDE"));
     add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",

@@ -763,6 +763,31 @@ extern "C" {
     LLAMA_API uint64_t            llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter);
     LLAMA_API const llama_token * llama_adapter_get_alora_invocation_tokens  (const struct llama_adapter_lora * adapter);
 
+    //
+    // MTP/nextn drafter-head override
+    //
+
+    // Overwrite the model's own block-N drafter-head (MTP/nextn) tensors in place, from a
+    // companion GGUF file, after the model's tensors are loaded and backend-allocated. "Block N"
+    // is every one of the model's own tensors whose name starts with "blk.<n_layer()>." (see
+    // src/models/qwen4exp.cpp's load_arch_tensors -- the single nextn block is created right
+    // after the trunk, at index n_layer()). See common/mtp-override.h for the --mtp-override
+    // flag's own contract; this is its LLAMA_API-exported implementation (lives in src/ for
+    // unrestricted access to llama_model's internals, the same reason LoRA loading lives in
+    // src/llama-adapter.cpp rather than common/).
+    //
+    // Every one of those tensors must be present in the companion file under the exact same
+    // name, with the exact same shape (ne[0..3]) and ggml type; on ANY mismatch (missing tensor,
+    // shape mismatch, type mismatch, file I/O error) this returns false, writes a description
+    // into error_buf (truncated to error_buf_size, always NUL-terminated when error_buf_size > 0),
+    // and has written nothing. On success returns true, having overwritten every matched
+    // tensor's data via ggml_backend_tensor_set; error_buf is left untouched.
+    LLAMA_API bool llama_model_apply_mtp_override(
+            struct llama_model * model,
+                     const char * gguf_path,
+                           char * error_buf,
+                           size_t error_buf_size);
+
     // The following functions operate on a llama_context, hence the naming: llama_verb_...
 
     // Set LoRa adapters on the context. Will only modify if the adapters currently in context are different.

@@ -233,6 +233,15 @@ endif()
 # math, no model/ggml/mmap dependency, so it needs no gating and no non-exported llama symbols.
 llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
 
+# aidevgenengine: "mtpoverride" piece (--mtp-override, DLD consolidated release task 2). Builds a
+# tiny in-memory llama_model with a handful of real, CPU-backend-allocated "blk.<N>.*" tensors and
+# a tiny synthetic companion GGUF file on disk. No real model/mmap dependency, but it does build
+# the fixture via non-exported llama symbols (llama_model_base, llama_hparams), same as test-fp8
+# below -- gated the same way (Windows + a shared llama.dll doesn't export those).
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-mtp-override.cpp  LABEL behavior)
+endif()
+
 # aidevgenengine: "ffiboundary" piece. Standalone harness with NO try/catch anywhere in its own
 # call chain, proving that llama_decode()/llama_process() never let a C++ exception cross their
 # extern "C" C-ABI boundary (see llama.h). Built, but not auto-run as a ctest: it needs a path to
@@ -377,6 +386,9 @@ llama_build_and_test(test-aidev-rotation.cpp  LABEL behavior)
 # All cases in this test are SIMULATED/fabricated topologies (no GGML dependency, no hardware
 # query needed to exercise the planner) -- see the test file header.
 llama_build_and_test(test-aidev-topology.cpp  LABEL behavior)
+# aidevgenengine "dldprofile": --dld-profile CLI flag (common/dld-profiles.{h,cpp}, common/arg.cpp), no GGML
+# dependency, LINK llama-common (default) -- common_params_parse is already part of that library.
+llama_build_and_test(test-dld-profiles.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately

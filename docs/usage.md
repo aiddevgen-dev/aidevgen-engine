@@ -198,8 +198,15 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 - `--spec-type draft-mtp ...` (plus `--spec-draft-vocab draft_vocab_65536.txt` on CPU): speculative
   decoding with the model's built-in draft head — most of the speed comes from this. Never leave
   it out.
-- The ten `AIDEV_*` lines (CPU only): the verified CPU speed stack (+13.86% on the reference
-  machine, identical output). Leave any of them out and that part simply runs the plain code path.
+- The thirteen `AIDEV_*` lines (CPU only): the verified CPU speed stack (+13.86% on the reference
+  machine from the original ten, plus 3 more added since that add roughly +28-30% long-prompt
+  processing speed, bit-identical) — identical output either way. Leave any of them out and that
+  part simply runs the plain code path.
+- `--dld-profile NAME` and `--mtp-override FILE` (currently measured on **Durian only** — see its
+  own model card): a single flag to pick a speed/quality recipe, and a flag to swap in an updated
+  speculative-decoding drafter head. Both are aidevgen-engine-only; other engines ignore
+  `--dld-profile`/`--mtp-override` entirely (they won't even recognize the flags) and plain-ignore
+  the `AIDEV_*` lines.
 - `-dev none` on CPU: the download bundles GPU backends too; this keeps all work on the processor.
   On GPU use `-dev CUDA0` or `-dev Vulkan0`.
 - `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` (GPU): routed experts stay in system RAM, the
@@ -215,7 +222,7 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 |---|---|---|
 | Using upstream llama.cpp, or another llama.cpp build, instead of this download's `llama-server` | No `AIDEV_*` kernels and no draft-vocab support → slower | Run the `llama-server` that ships inside this download |
 | Leaving out the `--spec-*` lines | No speculative decoding → the biggest single loss | Always include the `--spec-type draft-mtp ...` line for your device |
-| CPU without the ten `AIDEV_*` lines | About 12% slower on the reference machine (derived from the measured +13.86% gain) | Set all ten `AIDEV_*` variables before launching |
+| CPU without the thirteen `AIDEV_*` lines | Slower (the original ten measured +13.86% combined; the 3 added since add roughly +28-30% more on long prompts) | Set all thirteen `AIDEV_*` variables before launching |
 | `-t` set to the number of threads instead of physical cores | Slower — threads share each core | Use your processor's physical core count, or a little below it |
 | Forgetting `-dev none` on CPU with this download | GPU backends can take part of the work | Always pass `-dev none` for a CPU-only run |
 | GPU without `-cmoe` and a cache size | The model doesn't fit / spills | Add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` |
@@ -254,6 +261,50 @@ export AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1
   --ctx-checkpoints 1 --cache-ram 0 \
   --port 8080 --host 127.0.0.1 --cors-origins localhost
 ```
+
+### Low-core-count PCs (4-6 cores, Intel or AMD/Ryzen)
+
+Everything above was measured on a 12-core Ryzen 9 5900X. Lower core counts work the same way —
+same flags, same engine — but will be slower, and **the exact number on your specific CPU hasn't
+been measured by this project** unless noted otherwise below. Two things matter more on a
+low-core-count PC than on the reference machine:
+
+- **`-t` must match your processor's *physical* core count, not its thread count.** On a 4-core
+  CPU without hyperthreading, that's `-t 4`; on a 4-core CPU *with* hyperthreading/SMT (8 logical
+  threads), it's still `-t 4`, not `-t 8` — the same "physical cores, not threads" rule as the
+  5900X, just with a smaller number. Try values at or a little below your physical core count if
+  the default doesn't feel right.
+- **Memory bandwidth, not core count, is usually the real limit on a low-core CPU.** If your RAM
+  is running below its rated speed, or you have only one memory stick installed, enabling XMP
+  (Intel) or EXPO (AMD) in the BIOS, or adding a matching second stick, can help more than any
+  flag — the launcher's own memory-speed hint (added in v1.2.0) checks for this automatically.
+
+**Real tester reports on lower-core-count hardware** (not this project's own machine — included
+because they're the closest real data point for 4-6 core PCs):
+- **Intel i7-11700K (8C/16T, AVX-512, 64 GB RAM, RTX 3090), 2026-12-17**: Cherry on GPU ~75 tok/s;
+  Durian on CPU with the full speed stack ~14.6 tok/s at `-t 8` (12.6 tok/s at `-t 16` — confirms
+  the physical-core rule holds here too). The gap versus the 5900X's ~22 tok/s is attributed to
+  memory bandwidth (this PC's RAM was running at its un-boosted default speed, XMP off), not core
+  count — modeled, not separately re-measured, at ~29 GB/s effective bandwidth vs. the 5900X's
+  ~45 GB/s.
+- **Intel i5-7500T (4C/4T, 16 GB RAM, integrated graphics), 2026-12-17**: the closest real 4-core
+  data point. The one-click launcher correctly refuses below its 26 GB minimum RAM threshold (this
+  PC has 16 GB) and the integrated GPU is correctly ignored (no discrete-GPU fallback exists for
+  it). Hand-run with Durian: **1.3-3.6 tok/s plain**, improving to **2.1 tok/s** with
+  `AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1` set (the low-memory flags from the section above —
+  the RAM budget hit this engine's 256 MiB floor on this specific PC, so the improvement is modest).
+  **This was before `--dld-profile`/`--mtp-override` existed** — not yet re-tested with either flag
+  on 4-core hardware.
+- **No Ryzen-specific low-core-count report exists.** The physical-core thread rule and the
+  memory-bandwidth point above are architecture-agnostic and should hold on a 4-6 core Ryzen too,
+  but there is no real measurement to back a specific tok/s number — treat any Ryzen 4-6 core
+  estimate as unmeasured until a real report comes in.
+
+**Honest expectation-setting for a 4-core PC**: based on the two real reports above, expect
+**noticeably slower than the 5900X's numbers** — the i5-7500T's 1.3-3.6 tok/s (pre-v1.2.1, 16 GB
+RAM, no discrete GPU) is the realistic low end; a 4-core PC with more RAM and a fast GPU would do
+much better via Cherry on GPU, where core count barely matters at all (GPU inference is not
+CPU-core-bound the way CPU inference is).
 
 ### For testers
 

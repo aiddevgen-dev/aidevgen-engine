@@ -1564,11 +1564,11 @@ llama_model::~llama_model() {
     // body returns -- join the prefetch pool first: shutdown() drains any still-queued prefetch
     // job to completion (the mmap is still valid right now) and joins both worker threads, so
     // none can later touch memory that is about to be unmapped (see aidev-ramtier.cpp's header
-    // comment for the full race this closes). release_model() joins the pool the same way, but
-    // restores the working-set baseline only if this model owns the growth (llama-server's
-    // no_alloc memory-check probe is freed before the real model's floor lock and never owns
-    // it). aidev_ramtier::release_model() checks AIDEV_RAM_TIER before doing anything, so this
-    // costs nothing when the feature is unset.
+    // comment for the full race this closes). v1.2.0 final review I1: release_model() joins the
+    // pool the same way, but restores the working-set baseline only if this model owns the growth
+    // (llama-server's no_alloc memory-check probe is freed before the real model's floor lock and
+    // never owns it). aidev_ramtier::release_model() checks AIDEV_RAM_TIER before doing anything,
+    // so this costs nothing when the feature is unset (rule 1 in BRIEF.md).
     aidev_ramtier::release_model(this);
 
     for (auto * lora : loras) {
@@ -1641,6 +1641,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM_TOPK, hparams.expert_weights_norm_topk, false);
+    {   // DLD proof of path, at the server's default log level: per-layer counts that differ, and the norm key
+        bool differs = false;
+        std::string counts;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            differs |= hparams.n_expert_used_arr[il] != hparams.n_expert_used_arr[0];
+            counts += std::to_string(hparams.n_expert_used_arr[il]) + (il + 1 < hparams.n_layer_all ? "," : "");
+        }
+        if (differs || hparams.expert_weights_norm_topk > 0) {
+            LLAMA_LOG_WARN("%s: DLD: per-layer expert_used_count = %s; expert_weights_norm_topk = %u\n", __func__,
+                    counts.c_str(), hparams.expert_weights_norm_topk);
+        }
+    }
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
@@ -2030,17 +2043,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // permanently locked in the consequences of) a floor of zero. This point, immediately after
     // done_getting_tensors(), is the earliest moment every tensor's size is known, which empirical
     // re-measurement confirmed precedes that first register_layer() call. All three calls are
-    // no-ops when AIDEV_RAM_TIER is unset.
-    // floor_counts_tensor() gates which tensors actually count -- a routed-expert tensor never
-    // did (register_layer() tracks those separately), and a tensor that is itself read lazily
-    // (today, only per_layer_token_embd.weight can be) is excluded too whenever lazy mode is
-    // actually on for it (ml.lazy.has(), the loader's own authoritative per-tensor answer) -- a
-    // lazily-read tensor's rows come in on demand per token, so it was never really part of the
-    // always-resident floor the way an ordinary dense/attention/output tensor is. This stays a
-    // no-op (identical floor) whenever AIDEV_RAM_TIER is unset.
-    // Row-lookup tables are never floor, whatever the lazy mode (low-memory mode runs
-    // --lazy-mode off, which made the 11.5 GB per_layer_token_embd.weight count as floor and
-    // collapsed the expert budget to 256 MiB on a 16 GB PC). token_embd.weight is a row lookup
+    // no-ops when AIDEV_RAM_TIER is unset (rule 1 in BRIEF.md).
+    // aidevgenengine v1.2.0 Task 3 ("RAM-tier fixes"): floor_counts_tensor() now gates which
+    // tensors actually count -- a routed-expert tensor never did (register_layer() tracks those
+    // separately), and, new in this patch, a tensor that is itself read lazily (today, only
+    // per_layer_token_embd.weight can be, see engine_code_facts.md Q4) is excluded too whenever
+    // lazy mode is actually on for it (ml.lazy.has(), the loader's own authoritative per-tensor
+    // answer) -- a lazily-read tensor's rows come in on demand per token, so it was never really
+    // part of the always-resident floor the way an ordinary dense/attention/output tensor is.
+    // No-op (identical floor) whenever AIDEV_RAM_TIER is unset, same as before this patch.
+    // v1.2.0 final review C1: row-lookup tables are never floor, whatever the lazy mode (low-memory
+    // mode runs --lazy-mode off, which made the 11.5 GB per_layer_token_embd.weight count as floor
+    // and collapsed the expert budget to 256 MiB on a 16 GB PC). token_embd.weight is a row lookup
     // only when the model has its own output head; with a tied output (output is token_embd) the
     // output matmul reads it all every token, so it stays floor -- see floor_counts_tensor().
     const bool aidev_tok_embd_lookup_only =
@@ -2068,8 +2082,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    // aidevgenengine: previously this passed prefetch=true unconditionally here, regardless of
-    // model size vs. any RAM budget. When the RAM tier is on, skip the whole-file prefetch if this
+    // aidevgenengine v1.2.0 Task 3 ("RAM-tier fixes"): today's code (before this patch) passed
+    // prefetch=true unconditionally here, regardless of model size vs. any RAM budget
+    // (engine_code_facts.md Q3). When the RAM tier is on, skip the whole-file prefetch if this
     // model's bytes -- everything init_mappings() would actually walk, i.e. the whole file minus
     // whatever the lazy loader already excludes as a lazy-read range (ml.lazy.has(); NOT the same
     // exclusion as floor_counts_tensor()'s routed-expert case just above -- a routed expert
@@ -2271,7 +2286,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
-    // aidevgenengine: lock the always-read ("floor") tensors
+    // aidevgenengine v1.2.0 Task 3 ("RAM-tier fixes"): lock the always-read ("floor") tensors
     // resident, independent of the expert-residency budget -- these are read every token
     // regardless of which experts are hot, so they should never be the thing a tight budget
     // leaves unpinned. Must run here, after load_all_data()/apply_merged_gate_up_exps()/
@@ -2281,10 +2296,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // early instead, before this point). Only ever touches a host-backed tensor's pointer (a
     // tensor offloaded to a non-CPU device has nothing for VirtualLock to act on). No-op whenever
     // AIDEV_RAM_TIER is unset -- identical output to before this patch.
-    // Same floor rule as the sizing pass (row-lookup tables are never
+    // v1.2.0 final review C1: same floor rule as the sizing pass (row-lookup tables are never
     // locked), and the total locked is capped at current_floor_lock_limit_bytes() (the auto
     // budget's pre-floor term minus the 256 MiB expert minimum), so the floor lock can never pin
-    // the RAM the rest of the PC needs. This model becomes the owner of the working-set growth,
+    // the RAM the rest of the PC needs. I1: this model becomes the owner of the working-set growth,
     // so only its own teardown (release_model()) restores the baseline. A no_alloc load (e.g.
     // llama-server's startup memory check) has no tensor data, registers nothing, and skips this.
     if (aidev_ramtier::enabled()) {
@@ -2843,7 +2858,10 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: f_attn_value_scale    = %.4f\n",   __func__, hparams.f_attn_value_scale);
         LLAMA_LOG_INFO("%s: n_ff                  = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_ff(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_expert              = %u\n",     __func__, hparams.n_expert);
-        LLAMA_LOG_INFO("%s: n_expert_used         = %u\n",     __func__, hparams.n_expert_used());
+        LLAMA_LOG_INFO("%s: n_expert_used         = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_expert_used(il); }, hparams.n_layer_all).c_str());
+        if (hparams.expert_weights_norm_topk > 0) {
+            LLAMA_LOG_INFO("%s: expert_weights_norm_topk = %u\n", __func__, hparams.expert_weights_norm_topk);
+        }
         LLAMA_LOG_INFO("%s: n_expert_groups       = %d\n",     __func__, hparams.n_expert_groups);
         LLAMA_LOG_INFO("%s: n_group_used          = %d\n",     __func__, hparams.n_group_used);
         LLAMA_LOG_INFO("%s: causal attn           = %d\n",     __func__, hparams.causal_attn);
@@ -3080,6 +3098,13 @@ const ggml_tensor * llama_model::get_tensor(const char * name) const {
     return it->second;
 }
 
+ggml_tensor * llama_model::get_tensor_mut(const char * name) {
+    // deliberate const_cast: get_tensor() is the single lookup implementation; this just
+    // widens the result for the one caller (mtp-override) that needs to write tensor data
+    // in place post-load, so the two never drift apart.
+    return const_cast<ggml_tensor *>(get_tensor(name));
+}
+
 int32_t llama_model::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
     if (ids == nullptr || n_ids <= 0) {
         // the rows stay allocated until the model is freed
@@ -3309,6 +3334,13 @@ int32_t llama_model::set_moe_experts_per_layer(const char * spec) {
         hparams.n_expert_used_arr[il] = k[il];
     }
 
+    std::string counts;
+    for (uint32_t il = 0; il < n_layer_all; ++il) {
+        counts += std::to_string(k[il]) + (il + 1 < n_layer_all ? "," : "");
+    }
+    LLAMA_LOG_WARN("%s: DLD: per-layer expert_used_count set at load = %s; expert_weights_norm_topk = %u\n", __func__,
+            counts.c_str(), hparams.expert_weights_norm_topk);
+
     return 0;
 }
 
@@ -3395,7 +3427,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached. Unset or 0:
+// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached (BRIEF.md rule 1). Unset or 0:
 // today's code path, byte-for-byte unchanged (the qwen4exp Gated DeltaNet recurrent state, s_l[il],
 // stays GGML_TYPE_F32). Set to 1: that same state tensor (and its rs_replay pending-input snapshots
 // spk_l/spv_l/spgb_l, which share type_s) are allocated GGML_TYPE_F16 instead, roughly halving the

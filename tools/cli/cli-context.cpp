@@ -1,6 +1,7 @@
 #include "cli-context.h"
 #include "cli-ui.h"
 
+#include "aidevgen-version.h"
 #include "arg.h"
 #include "base64.hpp"
 #include "log.h"
@@ -428,6 +429,7 @@ int cli_context::run() {
     banner += "\n";
     banner += LLAMA_ASCII_LOGO;
     banner += "\n";
+    banner += "aidevgen   : " + std::string(AIDEVGEN_VERSION) + "\n";
     banner += "build      : " + build_info + "\n";
     banner += "model      : " + model_name + "\n";
     if (!model_ftype.empty()) {

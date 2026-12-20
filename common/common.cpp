@@ -11,6 +11,7 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "mtp-override.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "unicode.h"
@@ -563,8 +564,8 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     }
 
     // AIDEV_AUTO_TOPOLOGY ("topopin"): read once and cached, rule 1 pattern. Generalizes the
-    // machine-specific "T2" thread-mask setting (round 9/10 thread screening) into a
-    // topology-aware auto-pinning
+    // machine-specific "T2" thread-mask setting (round 9/10 thread screening,
+    // engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-aware auto-pinning
     // mechanism -- see common/aidev-topology.h for the full design and the real-hardware
     // findings it is grounded in. PLACEMENT ONLY: runs AFTER cpuparams.n_threads has already
     // been resolved above (whether that came from an explicit -t, a role_model copy, or the
@@ -1639,6 +1640,15 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
+    }
+
+    // patch the drafter head (block-N MTP/nextn tensors) from a companion GGUF, if requested
+    if (!params.mtp_override_path.empty()) {
+        std::string error;
+        if (!aidev_apply_mtp_override(model, params.mtp_override_path, error)) {
+            COM_ERR("%s\n", error.c_str());
+            return;
+        }
     }
 
     // updates params.sampling
