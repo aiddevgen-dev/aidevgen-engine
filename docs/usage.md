@@ -202,11 +202,17 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
   machine from the original ten, plus 3 more added since that add roughly +28-30% long-prompt
   processing speed, bit-identical) — identical output either way. Leave any of them out and that
   part simply runs the plain code path.
-- `--dld-profile NAME` and `--mtp-override FILE` (currently measured on **Durian only** — see its
-  own model card): a single flag to pick a speed/quality recipe, and a flag to swap in an updated
-  speculative-decoding drafter head. Both are aidevgen-engine-only; other engines ignore
-  `--dld-profile`/`--mtp-override` entirely (they won't even recognize the flags) and plain-ignore
-  the `AIDEV_*` lines.
+- `--dld-profile NAME` and `--mtp-override FILE` (measured on Durian, Mango, Cherry, and Kiwi — see
+  each model's own card for its numbers): a single flag to pick a speed/quality recipe, and a flag
+  to swap in an updated speculative-decoding drafter head. `--mtp-override` is lossless on every
+  model by construction (speculative decoding's own verification guarantees identical final output
+  regardless of drafter quality). `--dld-profile`'s 8 recipes are **not all the same kind of
+  change**: `exact` is lossless everywhere; `high`/`balanced` carry a real, measured (KL-checked)
+  quality cost that differs per model — check the specific model's card, don't assume one model's
+  number applies to another; `fast`/`faster`/`turbo`/`turbo_plus` are research-only (real speed, no
+  accuracy check at all); `extra_fast` is known broken (loops) on every model, a generic engine bug.
+  Both flags are aidevgen-engine-only; other engines ignore `--dld-profile`/`--mtp-override`
+  entirely (they won't even recognize the flags) and plain-ignore the `AIDEV_*` lines.
 - `-dev none` on CPU: the download bundles GPU backends too; this keeps all work on the processor.
   On GPU use `-dev CUDA0` or `-dev Vulkan0`.
 - `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` (GPU): routed experts stay in system RAM, the
@@ -261,6 +267,11 @@ export AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1
   --ctx-checkpoints 1 --cache-ram 0 \
   --port 8080 --host 127.0.0.1 --cors-origins localhost
 ```
+
+**Not yet using `--mtp-override` or speculative decoding here, on purpose.** Both are safe and
+recommended on the main Kiwi command (see its own model card), but their RAM impact specifically
+*inside* this already-tightest low-memory budget (16-26 GB total) hasn't been verified yet — don't
+add them to this exact command until that's checked. This is a real open gap, not an oversight.
 
 ### Low-core-count PCs (4-6 cores, Intel or AMD/Ryzen)
 

@@ -1,13 +1,5 @@
 ![aidevgen](docs/assets/aidevgen-banner.png)
 
-> 🚧 **Actively publishing.** aidevgen is rolling out its full engine and model lineup on GitHub and
-> Hugging Face right now. The speed you see here comes directly from that engine work, and every
-> optimization is checked against the original model before release, so output quality is preserved.
->
-> **Please hold off on filing Issues** while we finish the initial publish — we aren't triaging them
-> yet. Reach us at [hello@aidevgen.org](mailto:hello@aidevgen.org) or
-> [aidevgen.org/getintouch](https://aidevgen.org/getintouch/).
-
 # aidevgen engine
 
 **Run Qwen4-35B-A3B locally with llama.cpp.** A llama.cpp fork for fast, verified local LLM
@@ -30,6 +22,24 @@ These numbers are measured, not estimated, and are specific to the hardware list
 checked against the raw benchmark data behind it. **No numbers are published for any other
 hardware** — if your CPU or GPU isn't listed, treat these as directional,
 not a guarantee.
+
+### v1.2.1: `--dld-profile` + `--mtp-override`, all 4 models, Ryzen 9 5900X / RTX 3060 12 GB
+
+Decode speed gain from `--dld-profile balanced --mtp-override` vs. plain, 8-prompt chat/code/math/
+prose mix, quiet machine. Durian: 2 alternating cycles. Mango/Cherry/Kiwi: one clean pass each, not
+yet alternating-cycle-confirmed the way Durian's number is (see each model's own card):
+
+| Model | CPU | GPU |
+|---|---|---|
+| Mango | **+32.7%** | **+30.9%** |
+| Kiwi | **+23.3%** | **+27.3%** |
+| Cherry | **+22.5%** | **+20.5%** |
+| Durian | **+9.4%** (`--mtp-override` alone — see its own card for the profile breakdown) | **+9.1%** alone, **+19.3%** with `--dld-profile balanced` |
+
+See each model's own card for the full per-profile table (quality cost, which tiers are
+lossless/checked/research-only) and the exact commands.
+
+### Previous rounds
 
 | Area | Result | Hardware |
 |---|---|---|
