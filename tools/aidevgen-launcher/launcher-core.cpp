@@ -40,6 +40,11 @@ static const uint64_t DURIAN_MIN_RAM  = 32 * GiB;
 static const uint64_t TERNBERRY_MIN_RAM  = 23 * GiB + 512 * MiB; // "24 GB"
 static const uint64_t TERNBERRY_MIN_VRAM = 11 * GiB;       // a "12 GB" card, not just an "8 GB" one
 static const int      MOE_CACHE_CAP   = 7488; // MiB
+// CUDA: the cache gets the free video memory that the rest of the model does not need
+static const int      CUDA_CACHE_CAP     = 7056; // MiB, the largest size measured
+static const int      CUDA_CACHE_RESERVE = 4000; // MiB for the other weights, the buffers and the drafter
+static const int      CUDA_CACHE_FLOOR   = 1000; // MiB, the smallest size measured
+static const int      CUDA_CACHE_SMALL   = 1500; // MiB, below this the CPU computes a share of the experts
 // the engine keeps up to 8 GiB of old prompts in RAM by default (common.h:669); --cache-ram sizes that
 // down from free RAM instead, so a tight PC isn't left thrashing on a model that barely fits (upstream
 // issue #33970: 30 GB RAM, mmap'd experts, 3s -> 364s per request until --cache-ram 0)
@@ -132,6 +137,11 @@ static int moe_cache_mib(uint64_t vram_free) {
     return (int) std::min<uint64_t>((uint64_t) MOE_CACHE_CAP, mib);
 }
 
+static int cuda_moe_cache_mib(uint64_t vram_free) {
+    const int64_t left = (int64_t) (vram_free / MiB) - CUDA_CACHE_RESERVE;
+    return (int) std::max<int64_t>(CUDA_CACHE_FLOOR, std::min<int64_t>(CUDA_CACHE_CAP, left));
+}
+
 // the GPU of one backend with the most VRAM, at least min_vram; nullptr if none
 static const hw_info::gpu * best_gpu(const hw_info & hw, const std::string & backend, uint64_t min_vram) {
     const hw_info::gpu * best = nullptr;
@@ -164,6 +174,14 @@ static launch_plan gpu_plan(const hw_info::gpu & g, const hw_info & hw) {
     p.device           = g.dev_name;
     pick_threads(p, hw);
     p.moe_cache_mib    = moe_cache_mib(g.vram_free);
+    if (g.backend == "CUDA") {
+        p.moe_cache_mib = cuda_moe_cache_mib(g.vram_free);
+        // the card does the work: more reply threads only wait for it
+        const bool small = p.moe_cache_mib < CUDA_CACHE_SMALL;
+        const int  cores = p.threads_batch > 0 ? p.threads_batch : p.threads;
+        p.threads       = small ? std::min(6, cores) : 1;
+        p.threads_batch = std::min(small ? 6 : 8, cores);
+    }
     p.prompt_cache_mib = cache_ram_mib(model_kind::cherry, hw.ram_bytes, false); // never low-RAM
     return p;
 }
@@ -262,13 +280,13 @@ std::string model_speed_text(model_kind m) {
 
 std::string model_quality_text(model_kind m) {
     // KL divergence vs the unquantized base model, this project's own measured figures (lower = closer).
-    // The default launch is now --dld-profile balanced (user decision), which adds its own small KL
+    // The default launch is --dld-profile balanced (user decision), which adds its own small KL
     // cost on top of each model's own base quantization -- these figures are the balanced-profile
-    // numbers (what the launcher actually runs by default), with the lossless --exact figure noted too.
+    // numbers, with the lossless --exact figure noted too. CUDA plans always run exact.
     switch (m) {
         case model_kind::mango:     return "lower quality (KL 0.195 vs base; 0.099 with --exact)";
         case model_kind::kiwi:      return "lower quality (1-bit, KL 0.343 vs base; 0.302 with --exact)";
-        case model_kind::cherry:    return "lower quality (KL 0.186 vs base; 0.092 with --exact)";
+        case model_kind::cherry:    return "lower quality (KL 0.092 vs base on NVIDIA cards, 0.186 on others)";
         case model_kind::durian:    return "lower quality, uncensored safety behavior (KL 0.269 vs base; 0.201 with --exact)";
         case model_kind::ternberry: return "lower quality (ternary, KL 0.651 vs base; 0.586 with --exact)";
         case model_kind::none:      break;
@@ -539,6 +557,8 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
 #endif
     };
 
+    const bool cuda = p.model == model_kind::cherry && p.backend == "CUDA";
+
     if (!p.cpu_mask_batch.empty()) {
         // prompt reading only, on hybrid CPUs' P-cores; reply threads above are untouched (non-strict
         // default - no --cpu-strict-batch - so the OS still picks which P-core logical CPU each thread
@@ -547,6 +567,9 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
         args.push_back(std::to_string(p.threads_batch));
         args.push_back("-Cb");
         args.push_back(p.cpu_mask_batch);
+    } else if (cuda && p.threads_batch > 0) {
+        args.push_back("-tb");
+        args.push_back(std::to_string(p.threads_batch));
     }
 
     if (p.low_ram) {
@@ -555,17 +578,30 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
     }
 
     if (p.model == model_kind::cherry) {
-        const std::vector<std::string> gpu = {
+        std::vector<std::string> gpu = {
             "-fa", "on",
             "-ub", "1024",
+        };
+        if (cuda) {
+            // keeps the experts of the drafter (block 40) on the card. The first -ot that matches wins: keep before -cmoe
+            gpu.push_back("-ot");
+            gpu.push_back("blk\\.40\\.ffn_.*_exps=" + p.device);
+        }
+        const std::vector<std::string> cache = {
             "-cmoe",
             "--moe-cache-mib", std::to_string(p.moe_cache_mib),
-            "--moe-cache-cpu-share", "0",
+            "--moe-cache-cpu-share", cuda && p.moe_cache_mib < CUDA_CACHE_SMALL ? "0.25" : "0",
             "--spec-type", "draft-mtp,ngram-mod",
             "--spec-draft-n-max", "2",
             "--spec-draft-p-min", "0",
             "--spec-draft-n-ubatch", "32",
         };
+        gpu.insert(gpu.end(), cache.begin(), cache.end());
+        if (cuda) {
+            // idle threads sleep, they do not spin while the card computes
+            gpu.push_back("--poll");
+            gpu.push_back("0");
+        }
         args.insert(args.end(), gpu.begin(), gpu.end());
     } else if (!p.low_ram) {
         const std::vector<std::string> cpu = {
@@ -601,9 +637,10 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
     // default launch = the fastest measured config, zero env vars/flags required (user decision);
     // --exact on the aidevgen command line swaps this to the lossless profile instead. Applies to
     // every model/device, including low_ram -- balanced is still measured faster there too; only the
-    // --spec-* drafting flags above are dropped for low_ram, unrelated to this flag.
+    // --spec-* drafting flags above are dropped for low_ram, unrelated to this flag. CUDA plans are
+    // always exact: balanced is only 6% faster there and less accurate
     args.push_back("--dld-profile");
-    args.push_back(p.exact_mode ? "exact" : "balanced");
+    args.push_back(p.exact_mode || cuda ? "exact" : "balanced");
 
     const std::vector<std::string> net = {
         "--port", std::to_string(port),
@@ -1301,8 +1338,9 @@ std::string help_text() {
         "                      1 to 256); also turns off the automatic prompt-reading speedup on hybrid\n"
         "                      Intel processors\n"
         "  --benchmark         run a few test prompts and write a speed report, then exit (no chat)\n"
-        "  --exact             identical output every time, at the cost of some speed (the default is\n"
-        "                      a fast mode with a small, measured quality cost)\n"
+        "  --exact             identical output every time, at the cost of some speed (NVIDIA cards\n"
+        "                      always run this way; elsewhere the default is a fast mode with a\n"
+        "                      small, measured quality cost)\n"
         "\n"
         "How aidevgen chooses (first row that fits wins):\n"
         "  1. NVIDIA graphics card (CUDA) with at least 8 GB of video memory, and at least 24 GB of RAM\n"

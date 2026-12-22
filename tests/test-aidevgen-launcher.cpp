@@ -112,20 +112,36 @@ static void test_choose_cuda_12gb_64gb() {
     CHECK(p.model == model_kind::cherry);
     CHECK(p.backend == "CUDA");
     CHECK(p.device == "CUDA0");
-    CHECK(p.moe_cache_mib == 6758); // floor(0.6 * 11264)
+    CHECK(p.moe_cache_mib == 7056); // 11264 - 4000 is over the cap
+    CHECK(p.threads == 1);
+    CHECK(p.threads_batch == 8);
     CHECK(!p.reason.empty());
 }
 
-static void test_choose_cuda_cap_7488() {
+static void test_choose_cuda_cap() {
     auto p = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 20 * GiB, 24 * GiB) }));
     CHECK(p.model == model_kind::cherry);
-    CHECK(p.moe_cache_mib == 7488);
+    CHECK(p.moe_cache_mib == 7056);
 }
 
 static void test_choose_cache_floor() {
-    // 0.6 * 8000.5 MiB = 4800.3 -> 4800
+    // CUDA: 8000.5 MiB - 4000 -> 4000. Vulkan: 0.6 * 8000.5 MiB = 4800.3 -> 4800
     auto p = choose(make_hw(64 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 8000 * MiB + MiB / 2, 12 * GiB) }));
-    CHECK(p.moe_cache_mib == 4800);
+    CHECK(p.moe_cache_mib == 4000);
+    auto vk = choose(make_hw(64 * GiB, 8, false, { make_gpu("Vulkan", "Vulkan0", 8000 * MiB + MiB / 2, 12 * GiB) }));
+    CHECK(vk.moe_cache_mib == 4800);
+}
+
+static void test_choose_cuda_little_free_vram() {
+    // other programs hold most of the card: the smallest cache, and the CPU computes a share of the experts
+    auto p = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 4000 * MiB, 12 * GiB) }));
+    CHECK(p.moe_cache_mib == 1000);
+    CHECK(p.threads == 6);
+    CHECK(p.threads_batch == 6);
+    auto args = build_args(p, 8080, "D:/x");
+    CHECK(has_pair(args, "--moe-cache-cpu-share", "0.25"));
+    CHECK(has_pair(args, "-t", "6"));
+    CHECK(has_pair(args, "-tb", "6"));
 }
 
 static void test_choose_vulkan_when_no_cuda() {
@@ -181,7 +197,7 @@ static void test_choose_vram_8gb_class() {
     auto p8 = choose(make_hw(32 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 8191 * MiB) }));
     CHECK(p8.model == model_kind::cherry);
     CHECK(p8.device == "CUDA0");
-    CHECK(p8.moe_cache_mib == 4300); // the cache still follows FREE VRAM: floor(0.6 * 7168)
+    CHECK(p8.moe_cache_mib == 3168); // the cache still follows FREE VRAM: 7168 - 4000
 
     auto vk8 = choose(make_hw(32 * GiB, 8, false, { make_gpu("Vulkan", "Vulkan0", 7 * GiB, 8191 * MiB) }));
     CHECK(vk8.model == model_kind::cherry);
@@ -340,7 +356,7 @@ static void test_threads() {
     CHECK(choose(make_hw(48 * GiB, 2,  true,  {})).threads == 4);
     CHECK(choose(make_hw(48 * GiB, 12, false, {})).threads == 12);
     // the GPU plan uses the same thread rule
-    CHECK(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })).threads == 12);
+    CHECK(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })).threads == 1);
 }
 
 static void test_threads_physical_cores() {
@@ -785,11 +801,15 @@ static void test_build_args_cuda_cherry() {
     CHECK(has_pair(args, "-c", "8192"));
     CHECK(has_pair(args, "-np", "1"));
     CHECK(has_token(args, "--jinja"));
-    CHECK(has_pair(args, "-t", "12"));
+    CHECK(has_pair(args, "-t", "1"));
+    CHECK(has_pair(args, "-tb", "8"));
+    CHECK(has_pair(args, "--poll", "0"));
+    CHECK(has_pair(args, "-ot", "blk\\.40\\.ffn_.*_exps=CUDA0"));
+    CHECK(std::find(args.begin(), args.end(), "blk\\.40\\.ffn_.*_exps=CUDA0") < std::find(args.begin(), args.end(), "-cmoe"));
     CHECK(has_pair(args, "-fa", "on"));
     CHECK(has_pair(args, "-ub", "1024"));
     CHECK(has_token(args, "-cmoe"));
-    CHECK(has_pair(args, "--moe-cache-mib", "6758"));
+    CHECK(has_pair(args, "--moe-cache-mib", "7056"));
     CHECK(has_pair(args, "--moe-cache-cpu-share", "0"));
     CHECK(has_pair(args, "--spec-type", "draft-mtp,ngram-mod"));
     CHECK(has_pair(args, "--spec-draft-n-max", "2"));
@@ -801,13 +821,13 @@ static void test_build_args_cuda_cherry() {
     // CPU-only drafter flags must not leak into the GPU plan
     CHECK(!has_token(args, "--spec-draft-vocab"));
     CHECK(!has_token(args, "--spec-draft-n-min"));
-    CHECK(has_pair(args, "--dld-profile", "balanced"));
+    CHECK(has_pair(args, "--dld-profile", "exact"));
     // 64 GiB RAM - Cherry's file - 8 GiB headroom is well past the cap
     CHECK(has_pair(args, "--cache-ram", "8192"));
 #ifdef _WIN32
-    CHECK(args.size() == 50); // exe + 41 GPU tokens + --dld-profile balanced + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+    CHECK(args.size() == 56); // exe + 47 GPU tokens + --dld-profile exact + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
 #else
-    CHECK(args.size() == 48); // exe + 41 tokens of the verified GPU config + --dld-profile balanced + --cache-ram N + --cors-origins localhost
+    CHECK(args.size() == 54); // exe + 47 tokens of the verified GPU config + --dld-profile exact + --cache-ram N + --cors-origins localhost
 #endif
 }
 
@@ -1123,7 +1143,7 @@ static void test_parse_list_devices() {
     }
     // the plan from this list is the same as from the old in-process probe
     const auto p = choose(make_hw(64 * GiB, 24, true, gpus));
-    CHECK(p.model == model_kind::cherry && p.device == "CUDA0" && p.moe_cache_mib == 6748);
+    CHECK(p.model == model_kind::cherry && p.device == "CUDA0" && p.moe_cache_mib == 7056);
 
     // a description with parentheses keeps them; the memory is the last "(... MiB, ... MiB free)"
     const auto odd = parse_list_devices({ "Available devices:", "  Vulkan0: AMD Radeon RX 7800 XT (RADV NAVI32) (16368 MiB, 15000 MiB free)" });
@@ -1249,8 +1269,8 @@ static void test_force_override() {
     CHECK(cuda.model == model_kind::cherry);
     CHECK(cuda.backend == "CUDA");
     CHECK(cuda.device == "CUDA0");
-    CHECK(cuda.moe_cache_mib == 6758);
-    CHECK(cuda.threads == 12);
+    CHECK(cuda.moe_cache_mib == 7056);
+    CHECK(cuda.threads == 1);
 
     auto vk = force_plan("vulkan-cherry", hw);
     CHECK(vk.model == model_kind::cherry);
@@ -2196,8 +2216,9 @@ static void test_disk_kind_from_sysfs() {
 
 int main() {
     test_choose_cuda_12gb_64gb();
-    test_choose_cuda_cap_7488();
+    test_choose_cuda_cap();
     test_choose_cache_floor();
+    test_choose_cuda_little_free_vram();
     test_choose_vulkan_when_no_cuda();
     test_choose_prefers_cuda_over_vulkan();
     test_choose_picks_biggest_cuda_card();

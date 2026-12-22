@@ -6,15 +6,15 @@ is expected to work but was not measured. **The Linux build has no speed measure
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
 **Which version do I have?** Run `aidevgen.exe --version` (or `llama-server.exe --version`).
-This guide describes the **current release, v1.2.2** — anywhere it says "as of v1.2.2" or
-"requires v1.2.2", that behavior does **not** exist on an older build; if `--version` doesn't
-print `aidevgen: 1.2.2` or newer, download the
+This guide describes the **current release, v1.2.3**. Anywhere it says "as of v1.2.2" or
+"requires v1.2.2", that behavior does **not** exist on a build older than v1.2.2. If `--version`
+doesn't print `aidevgen: 1.2.3` or newer, download the
 [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.
+On **v1.2.2 or older** under Linux, the first model download fails on a standard Ubuntu with
+`SSL server verification failed`; v1.2.3 fixes it.
 Still on **v1.2.1**: it works, but a startup crash in it was fixed in v1.2.2 (see that
-release's own notes for the one-line workaround if you can't upgrade right away), and v1.2.1
-does not have v1.2.2's automatic speed defaults, model-choice menu, or Ternberry support —
-upgrading, rather than manually replicating v1.2.2's behavior on v1.2.1, is the best way to get
-everything below.
+release's own notes for the one-line workaround if you can't upgrade right away), and it does not
+have the automatic speed defaults, model-choice menu, or Ternberry support added in v1.2.2.
 
 ## 1. Easiest way: download, double-click, chat
 
@@ -176,52 +176,88 @@ Use the same two commands for any other CPU variant — just change the `-hf` re
 
 On PCs with less than about 40 GB of RAM, add `--cache-ram 0` (the default 8 GB prompt cache competes with the model for RAM).
 
-### GPU: the "max-speed" setup — 59-68 tok/s on an RTX 3060 via NVIDIA CUDA, about 40 tok/s via Vulkan (Windows)
+### NVIDIA GPU: the "max-speed" setup
 
-Same flags on both operating systems; the tok/s figures are from the Windows build — Linux has no
-speed measurements yet, only functional testing in a clean Ubuntu 22.04 container. Use
-`-dev CUDA0` on an NVIDIA GPU, or `-dev Vulkan0` on an AMD/Intel GPU — everything else about the
-command is identical.
+Same flags on both operating systems; the tok/s figures below are from the **Windows** build. The
+Linux build has no speed measurements yet — only functional testing in a clean Ubuntu 22.04
+container.
 
-Windows — save as `run-gpu.bat` in the aidevgen folder and double-click it:
+Windows — save this as a `.bat` file in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
 "%~dp0llama-server.exe" -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 ^
   -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
-  -c 8192 -t 8 -fa on -ub 1024 ^
+  -c 8192 -t 1 -tb 8 --poll 0 -fa on -ub 1024 --dld-profile exact ^
+  --port 8080 --host 127.0.0.1 --cors-origins localhost ^
+  -ot "blk\.40\.ffn_.*_exps=CUDA0" ^
+  -cmoe --moe-cache-mib 7056 --moe-cache-cpu-share 0 ^
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
+pause
+```
+
+Linux:
+
+```sh
+cd "$(dirname "$0")"
+./llama-server -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 \
+  -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
+  -c 8192 -t 1 -tb 8 --poll 0 -fa on -ub 1024 --dld-profile exact \
+  --port 8080 --host 127.0.0.1 --cors-origins localhost \
+  -ot "blk\.40\.ffn_.*_exps=CUDA0" \
+  -cmoe --moe-cache-mib 7056 --moe-cache-cpu-share 0 \
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
+```
+
+On the reference RTX 3060, on Windows, the Mango model ran at 84 tok/s with these v1.2.3
+settings and the optional drafter file, against 66 tok/s with v1.2.2 and its settings. The Cherry model was not measured
+again for v1.2.3 (v1.2.2 ran it at about 59 tok/s with the older settings).
+
+- `--moe-cache-mib 7056` suits a 12 GB card. Use your free video memory in MiB minus 4000. If that
+  is below 1500, add `--moe-cache-cpu-share 0.25` and use `-t 6 -tb 6`.
+- `-t 1` is on purpose: the card does the work, and more threads only wait for it.
+- The `-ot` line must come before `-cmoe`. With a second card, use its name in place of `CUDA0`.
+
+No `AIDEV_*` environment variables are needed for this GPU profile.
+
+### AMD or Intel GPU (Vulkan)
+
+The NVIDIA settings above are for CUDA only. For Vulkan, use this command. Save it as a
+`.bat` file in the aidevgen folder and double-click it:
+
+```bat
+cd /d "%~dp0"
+"%~dp0llama-server.exe" -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev Vulkan0 ^
+  -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 ^
+  -c 8192 -t 12 -fa on -ub 1024 ^
   --port 8080 --host 127.0.0.1 --cors-origins localhost ^
   -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 ^
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 pause
 ```
 
-Linux — save as `run-gpu.sh`, `chmod +x run-gpu.sh`, then run it:
+(Linux: `./llama-server` with the same flags, as in the NVIDIA example above. Same caveat as
+elsewhere in this section: the numbers below are from the **Windows** build; Linux has no speed
+measurements yet, only functional testing in a clean Ubuntu 22.04 container.)
 
-```sh
-cd "$(dirname "$0")"
-./llama-server -hf aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF -dev CUDA0 \
-  -ngl 99 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr --jinja -np 1 \
-  -c 8192 -t 8 -fa on -ub 1024 \
-  --port 8080 --host 127.0.0.1 --cors-origins localhost \
-  -cmoe --moe-cache-mib 7488 --moe-cache-cpu-share 0 \
-  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
-```
+On the reference RTX 3060 through Vulkan, on Windows, this ran the Cherry model at about 40 tok/s,
+against about 59 tok/s for the CUDA path on the same test. Quality matched: KL divergence vs the
+original model 0.087 (89.6% same top token), against 0.086 (89.5%) for CUDA. Output is not
+byte-identical to CUDA (different GPU kernels round differently). Lower `--moe-cache-mib` on cards
+with less memory.
+AMD and Intel GPUs were not measured.
 
-No `AIDEV_*` environment variables are needed on the GPU. **Note:** the v1.2.2 architecture-based
-auto-default described above is keyed only on `general.architecture = qwen4exp`, not on CPU vs.
-GPU — confirmed in source, it also sets `AIDEV_SPEC_GATE=1` automatically on a GPU run of these
-models unless you set it yourself. Whether `AIDEV_SPEC_GATE` actually helps or hurts on GPU has
-not been separately measured; this is a known open question, not a recommendation either way. If
-you hit a GPU speed or quality regression after upgrading to v1.2.2, try `set AIDEV_SPEC_GATE=0`
-(or `export AIDEV_SPEC_GATE=0`) before launching to rule it out. For an AMD or Intel GPU, use the
-exact same command with `-dev Vulkan0` in place of `-dev CUDA0`.
+**Note:** the automatic speed defaults described above are keyed only on
+`general.architecture = qwen4exp`, not on CPU or GPU, so they also set `AIDEV_SPEC_GATE=1` on a GPU
+run of these models unless you set it yourself. Whether that helps or hurts on a GPU has not been
+separately measured. If you see a GPU speed or quality problem, try `set AIDEV_SPEC_GATE=0`
+(or `export AIDEV_SPEC_GATE=0`) before launching to rule it out.
 
 ### Settings that matter
 
-- `-t`: set it to your processor's number of **physical** cores (not threads/logical processors);
-  on the 12-core reference CPU, 8 was fastest — try a value at or a little below your core count.
-  (The examples above use 8.)
+- `-t` on CPU: set it to your processor's number of **physical** cores (not threads/logical
+  processors); on the 12-core reference CPU, 8 was fastest, so try a value at or a little below your
+  core count. The NVIDIA command uses `-t 1` on purpose (see above).
 - `--spec-type draft-mtp ...` (plus `--spec-draft-vocab draft_vocab_65536.txt` on CPU): speculative
   decoding with the model's built-in draft head — most of the speed comes from this. Never leave
   it out.
@@ -248,11 +284,12 @@ exact same command with `-dev Vulkan0` in place of `-dev CUDA0`.
 - `-dev none` on CPU: the download bundles GPU backends too; this keeps all work on the processor.
   On GPU use `-dev CUDA0` or `-dev Vulkan0`.
 - `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` (GPU): routed experts stay in system RAM, the
-  most-used ones are cached on the card. N is about 60% of your free video memory: 7488 on a
-  12 GB card (measured). On cards with more video memory a larger N should help (for example
-  about 14000 on a 24 GB card) — untested by this project.
+  most-used ones are cached on the card. On NVIDIA, N is your free video memory in MiB minus
+  4000: 7056 on a 12 GB card (measured). Through Vulkan, the measured value is 7488 on the same
+  card. On cards with more video memory a larger N should help; this project has not tested it.
 - `-ot per_layer_token_embd.weight=CPU -lm none --lazy-mode off -nr -np 1 -c 8192 --jinja` (and on
-  GPU `-ngl 99 -fa on -ub 1024`): part of the measured setup — keep them exactly as shown.
+  GPU `-ngl 99 -fa on -ub 1024`, and on NVIDIA `-tb 8 --poll 0 --dld-profile exact` with the
+  `-ot "blk\.40..."` line): part of the measured setup, so keep them exactly as shown.
 
 ### Mistakes that cost speed
 
@@ -261,10 +298,10 @@ exact same command with `-dev Vulkan0` in place of `-dev CUDA0`.
 | Using upstream llama.cpp, or another llama.cpp build, instead of this download's `llama-server` | No `AIDEV_*` kernels and no draft-vocab support → slower | Run the `llama-server` that ships inside this download |
 | Leaving out the `--spec-*` lines | No speculative decoding → the biggest single loss | Always include the `--spec-type draft-mtp ...` line for your device |
 | CPU without the thirteen `AIDEV_*` lines, on a non-`qwen4exp` model or an aidevgen build older than v1.2.2 | Slower (the original ten measured +13.86% combined; the 3 added since add roughly +28-30% more on long prompts) | On `qwen4exp` models (Mango/Cherry/Kiwi/Durian/Ternberry) with v1.2.2+, this is automatic — nothing to do. Otherwise, set all thirteen `AIDEV_*` variables before launching |
-| `-t` set to the number of threads instead of physical cores | Slower — threads share each core | Use your processor's physical core count, or a little below it |
+| On CPU, `-t` set to the number of threads instead of physical cores | Slower — threads share each core | Use your processor's physical core count, or a little below it |
 | Forgetting `-dev none` on CPU with this download | GPU backends can take part of the work | Always pass `-dev none` for a CPU-only run |
 | GPU without `-cmoe` and a cache size | The model doesn't fit / spills | Add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` |
-| A cache bigger than about 60% of free video memory | Out-of-memory errors | Lower `--moe-cache-mib` |
+| A cache that leaves less than about 4000 MiB of video memory free | Out-of-memory errors | Lower `--moe-cache-mib` |
 | Other programs using the graphics card, or heavy programs running | Slower, and on GPU less room for the cache | Close them before starting |
 | A laptop on battery / power-saving mode | Slower | Plug in and use best-performance power mode |
 | RAM running at its slow default speed, or as a single stick | CPU speed is limited by memory speed | Check Task Manager → Performance → Memory "Speed" and "Slots used"; enable XMP/EXPO in the BIOS |

@@ -80,7 +80,7 @@ struct launch_plan {
     // tiers or extra_fast. Applies even to low_ram (balanced still measured faster there, per the
     // 4-core tester's 5.2 vs 3.5 tok/s); only the --spec-* drafting flags stay off for low_ram, which
     // build_args() already does regardless of this field.
-    bool        exact_mode    = false;
+    bool        exact_mode    = false; // CUDA plans pass exact whatever this says
     std::string reason;             // one plain sentence: why this plan, or why nothing can run
 };
 

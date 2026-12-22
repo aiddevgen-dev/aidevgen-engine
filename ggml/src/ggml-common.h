@@ -74,11 +74,20 @@ typedef sycl::half2 ggml_half2;
 #if defined(GGML_COMMON_DECL)
 
 #ifndef __cplusplus
+#if !defined(__STDC_VERSION__) || (__STDC_VERSION__ < 202311L)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #ifndef static_assert
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201100L)
 #define static_assert(cond, msg) _Static_assert(cond, msg)
 #else
 #define static_assert(cond, msg) struct global_scope_noop_trick
+#endif
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic pop
 #endif
 #endif
 #endif // __cplusplus
@@ -100,6 +109,15 @@ typedef sycl::half2 ggml_half2;
 #define QR2_0 1
 #define QI_PTQ1_S (QK_PTQ1_S / 16)   // CUDA mmvq work unit = 16 weights (vecdotq.cuh)
 #define QR_PTQ1_S 1
+
+#define QI_TQ1_0 (QK_K / 32)
+#define QR_TQ1_0 1
+
+#define QI_TQ2_0 (QK_K / 32)
+#define QR_TQ2_0 1
+
+#define QI_PTQ1_0 (QK_PTQ1_0 / 32)
+#define QR_PTQ1_0 1
 
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
@@ -193,18 +211,6 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
-// PTQ1_0 (PrismML-private ternary, group 128): internal plumbing only, not registered as a ggml
-// type here (no enum value, no type_traits entry) -- Ternberry's n-gram table is Q2_0, not
-// PTQ1_0, so the only thing that needs this struct is PTQ1_S's own test-only encoder and its
-// shared trit-decode helpers. Ported from PrismML-Eng/llama.cpp @ 751851b, ggml/src/ggml-common.h.
-#define QK_PTQ1_0 128
-typedef struct {
-    uint8_t qs[(QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5]; // 24 B, 5 trits per byte -> 120 values
-    uint8_t qh[QK_PTQ1_0/64];                   //  2 B, 4 trits per byte ->   8 values
-    ggml_half d;                                // scale
-} block_ptq1_0;
-static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
-
 // PTQ1_S: the Pack of Pups (LoyalAI) expert format. 128 ternary-coded weights (same base-3 trit
 // packing/element order as PrismML's own PTQ1_0 -- see ptq1_0_trit() in ggml-cpu/arch/x86/quants.c
 // and ggml-cuda/common.cuh, ported from PrismML's fork for this type's own decode) plus one 2-bit
@@ -234,6 +240,11 @@ typedef struct {
     uint8_t qs[QK4_0 / 2]; // nibbles / quants
 } block_q4_0;
 static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "wrong q4_0 block size/padding");
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
 
 #define QK4_1 32
 typedef struct {
@@ -324,6 +335,15 @@ typedef struct {
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
+// Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)
+    uint8_t qh[QK_PTQ1_0 / 64];                       // 4 elements per byte
+    ggml_half d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
+
 //
 // Super-block quantization structures
 //
@@ -391,6 +411,10 @@ typedef struct {
     uint8_t qs[QK_K/2];           // quants, low 4 bits
 } block_q5_K;
 static_assert(sizeof(block_q5_K) == 2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2 + QK_K/8, "wrong q5_K block size/padding");
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 // 6-bit quantization
 // weight is represented as x = a * q

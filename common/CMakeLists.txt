@@ -59,6 +59,8 @@ add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
     aidev-defaults.cpp
     aidev-defaults.h
+    aidev-numa.cpp
+    aidev-numa.h
     aidev-rotation.cpp
     aidev-rotation.h
     aidev-topology.cpp
@@ -202,4 +204,7 @@ target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
+elseif (CMAKE_SYSTEM_NAME MATCHES "OS400")
+    # IBM i PASE provides flock() in libutil.
+    target_link_libraries(${TARGET} PRIVATE util)
 endif()

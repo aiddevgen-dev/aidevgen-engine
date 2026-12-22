@@ -2,6 +2,7 @@
 
 #include "log.h"
 
+#include <fstream>
 #include <cpp-httplib/httplib.h>
 
 #ifdef _WIN32
@@ -256,6 +257,24 @@ static std::pair<httplib::Client, common_http_url> common_http_client(const std:
     }
 
     cli.set_follow_location(true);
+
+#if defined(__linux__) && defined(CPPHTTPLIB_OPENSSL_SUPPORT)
+    // aidevgenengine: the bundled LibreSSL only looks under /usr/local for certificates, which most
+    // distros do not have. Use SSL_CERT_FILE, else the distro's certificate file.
+    if (parts.scheme == "https") {
+        const char * env = std::getenv("SSL_CERT_FILE");
+        for (const char * path : {env ? env : "",
+                                  "/etc/ssl/certs/ca-certificates.crt",  // Debian, Ubuntu, Arch
+                                  "/etc/pki/tls/certs/ca-bundle.crt",    // Fedora, RHEL
+                                  "/etc/ssl/ca-bundle.pem",              // openSUSE
+                                  "/etc/ssl/cert.pem"}) {                // Alpine
+            if (std::ifstream(path).good()) {
+                cli.set_ca_cert_path(path);
+                break;
+            }
+        }
+    }
+#endif
 
     // Honor HTTP_PROXY / HTTPS_PROXY environment variables (both lower- and upper-case).
     auto getenv_s = [](const char * upper, const char * lower) -> std::string {

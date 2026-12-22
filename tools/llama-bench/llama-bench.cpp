@@ -19,6 +19,7 @@
 #include <vector>
 #include <unordered_set>
 
+#include "aidev-numa.h"
 #include "arg.h"
 #include "build-info.h"
 #include "common.h"
@@ -2257,6 +2258,13 @@ int llama_bench(int argc, char ** argv) {
         llama_log_set(llama_null_log_callback, NULL);
     }
     llama_backend_init();
+    {
+        bool chose_cpus = false;
+        for (const auto & mask : params.cpu_mask) {
+            chose_cpus = chose_cpus || mask != "0x0";
+        }
+        aidev_numa_auto(params.numa, chose_cpus);
+    }
     llama_numa_init(params.numa);
 
     if (!set_process_priority(params.prio)) {
@@ -2338,7 +2346,10 @@ int llama_bench(int argc, char ** argv) {
                 llama_model_free(lmodel);
             }
 
-            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            {
+                const aidev_numa_load_scope numa_scope;
+                lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            }
             if (lmodel == NULL) {
                 fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
                 return 1;

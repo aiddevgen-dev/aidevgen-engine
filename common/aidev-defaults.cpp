@@ -2,6 +2,7 @@
 
 #include "aidev-topology.h"
 #include "common.h"
+#include "gguf.h"
 #include "llama.h"
 #include "log.h"
 
@@ -20,7 +21,7 @@
 
 namespace {
 
-// The 13 flags proven safe/beneficial for this project's own qwen4exp models. Deliberately does
+// The 14 flags proven safe/beneficial for this project's own qwen4exp models. Deliberately does
 // NOT include AIDEV_SPEC_PMIN_NEXT (measured to help Durian on GPU but hurt Mango/Kiwi/Cherry
 // there -- model-dependent, not a safe architecture-wide default) or any debug/diagnostic-only
 // AIDEV_* flag (AIDEV_REPACK_IQ/_UNSAFE, AIDEV_OP_TIME/_EVERY_N, AIDEV_LEDGER, AIDEV_THREAD_PROBE,
@@ -42,6 +43,7 @@ const char * const AIDEV_QWEN4EXP_BOOL_FLAGS[] = {
     "AIDEV_EXPERT_CHUNK",
     "AIDEV_FUSED_GDN",
     "AIDEV_ROWSPLIT",
+    "AIDEV_GRAPH_PLANS",
 };
 constexpr size_t AIDEV_QWEN4EXP_BOOL_FLAGS_COUNT =
     sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS) / sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS[0]);
@@ -128,11 +130,23 @@ void aidev_apply_qwen4exp_env_defaults(common_params & params, bool is_qwen4exp)
     }
 }
 
-void aidev_apply_qwen4exp_defaults(common_params & params, const llama_model * model) {
-    if (model == nullptr) {
+void aidev_apply_qwen4exp_defaults(common_params & params) {
+    const auto paths = params.model.get_paths();
+    if (paths.empty()) {
         return;
     }
-    char buf[128];
-    const int n = llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf));
-    aidev_apply_qwen4exp_env_defaults(params, n >= 0 && aidev_arch_is_qwen4exp(buf));
+    // the architecture is read from the file header, the model is not loaded yet
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    struct gguf_context * meta = gguf_init_from_file(paths[0].c_str(), gguf_params);
+    if (meta == nullptr) {
+        return; // the model load reports the error
+    }
+    const int64_t id = gguf_find_key(meta, "general.architecture");
+    const bool is_qwen4exp = id >= 0 && gguf_get_kv_type(meta, id) == GGUF_TYPE_STRING &&
+        aidev_arch_is_qwen4exp(gguf_get_val_str(meta, id));
+    gguf_free(meta);
+    aidev_apply_qwen4exp_env_defaults(params, is_qwen4exp);
 }

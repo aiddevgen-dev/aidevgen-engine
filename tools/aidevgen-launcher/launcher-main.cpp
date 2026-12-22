@@ -1658,8 +1658,8 @@ static int relaunch_in_terminal(const std::string & self_exe, const std::vector<
 static void log_plan(const char * what, const launch_plan & plan) {
     log_line(std::string("[aidevgen] ") + what + ": " + model_name(plan.model) + " / " + plan.backend + " / -dev " +
              plan.device + " / threads " + std::to_string(plan.threads) + " / threads_batch " +
-             (plan.cpu_mask_batch.empty() ? std::string("(none)") : std::to_string(plan.threads_batch) +
-              " mask " + plan.cpu_mask_batch) +
+             (plan.threads_batch == 0 ? std::string("(none)") : std::to_string(plan.threads_batch)) +
+             (plan.cpu_mask_batch.empty() ? std::string() : " mask " + plan.cpu_mask_batch) +
              " / moe cache " + std::to_string(plan.moe_cache_mib) + " MiB; " + plan.reason);
 }
 
@@ -2313,7 +2313,7 @@ int main(int argc, char ** argv) {
     resolve_mtp_override(plan, bindir);
     // the one summary line; loading takes a while even when the model is already downloaded
     say(summary_line(hw, plan) + (plan.model != model_kind::none ? std::string(". Starting, please wait") + ELLIPSIS : std::string()));
-    if (plan.model != model_kind::none && !plan.exact_mode) {
+    if (plan.model != model_kind::none && !plan.exact_mode && plan.backend != "CUDA") {
         say("Fast mode (balanced): small quality cost. For identical output use --exact.");
     }
     log_plan("plan", plan);

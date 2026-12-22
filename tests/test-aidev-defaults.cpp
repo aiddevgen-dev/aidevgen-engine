@@ -34,19 +34,19 @@ static int g_fail = 0;
     } \
 } while (0)
 
-// The 13 flags this feature defaults on, kept in sync with aidev-defaults.cpp's own list for the
+// The 14 flags this feature defaults on, kept in sync with aidev-defaults.cpp's own list for the
 // purpose of this test (there is no shared header constant -- the production list is intentionally
 // private to the .cpp file; this test's own independent copy is what proves the public contract,
 // not an internal implementation detail).
-static const std::vector<const char *> ALL_13_FLAGS = {
+static const std::vector<const char *> ALL_14_FLAGS = {
     "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT",
     "AIDEV_SKIP_EMPTY", "AIDEV_SMALLFOLDS", "AIDEV_QSAHOIST", "AIDEV_MASK_SKIP",
     "AIDEV_AUTO_TOPOLOGY", "AIDEV_SPEC_GATE", "AIDEV_EXPERT_CHUNK", "AIDEV_FUSED_GDN",
-    "AIDEV_ROWSPLIT",
+    "AIDEV_ROWSPLIT", "AIDEV_GRAPH_PLANS",
 };
 
-static void clear_all_13() {
-    for (const char * name : ALL_13_FLAGS) {
+static void clear_all_14() {
+    for (const char * name : ALL_14_FLAGS) {
         unsetenv_compat(name);
     }
     unsetenv_compat("AIDEV_SPEC_PMIN_NEXT");
@@ -65,27 +65,27 @@ static void test_arch_check() {
     CHECK(!aidev_arch_is_qwen4exp(nullptr));
 }
 
-// qwen4exp model, nothing pre-set -> all 13 get defaulted to "1", PMIN_NEXT untouched.
+// qwen4exp model, nothing pre-set -> all 14 get defaulted to "1", PMIN_NEXT untouched.
 static void test_qwen4exp_no_prior_env() {
-    clear_all_13();
+    clear_all_14();
 
     common_params params;
     params.cpuparams.n_threads = 8;
 
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
-    for (const char * name : ALL_13_FLAGS) {
+    for (const char * name : ALL_14_FLAGS) {
         CHECK(env_is(name, "1"));
     }
     CHECK(getenv("AIDEV_SPEC_PMIN_NEXT") == nullptr); // never touched by this feature
 
-    clear_all_13();
+    clear_all_14();
 }
 
-// qwen4exp model, user already set AIDEV_ROWSPLIT=0 explicitly -> stays "0", the other 12 still
+// qwen4exp model, user already set AIDEV_ROWSPLIT=0 explicitly -> stays "0", the other 13 still
 // get defaulted. Explicit user intent (including an explicit "off") always wins.
 static void test_explicit_override_wins() {
-    clear_all_13();
+    clear_all_14();
 #if defined(_WIN32)
     _putenv_s("AIDEV_ROWSPLIT", "0");
 #else
@@ -98,26 +98,26 @@ static void test_explicit_override_wins() {
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
     CHECK(env_is("AIDEV_ROWSPLIT", "0")); // untouched, user's explicit "off" preserved
-    for (const char * name : ALL_13_FLAGS) {
+    for (const char * name : ALL_14_FLAGS) {
         if (std::string(name) == "AIDEV_ROWSPLIT") {
             continue;
         }
         CHECK(env_is(name, "1"));
     }
 
-    clear_all_13();
+    clear_all_14();
 }
 
 // non-qwen4exp model -> zero env vars touched, regardless of prior state.
 static void test_non_qwen4exp_untouched() {
-    clear_all_13();
+    clear_all_14();
 
     common_params params;
     params.cpuparams.n_threads = 8;
 
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/false);
 
-    for (const char * name : ALL_13_FLAGS) {
+    for (const char * name : ALL_14_FLAGS) {
         CHECK(getenv(name) == nullptr);
     }
 }
@@ -127,7 +127,7 @@ static void test_non_qwen4exp_untouched() {
 // set the env var. Confirm the mask-application path actually runs when nothing else has claimed
 // placement, and that it's skipped when the user already gave an explicit --cpu-mask (mask_valid).
 static void test_auto_topology_direct_mask() {
-    clear_all_13();
+    clear_all_14();
 
     common_params params;
     params.cpuparams.n_threads = 8;
@@ -145,7 +145,7 @@ static void test_auto_topology_direct_mask() {
         CHECK(params.cpuparams.n_threads == 8);
     }
 
-    clear_all_13();
+    clear_all_14();
 
     // Second run: user already claimed placement explicitly -> the direct-mask path must not run
     // even though AUTO_TOPOLOGY is being defaulted on for the env var itself.
@@ -159,7 +159,7 @@ static void test_auto_topology_direct_mask() {
     CHECK(env_is("AIDEV_AUTO_TOPOLOGY", "1")); // env still defaulted (generic flags loop)
     CHECK(params2.cpuparams.strict_cpu == false); // but direct-mask path did not touch cpuparams
 
-    clear_all_13();
+    clear_all_14();
 }
 
 int main() {
