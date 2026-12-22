@@ -2,17 +2,16 @@
 
 # aidevgen engine
 
-**Run Qwen4-35B-A3B locally with llama.cpp.** A llama.cpp fork for fast, verified local LLM
-inference on consumer CPUs and GPUs, with prebuilt Windows and Linux binaries and ready-made GGUF
-models.
+**Run Qwen4-35B-A3B locally.** Fast, verified local LLM inference on consumer CPUs and GPUs, with
+prebuilt Windows and Linux binaries and ready-made GGUF models.
 
 Built by [aidevgen](https://aidevgen.org), a [local AI development company](https://aidevgen.org/local-ai/) that delivers [private AI](https://aidevgen.org/private-ai/) and [on-premise AI](https://aidevgen.org/on-premise-ai/) deployments: [self-hosted LLMs](https://aidevgen.org/self-hosted-llm/) running on your own hardware, with nothing leaving your network.
 
-**aidevgen engine** is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) tuned to run
+**aidevgen engine** is built on [llama.cpp](https://github.com/ggml-org/llama.cpp), tuned to run
 **Qwen4-35B-A3B** — a 35B-parameter, ~3B-active-parameter mixture-of-experts model — fast on
 consumer CPUs and GPUs, and to work well with other GGUF models generally. Every optimization in
-this fork is gated behind its own `AIDEV_*` flag, defaults to off (or to the exact behavior of
-upstream llama.cpp), and — where it touches the math rather than just scheduling or memory — is
+aidevgen engine is gated behind its own `AIDEV_*` flag, defaults to off (or to the exact behavior
+of upstream llama.cpp), and — where it touches the math rather than just scheduling or memory — is
 checked against the unflagged path for identical output before it ships. This repo is not
 affiliated with `ggml-org` or `ggml.ai`.
 
@@ -218,7 +217,7 @@ decoding). For most people, just using the launcher
   backend it picked (CUDA / Vulkan / CPU) and the CPU code path, so you can confirm it found your
   GPU. `--force cuda-cherry` and `--force vulkan-cherry` exist for testing a specific backend.
 
-Measured numbers, from one machine only (Ryzen 9 5900X, RTX 3060 12 GB, Windows build):
+Measured numbers, from one machine only (Ryzen 9 5900X, 64 GB RAM, RTX 3060 12 GB, Windows build):
 
 - Cherry on the RTX 3060 (CUDA, max-speed profile): 59-68 tok/s
 - Cherry on the same RTX 3060 through Vulkan: about 40 tok/s
@@ -297,7 +296,7 @@ card says what it tested and why it wasn't chosen.
 
 ## Is this safe to run?
 
-- **The engine is open source.** Every optimization in this fork lives in this repository, under
+- **The engine is free.** Every optimization in aidevgen engine lives in this repository, under
   its own `AIDEV_*` flag; anyone can read it, build it, and compare the result against the
   prebuilt binaries.
 - **The download makes no network calls you didn't ask for.** It talks to Hugging Face to fetch

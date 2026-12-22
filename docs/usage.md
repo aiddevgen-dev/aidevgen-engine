@@ -1,7 +1,7 @@
 # Using the aidevgen engine
 
 A guide to running Qwen4-35B-A3B locally. Every speed number in this guide was measured on the
-**Windows** build, on one machine: a Ryzen 9 5900X and an RTX 3060 12 GB; other Windows hardware
+**Windows** build, on one machine: a Ryzen 9 5900X, 64 GB RAM, and an RTX 3060 12 GB; other Windows hardware
 is expected to work but was not measured. **The Linux build has no speed measurements yet** — it
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
@@ -104,20 +104,15 @@ uses, so a model the launcher already downloaded is reused, not fetched twice.
 The flags are identical on both operating systems; the ~22 tok/s figure is from the Windows build
 (see the note at the top of this page — Linux has no speed measurements yet).
 
+**As of aidevgen engine v1.2.2, nothing below needs to be set by hand for this model.** The thirteen
+`AIDEV_*` lines earlier versions of this guide showed here are no longer required — see
+[AIDEV_* defaults for qwen4exp models](#aidev_-defaults-for-qwen4exp-models-v122) below for why.
+Setting any of them yourself still works and still overrides the default.
+
 Windows — save as `run-cpu.bat` in the aidevgen folder and double-click it:
 
 ```bat
 cd /d "%~dp0"
-set AIDEV_RANGEKERN=1
-set AIDEV_HC_FAST=1
-set AIDEV_FUSED_GATE=1
-set AIDEV_GDN_STATE_DIRECT=1
-set AIDEV_SKIP_EMPTY=1
-set AIDEV_SMALLFOLDS=1
-set AIDEV_QSAHOIST=1
-set AIDEV_MASK_SKIP=1
-set AIDEV_AUTO_TOPOLOGY=1
-set AIDEV_SPEC_GATE=1
 "%~dp0llama-server.exe" -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none ^
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr ^
   -c 8192 -np 1 --jinja -t 8 ^
@@ -133,8 +128,6 @@ Linux — save as `run-cpu.sh` in the aidevgen folder, `chmod +x run-cpu.sh`, th
 
 ```sh
 cd "$(dirname "$0")"
-export AIDEV_RANGEKERN=1 AIDEV_HC_FAST=1 AIDEV_FUSED_GATE=1 AIDEV_GDN_STATE_DIRECT=1 AIDEV_SKIP_EMPTY=1
-export AIDEV_SMALLFOLDS=1 AIDEV_QSAHOIST=1 AIDEV_MASK_SKIP=1 AIDEV_AUTO_TOPOLOGY=1 AIDEV_SPEC_GATE=1
 ./llama-server -hf aidevgen/Mango-Qwen4-35B-A3B-GGUF -dev none \
   -ngl 0 -ot "per_layer_token_embd.weight=CPU" -lm none --lazy-mode off -nr \
   -c 8192 -np 1 --jinja -t 8 \
@@ -142,6 +135,24 @@ export AIDEV_SMALLFOLDS=1 AIDEV_QSAHOIST=1 AIDEV_MASK_SKIP=1 AIDEV_AUTO_TOPOLOGY
   --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 1 --spec-draft-p-min 0 \
   --spec-draft-vocab draft_vocab_65536.txt
 ```
+
+#### AIDEV_* defaults for qwen4exp models (v1.2.2+)
+
+As of aidevgen engine v1.2.2, the engine checks the loaded GGUF's own `general.architecture` field
+at load time. When it reads `qwen4exp` — the architecture every model aidevgen ships itself uses
+(Mango, Cherry, Kiwi, Durian, Ternberry) — it turns the thirteen `AIDEV_*` flags described under
+[Settings that matter](#settings-that-matter) below on by itself, with no `set`/`export` line
+needed. If you set any of them yourself first (`0` or `1`), your value always wins over the
+automatic default — this feature only changes what happens when a flag is left unset. Loading any
+other GGUF (a different architecture), or loading a `qwen4exp` file on an aidevgen build older than
+v1.2.2, behaves exactly as before: nothing is set automatically, and each flag needs its own
+`set`/`export` line to turn on. Confirm your build has this behavior with `aidevgen.exe --version`
+(or `llama-server.exe --version`) — look for `aidevgen: 1.2.2` or newer. Measured one-click gain,
+v1.2.1 → v1.2.2, same launcher argv on both sides, short paired run (2 alternating cycles) on the
+Ryzen 9 5900X reference machine (this figure is the combined effect of every v1.2.2 default
+together — the AIDEV_* auto-on above, `--dld-profile balanced`, and `--mtp-override` — not this
+one default in isolation): Mango, CPU, 12 threads, 24.4 → 28.6 tok/s (+16.9%); Cherry, RTX 3060
+12 GB, 73.1 → 77.8 tok/s (+6.5%). See RELEASE_NOTES for the full table.
 
 Use the same two commands for any other CPU variant — just change the `-hf` repo name:
 
@@ -186,9 +197,14 @@ cd "$(dirname "$0")"
   --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-n-ubatch 32
 ```
 
-No `AIDEV_*` environment variables are needed on the GPU (`AIDEV_SPEC_GATE` is not recommended
-there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` in place of
-`-dev CUDA0`.
+No `AIDEV_*` environment variables are needed on the GPU. **Note:** the v1.2.2 architecture-based
+auto-default described above is keyed only on `general.architecture = qwen4exp`, not on CPU vs.
+GPU — confirmed in source, it also sets `AIDEV_SPEC_GATE=1` automatically on a GPU run of these
+models unless you set it yourself. Whether `AIDEV_SPEC_GATE` actually helps or hurts on GPU has
+not been separately measured; this is a known open question, not a recommendation either way. If
+you hit a GPU speed or quality regression after upgrading to v1.2.2, try `set AIDEV_SPEC_GATE=0`
+(or `export AIDEV_SPEC_GATE=0`) before launching to rule it out. For an AMD or Intel GPU, use the
+exact same command with `-dev Vulkan0` in place of `-dev CUDA0`.
 
 ### Settings that matter
 
@@ -200,8 +216,13 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
   it out.
 - The thirteen `AIDEV_*` lines (CPU only): the verified CPU speed stack (+13.86% on the reference
   machine from the original ten, plus 3 more added since that add roughly +28-30% long-prompt
-  processing speed, bit-identical) — identical output either way. Leave any of them out and that
-  part simply runs the plain code path.
+  processing speed, bit-identical) — identical output either way. **As of v1.2.2, these default to
+  on automatically whenever the loaded GGUF's `general.architecture` is `qwen4exp`** (aidevgen's own
+  Mango/Cherry/Kiwi/Durian/Ternberry models) — see
+  [AIDEV_* defaults for qwen4exp models](#aidev_-defaults-for-qwen4exp-models-v122) above. Setting
+  any of them to `0` or `1` yourself always overrides the default, on any architecture. On a
+  non-`qwen4exp` GGUF, or on a build older than v1.2.2, nothing is automatic — set them by hand as
+  shown in earlier versions of this guide, or that part simply runs the plain code path.
 - `--dld-profile NAME` and `--mtp-override FILE` (measured on Durian, Mango, Cherry, and Kiwi — see
   each model's own card for its numbers): a single flag to pick a speed/quality recipe, and a flag
   to swap in an updated speculative-decoding drafter head. `--mtp-override` is lossless on every
@@ -228,7 +249,7 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 |---|---|---|
 | Using upstream llama.cpp, or another llama.cpp build, instead of this download's `llama-server` | No `AIDEV_*` kernels and no draft-vocab support → slower | Run the `llama-server` that ships inside this download |
 | Leaving out the `--spec-*` lines | No speculative decoding → the biggest single loss | Always include the `--spec-type draft-mtp ...` line for your device |
-| CPU without the thirteen `AIDEV_*` lines | Slower (the original ten measured +13.86% combined; the 3 added since add roughly +28-30% more on long prompts) | Set all thirteen `AIDEV_*` variables before launching |
+| CPU without the thirteen `AIDEV_*` lines, on a non-`qwen4exp` model or an aidevgen build older than v1.2.2 | Slower (the original ten measured +13.86% combined; the 3 added since add roughly +28-30% more on long prompts) | On `qwen4exp` models (Mango/Cherry/Kiwi/Durian/Ternberry) with v1.2.2+, this is automatic — nothing to do. Otherwise, set all thirteen `AIDEV_*` variables before launching |
 | `-t` set to the number of threads instead of physical cores | Slower — threads share each core | Use your processor's physical core count, or a little below it |
 | Forgetting `-dev none` on CPU with this download | GPU backends can take part of the work | Always pass `-dev none` for a CPU-only run |
 | GPU without `-cmoe` and a cache size | The model doesn't fit / spills | Add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0` |
@@ -241,6 +262,13 @@ there). For an AMD or Intel GPU, use the exact same command with `-dev Vulkan0` 
 ### Low-memory PCs (16-26 GB)
 
 If your PC has 16-26 GB of system RAM, the launcher picks Kiwi (the smaller, lower-quality model) and runs in a special low-memory mode automatically. Replies will be slow, and much slower if the model is on a hard disk instead of an SSD. The default 8 GB prompt cache competes with the model for RAM, so `--cache-ram 0` disables it.
+
+As of v1.2.2, this low-memory command also gets the thirteen `AIDEV_*` speed-stack flags
+automatically (the same `qwen4exp`-architecture check described above) — previously this exact
+command never set them by hand, so this is a free addition here, not something that needs any
+change to the command below. The speed effect has not been separately measured in this specific
+low-RAM configuration (RAM-tier eviction dominates at this memory size); the +13.86%/+28-30%
+figures above are from the full-RAM reference machine, not this case.
 
 This is the equivalent hand-run command:
 
