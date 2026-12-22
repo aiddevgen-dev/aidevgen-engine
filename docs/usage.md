@@ -5,6 +5,17 @@ A guide to running Qwen4-35B-A3B locally. Every speed number in this guide was m
 is expected to work but was not measured. **The Linux build has no speed measurements yet** — it
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
+**Which version do I have?** Run `aidevgen.exe --version` (or `llama-server.exe --version`).
+This guide describes the **current release, v1.2.2** — anywhere it says "as of v1.2.2" or
+"requires v1.2.2", that behavior does **not** exist on an older build; if `--version` doesn't
+print `aidevgen: 1.2.2` or newer, download the
+[latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.
+Still on **v1.2.1**: it works, but a startup crash in it was fixed in v1.2.2 (see that
+release's own notes for the one-line workaround if you can't upgrade right away), and v1.2.1
+does not have v1.2.2's automatic speed defaults, model-choice menu, or Ternberry support —
+upgrading, rather than manually replicating v1.2.2's behavior on v1.2.1, is the best way to get
+everything below.
+
 ## 1. Easiest way: download, double-click, chat
 
 From the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest),

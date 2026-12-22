@@ -15,6 +15,11 @@ of upstream llama.cpp), and — where it touches the math rather than just sched
 checked against the unflagged path for identical output before it ships. This repo is not
 affiliated with `ggml-org` or `ggml.ai`.
 
+**On an older build?** Run `--version` to check. The [usage guide](docs/usage.md) is written for
+the current release; features and defaults called out there as "v1.2.2" don't exist on v1.2.1 or
+earlier — see the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest)
+to upgrade.
+
 ## Highlights
 
 These numbers are measured, not estimated, and are specific to the hardware listed; each was
