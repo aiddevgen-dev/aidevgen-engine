@@ -738,6 +738,11 @@ struct llama_hadamard_transform {
     ggml_tensor * rot;
     ggml_tensor * signs; // nullptr for identity sign mode
 
+    // copies on the device of the layer's router, for expert weights kept in host memory (-cmoe) whose matmuls the MoE
+    // cache runs on that device: build_hadamard_input then transforms the activation there (no CPU round trip)
+    ggml_tensor * rot_dev   = nullptr;
+    ggml_tensor * signs_dev = nullptr;
+
     // if perm_rep > 1, permute the input from tiled head order [hd, nk, rep] to grouped order [hd, rep, nk] before signs and rotation
     int64_t perm_hd  = 0;
     int64_t perm_nk  = 0;
@@ -792,6 +797,8 @@ struct llama_hadamard {
 
     bool gdn_v_grouped = false;
     bool tied_output = false;
+    // explicit-post: the signs multiply the input after the Hadamard (W_f = W*H*D), not before it
+    bool signs_after = false;
 
     llama_hadamard_rotations rot; // folded weight -> activation transform
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform

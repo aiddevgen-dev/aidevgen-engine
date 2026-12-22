@@ -585,6 +585,135 @@ static void test_hf_repo() {
     CHECK(hf_repo(model_kind::none).empty());
 }
 
+static void test_mtp_companion_file() {
+    // "mtphead-", not "mtp-": must stay clear of llama.cpp's own sidecar auto-discovery prefixes
+    // (common/download.cpp's "mtp-"/"dflash-"/"dspark-"/"eagle3-" scan), which tries to load a
+    // matching file as a standalone draft model -- this file only carries one block's tensors and
+    // segfaults if loaded that way (confirmed 2026-12-21). Mango/Cherry share the Q5_K band, Kiwi
+    // (and Durian, not launcher-picked) the Q4_K band, matching each model's own block-40 layout.
+    CHECK(mtp_companion_file(model_kind::mango)  == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
+    CHECK(mtp_companion_file(model_kind::cherry) == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
+    CHECK(mtp_companion_file(model_kind::kiwi)   == "mtphead-Qwen4-35B-A3B-Q4_K.gguf");
+    CHECK(mtp_companion_file(model_kind::none).empty());
+    for (const char * bad : {"mtp-", "dflash-", "dspark-", "eagle3-"}) {
+        CHECK(mtp_companion_file(model_kind::mango).find(bad) == std::string::npos);
+        CHECK(mtp_companion_file(model_kind::kiwi).find(bad)  == std::string::npos);
+    }
+}
+
+static void test_join_path() {
+    CHECK(join_path("D:/x/aidevgen", "aidevgen.exe") == "D:/x/aidevgen/aidevgen.exe");
+    CHECK(join_path("D:/x/aidevgen/", "aidevgen.exe") == "D:/x/aidevgen/aidevgen.exe");
+    CHECK(join_path("D:\\x\\aidevgen\\", "aidevgen.exe") == "D:\\x\\aidevgen\\aidevgen.exe");
+    CHECK(join_path("", "aidevgen.exe") == "aidevgen.exe");
+}
+
+// user decision 2026-12-21: no silent auto-pick -- the model-choice menu
+static void test_all_models() {
+    const auto models = all_models();
+    CHECK(models.size() == 5);
+    // none is never a menu entry
+    CHECK(std::find(models.begin(), models.end(), model_kind::none) == models.end());
+    for (model_kind m : { model_kind::mango, model_kind::cherry, model_kind::kiwi, model_kind::durian, model_kind::ternberry }) {
+        CHECK(std::find(models.begin(), models.end(), m) != models.end());
+    }
+}
+
+static void test_model_fits() {
+    // none never fits
+    CHECK(!model_fits(model_kind::none, make_hw(128 * GiB, 24, true, {})));
+    // mango needs the "40 GB" tier
+    CHECK(model_fits(model_kind::mango, make_hw(48 * GiB, 24, true, {})));
+    CHECK(!model_fits(model_kind::mango, make_hw(32 * GiB, 24, true, {})));
+    // kiwi fits from the low-memory tier (15 GiB) up
+    CHECK(model_fits(model_kind::kiwi, make_hw(16 * GiB, 8, true, {})));
+    CHECK(!model_fits(model_kind::kiwi, make_hw(8 * GiB, 8, true, {})));
+    // durian needs its own (estimated) tier
+    CHECK(model_fits(model_kind::durian, make_hw(48 * GiB, 24, true, {})));
+    CHECK(!model_fits(model_kind::durian, make_hw(16 * GiB, 8, true, {})));
+    // ternberry fits from 24 GiB up (measured peak ~13.6 GB working set, anonymous not mmap-backed,
+    // plus Windows' own ~3-4 GB baseline -- 16 GiB measured too tight, raised to a comfortable bar)
+    CHECK(model_fits(model_kind::ternberry, make_hw(24 * GiB, 8, true, {})));
+    CHECK(!model_fits(model_kind::ternberry, make_hw(16 * GiB, 8, true, {})));
+    // cherry needs a real GPU of its class, RAM alone never fits it
+    CHECK(!model_fits(model_kind::cherry, make_hw(64 * GiB, 24, true, {})));
+    CHECK(model_fits(model_kind::cherry, make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })));
+}
+
+static void test_model_speed_and_quality_text_never_empty_for_real_models() {
+    for (model_kind m : all_models()) {
+        CHECK(!model_speed_text(m).empty());
+        CHECK(!model_quality_text(m).empty());
+        // never claims this PC's own (unmeasured) speed -- always says "our" hardware
+        CHECK(contains(model_speed_text(m), "our "));
+    }
+    CHECK(model_speed_text(model_kind::none).empty());
+    CHECK(model_quality_text(model_kind::none).empty());
+}
+
+static void test_parse_menu_choice() {
+    int chosen = -1;
+    // empty input (just Enter) -> the recommended index
+    CHECK(parse_menu_choice("", 5, 3, chosen) && chosen == 3);
+    CHECK(parse_menu_choice("   ", 5, 2, chosen) && chosen == 2); // whitespace-only counts as empty
+    // a valid number
+    CHECK(parse_menu_choice("1", 5, 3, chosen) && chosen == 1);
+    CHECK(parse_menu_choice("5", 5, 3, chosen) && chosen == 5);
+    // out of range, garbage, or a dragged-in path: all rejected, caller re-prompts
+    CHECK(!parse_menu_choice("0", 5, 3, chosen));
+    CHECK(!parse_menu_choice("6", 5, 3, chosen));
+    CHECK(!parse_menu_choice("-1", 5, 3, chosen));
+    CHECK(!parse_menu_choice("abc", 5, 3, chosen));
+    CHECK(!parse_menu_choice("3.5", 5, 3, chosen));
+    CHECK(!parse_menu_choice("C:\\some\\path.txt", 5, 3, chosen));
+}
+
+static void test_model_menu_text() {
+    const hw_info hw = make_hw(48 * GiB, 24, true, {});
+    const std::string menu = model_menu_text(hw, model_kind::mango);
+    // every model is listed, in all_models() order, 1-based
+    CHECK(contains(menu, "1. Mango [recommended]"));
+    CHECK(contains(menu, "2. Cherry"));
+    CHECK(contains(menu, "3. Kiwi"));
+    CHECK(contains(menu, "4. Durian"));
+    CHECK(contains(menu, "5. Ternberry"));
+    // cherry doesn't fit this no-GPU hw: shown, marked, not hidden
+    CHECK(contains(menu, "Won't fit this PC"));
+    CHECK(contains(menu, "Mango"));
+    // only the recommended model gets the marker
+    CHECK(!contains(menu, "Cherry [recommended]"));
+}
+
+static void test_plan_for_model() {
+    const hw_info hw_big = make_hw(64 * GiB, 24, true, {});
+    CHECK(plan_for_model(model_kind::mango, hw_big).model == model_kind::mango);
+    CHECK(plan_for_model(model_kind::durian, hw_big).model == model_kind::durian);
+    CHECK(plan_for_model(model_kind::ternberry, hw_big).model == model_kind::ternberry);
+    // kiwi switches to low-memory mode below its own tier, same as cpu_rows()
+    CHECK(!plan_for_model(model_kind::kiwi, hw_big).low_ram);
+    CHECK(plan_for_model(model_kind::kiwi, make_hw(16 * GiB, 8, true, {})).low_ram);
+    // cherry with no GPU present: a clean refusal, not a broken launch
+    const launch_plan no_gpu = plan_for_model(model_kind::cherry, hw_big);
+    CHECK(no_gpu.model == model_kind::none);
+    CHECK(!no_gpu.reason.empty());
+    // cherry with a real GPU: picks it up, same shape as choose()'s own gpu_plan()
+    const hw_info hw_gpu = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
+    const launch_plan with_gpu = plan_for_model(model_kind::cherry, hw_gpu);
+    CHECK(with_gpu.model == model_kind::cherry);
+    CHECK(with_gpu.backend == "CUDA");
+}
+
+static void test_build_args_mtp_override() {
+    // the non-low-RAM, path-resolved case: --mtp-override appears with exactly the resolved path
+    auto p = choose(make_hw(48 * GiB, 24, true, {}));
+    CHECK(!p.low_ram);
+    p.mtp_override_path = "D:/x/aidevgen/mtphead-Qwen4-35B-A3B-Q5_K.gguf";
+    auto args = build_args(p, 8080, "D:/x/aidevgen");
+    CHECK(has_pair(args, "--mtp-override", "D:/x/aidevgen/mtphead-Qwen4-35B-A3B-Q5_K.gguf"));
+    // still has the regular draft-mtp flags; --mtp-override is additive, not a replacement
+    CHECK(has_pair(args, "--spec-type", "draft-mtp"));
+}
+
 static void test_build_args_cpu_mango() {
     const std::string bindir = "D:/x/aidevgen";
     auto p    = choose(make_hw(48 * GiB, 24, true, {}));
@@ -604,7 +733,7 @@ static void test_build_args_cpu_mango() {
     CHECK(has_pair(args, "-t", "12"));
     CHECK(has_pair(args, "--spec-type", "draft-mtp"));
     CHECK(has_pair(args, "--spec-draft-n-min", "0"));
-    CHECK(has_pair(args, "--spec-draft-n-max", "1"));
+    CHECK(has_pair(args, "--spec-draft-n-max", "3")); // matches the HF cards' own measured command
     CHECK(has_pair(args, "--spec-draft-p-min", "0"));
     // relative: llama-server runs in bindir and opens it with a narrow ifstream (non-ASCII folder names)
     CHECK(has_pair(args, "--spec-draft-vocab", "draft_vocab_65536.txt"));
@@ -615,12 +744,20 @@ static void test_build_args_cpu_mango() {
     CHECK(!has_token(args, "-cmoe"));
     CHECK(!has_token(args, "-fa"));
     CHECK(!has_token(args, "--moe-cache-mib"));
+    // choose() never sets mtp_override_path itself (only the caller's own resolution step does)
+    CHECK(!has_token(args, "--mtp-override"));
+    // balanced is the default profile; --exact swaps it for the lossless one and changes nothing else
+    CHECK(has_pair(args, "--dld-profile", "balanced"));
+    p.exact_mode = true;
+    const auto exact_args = build_args(p, 8080, bindir);
+    CHECK(has_pair(exact_args, "--dld-profile", "exact"));
+    CHECK(exact_args.size() == args.size());
     // the prompt cache is always set explicitly; 48 GiB RAM - Mango's file - 8 GiB headroom, capped at 8192
     CHECK(has_pair(args, "--cache-ram", "8192"));
 #ifdef _WIN32
-    CHECK(args.size() == 41); // exe + 34 CPU tokens + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+    CHECK(args.size() == 43); // exe + 34 CPU tokens + --dld-profile balanced + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
 #else
-    CHECK(args.size() == 39); // exe + 34 tokens of the verified CPU config + --cache-ram N + --cors-origins localhost
+    CHECK(args.size() == 41); // exe + 34 tokens of the verified CPU config + --dld-profile balanced + --cache-ram N + --cors-origins localhost
 #endif
 }
 
@@ -664,12 +801,13 @@ static void test_build_args_cuda_cherry() {
     // CPU-only drafter flags must not leak into the GPU plan
     CHECK(!has_token(args, "--spec-draft-vocab"));
     CHECK(!has_token(args, "--spec-draft-n-min"));
+    CHECK(has_pair(args, "--dld-profile", "balanced"));
     // 64 GiB RAM - Cherry's file - 8 GiB headroom is well past the cap
     CHECK(has_pair(args, "--cache-ram", "8192"));
 #ifdef _WIN32
-    CHECK(args.size() == 48); // exe + 41 GPU tokens + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+    CHECK(args.size() == 50); // exe + 41 GPU tokens + --dld-profile balanced + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
 #else
-    CHECK(args.size() == 46); // exe + 41 tokens of the verified GPU config + --cache-ram N + --cors-origins localhost
+    CHECK(args.size() == 48); // exe + 41 tokens of the verified GPU config + --dld-profile balanced + --cache-ram N + --cors-origins localhost
 #endif
 }
 
@@ -900,15 +1038,18 @@ static void test_download_progress() {
     CHECK(!sse_download_over("1a3"));
 
     // the 15 s notice is true whether the model is downloading or already cached, and names the chosen
-    // model's real download size (Hugging Face, two files each): Kiwi 21.2, Cherry 31.1, Mango 34.1 GB
+    // model's real download size: Kiwi 21.2, Cherry 31.1, Mango 34.1 GB (Hugging Face, two files each),
+    // Durian 27.4, Ternberry 17.3 GB (plain 2-part gguf, no separate shared file)
     CHECK(getting_ready_text(model_kind::kiwi) == "Getting the AI model ready. The first start downloads it (about 21 GB) and can take a long time; later starts take a minute or two.");
     CHECK(contains(getting_ready_text(model_kind::cherry), "(about 31 GB)"));
     CHECK(contains(getting_ready_text(model_kind::mango), "(about 34 GB)"));
-    CHECK(contains(getting_ready_text(model_kind::none), "(about 21-34 GB)"));
+    CHECK(contains(getting_ready_text(model_kind::none), "(about 17-34 GB)"));
     CHECK(loading_text() == "Loading the AI model into memory... (this can take a minute or two)");
     CHECK(model_download_size(model_kind::kiwi) == "about 21 GB");
     CHECK(model_download_size(model_kind::cherry) == "about 31 GB");
     CHECK(model_download_size(model_kind::mango) == "about 34 GB");
+    CHECK(model_download_size(model_kind::durian) == "about 27 GB");
+    CHECK(model_download_size(model_kind::ternberry) == "about 17 GB");
 }
 
 // what the console says while the model gets ready (the cached-start bug: a second start, model already
@@ -1234,6 +1375,9 @@ static void test_build_args_low_ram() {
     auto p = choose(make_hw(20 * GiB, 8, false, {}));
     CHECK(p.model == model_kind::kiwi);
     CHECK(p.low_ram);
+    // even if something had resolved an override path, low_ram must still drop it -- there are no
+    // --spec-* flags for it to apply to there at all
+    p.mtp_override_path = "/opt/aidevgen/mtphead-Qwen4-35B-A3B-Q4_K.gguf";
     auto args = build_args(p, 8080, "D:/x");
     CHECK(has_pair(args, "-lm", "mmap"));
     CHECK(has_pair(args, "--lazy-mode", "off"));
@@ -1247,6 +1391,7 @@ static void test_build_args_low_ram() {
     CHECK(!has_token(args, "--spec-draft-p-min"));
     CHECK(!has_token(args, "--spec-draft-vocab"));
     CHECK(!has_token(args, "--spec-draft-n-ubatch"));
+    CHECK(!has_token(args, "--mtp-override"));
     // GPU-only flags still never leak in
     CHECK(!has_token(args, "-cmoe"));
     CHECK(!has_token(args, "-fa"));
@@ -2071,10 +2216,19 @@ int main() {
     test_threads_override();
     test_physical_cores_from_cpuinfo();
     test_hf_repo();
+    test_mtp_companion_file();
+    test_join_path();
+    test_all_models();
+    test_model_fits();
+    test_model_speed_and_quality_text_never_empty_for_real_models();
+    test_parse_menu_choice();
+    test_model_menu_text();
+    test_plan_for_model();
     test_build_args_cpu_mango();
     test_build_args_cpu_kiwi();
     test_build_args_cuda_cherry();
     test_build_args_vulkan_cherry();
+    test_build_args_mtp_override();
     test_build_args_none_is_empty();
     test_build_args_quotes_paths();
     test_build_args_has_prio_on_windows_only();

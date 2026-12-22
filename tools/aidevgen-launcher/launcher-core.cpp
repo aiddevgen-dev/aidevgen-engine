@@ -25,6 +25,20 @@ static const uint64_t KIWI_MIN_RAM    = 25 * GiB + 512 * MiB; // "26 GB"
 // low-memory mode: no fractional tolerance (like MANGO_MIN_RAM, not the 0.5 GiB CHERRY/KIWI ones) - a
 // "16 GB" PC reports a little less than 16 GiB, so the cutoff sits a full GiB below the nominal number
 static const uint64_t LOWRAM_MIN_RAM  = 15 * GiB;             // "16 GB"
+// Durian's own file (27.4 GB, 2-part gguf) is between Kiwi's and Mango's; no independently-measured RAM
+// threshold exists for it yet (unlike Mango/Kiwi/Cherry's, each backed by real testing), so this is
+// estimated from its file size with the same ~5 GB margin pattern Mango/Kiwi's own thresholds use --
+// labelled here, not presented as equally solid. Menu-only: choose()'s own auto-pick table is unchanged.
+static const uint64_t DURIAN_MIN_RAM  = 32 * GiB;
+// Ternberry: real measured figures, re-confirmed on the release packages
+// (2026-12-22) -- CPU peak working set 13.4-13.6 GB with -lm none (anonymous memory, not mmap-backed,
+// so it doesn't shrink under memory pressure the way a mapped file would), on top of Windows' own
+// ~3-4 GB baseline -- totals to ~17-17.6 GB, which does NOT fit a genuine 16 GB system (LOWRAM_MIN_RAM
+// was set from the model's own peak alone, without accounting for the OS baseline -- never tested at
+// 16 GB, corrected here before shipping). Raised to a "fits comfortably" bar instead, between Kiwi's
+// 26 GB and the low-RAM cutoff; GPU setup separately measured at 12.7 GB RAM + 10.5-10.7 GB VRAM.
+static const uint64_t TERNBERRY_MIN_RAM  = 23 * GiB + 512 * MiB; // "24 GB"
+static const uint64_t TERNBERRY_MIN_VRAM = 11 * GiB;       // a "12 GB" card, not just an "8 GB" one
 static const int      MOE_CACHE_CAP   = 7488; // MiB
 // the engine keeps up to 8 GiB of old prompts in RAM by default (common.h:669); --cache-ram sizes that
 // down from free RAM instead, so a tight PC isn't left thrashing on a model that barely fits (upstream
@@ -210,6 +224,136 @@ launch_plan cpu_fallback_plan(const hw_info & hw) {
     return cpu_rows(hw);
 }
 
+//
+// model-choice menu (user decision 2026-12-21: no silent auto-pick)
+//
+
+std::vector<model_kind> all_models() {
+    return { model_kind::mango, model_kind::cherry, model_kind::kiwi, model_kind::durian, model_kind::ternberry };
+}
+
+bool model_fits(model_kind m, const hw_info & hw) {
+    switch (m) {
+        case model_kind::mango:     return hw.ram_bytes >= MANGO_MIN_RAM;
+        case model_kind::kiwi:      return hw.ram_bytes >= LOWRAM_MIN_RAM; // low-memory mode covers 15 GiB+
+        case model_kind::durian:    return hw.ram_bytes >= DURIAN_MIN_RAM;
+        case model_kind::ternberry: return hw.ram_bytes >= TERNBERRY_MIN_RAM; // CPU path only, see plan_for_model()
+        case model_kind::cherry:    return best_gpu(hw, "CUDA", CHERRY_MIN_VRAM) != nullptr ||
+                                            (best_gpu(hw, "Vulkan", CHERRY_MIN_VRAM) != nullptr && hw.ram_bytes >= CHERRY_MIN_RAM);
+        case model_kind::none:      break;
+    }
+    return false;
+}
+
+std::string model_speed_text(model_kind m) {
+    // measured reference numbers, explicitly labelled -- never presented as this PC's own speed (it is
+    // unmeasured). Durian/Mango/Cherry/Kiwi: v1.2.1 release notes, Ryzen 9 5900X + RTX 3060. Ternberry:
+    // measured 2026-12-21, same machine.
+    switch (m) {
+        case model_kind::mango:     return "fast class (~28 tok/s on our Ryzen 9 5900X)";
+        case model_kind::kiwi:      return "fast class, smaller model (~30 tok/s on our Ryzen 9 5900X)";
+        case model_kind::cherry:    return "fastest class, needs a supported GPU (~65-95 tok/s on our RTX 3060)";
+        case model_kind::durian:    return "fast class (~22-25 tok/s on our Ryzen 9 5900X)";
+        case model_kind::ternberry: return "fast class (~27-29 tok/s on our Ryzen 9 5900X; ~57 tok/s on our RTX 3060 if you add GPU flags by hand)";
+        case model_kind::none:      break;
+    }
+    return "";
+}
+
+std::string model_quality_text(model_kind m) {
+    // KL divergence vs the unquantized base model, this project's own measured figures (lower = closer).
+    // The default launch is now --dld-profile balanced (user decision), which adds its own small KL
+    // cost on top of each model's own base quantization -- these figures are the balanced-profile
+    // numbers (what the launcher actually runs by default), with the lossless --exact figure noted too.
+    switch (m) {
+        case model_kind::mango:     return "lower quality (KL 0.195 vs base; 0.099 with --exact)";
+        case model_kind::kiwi:      return "lower quality (1-bit, KL 0.343 vs base; 0.302 with --exact)";
+        case model_kind::cherry:    return "lower quality (KL 0.186 vs base; 0.092 with --exact)";
+        case model_kind::durian:    return "lower quality, uncensored safety behavior (KL 0.269 vs base; 0.201 with --exact)";
+        case model_kind::ternberry: return "lower quality (ternary, KL 0.651 vs base; 0.586 with --exact)";
+        case model_kind::none:      break;
+    }
+    return "";
+}
+
+bool parse_menu_choice(const std::string & input, int count, int recommended_1based, int & chosen_1based) {
+    const std::string t = trim(input);
+    if (t.empty()) {
+        chosen_1based = recommended_1based;
+        return count >= 1 && recommended_1based >= 1 && recommended_1based <= count;
+    }
+    for (char c : t) {
+        if (!std::isdigit((unsigned char) c)) {
+            return false;
+        }
+    }
+    long v;
+    try {
+        v = std::stol(t);
+    } catch (...) {
+        return false;
+    }
+    if (v < 1 || v > count) {
+        return false;
+    }
+    chosen_1based = (int) v;
+    return true;
+}
+
+std::string model_menu_text(const hw_info & hw, model_kind recommended) {
+    const auto models = all_models();
+    std::string s = "Which AI model would you like to run?\n\n";
+    for (size_t i = 0; i < models.size(); ++i) {
+        const model_kind m  = models[i];
+        const bool       fit = model_fits(m, hw);
+        s += "  " + std::to_string(i + 1) + ". " + model_name(m);
+        if (m == recommended) {
+            s += " [recommended]";
+        }
+        s += "\n";
+        if (!fit) {
+            s += "     Won't fit this PC (needs more RAM or a supported graphics card).\n";
+        }
+        s += "     " + model_speed_text(m) + "\n";
+        s += "     " + model_quality_text(m) + "\n";
+        s += "     Download size: " + model_download_size(m) + " (skipped if already downloaded)\n";
+    }
+    s += "\nType a number and press Enter, or just press Enter for the recommended choice.\n";
+    return s;
+}
+
+launch_plan plan_for_model(model_kind m, const hw_info & hw) {
+    if (m == model_kind::cherry) {
+        const hw_info::gpu * g = best_gpu(hw, "CUDA", CHERRY_MIN_VRAM);
+        if (g == nullptr) {
+            g = best_gpu(hw, "Vulkan", CHERRY_MIN_VRAM);
+        }
+        if (g == nullptr) {
+            launch_plan p;
+            p.reason = "Cherry needs a supported graphics card, and none was found on this PC.";
+            return p;
+        }
+        launch_plan p = gpu_plan(*g, hw);
+        p.reason = "Cherry runs on the graphics card (" + g->backend + ").";
+        return p;
+    }
+    if (m == model_kind::kiwi) {
+        launch_plan p = cpu_plan(m, hw, /* low_ram = */ hw.ram_bytes < KIWI_MIN_RAM);
+        p.reason = p.low_ram ? "Kiwi runs in low-memory mode on this PC." : "Kiwi runs on the processor.";
+        return p;
+    }
+    if (m == model_kind::mango || m == model_kind::durian || m == model_kind::ternberry) {
+        // CPU only for now (Ternberry can also run on a GPU with hand-set flags; the menu's own GPU
+        // selection for it is a follow-up, not scoped into v1.2.2 -- see model_speed_text()'s note).
+        launch_plan p = cpu_plan(m, hw);
+        p.reason = model_name(m) + " runs on the processor.";
+        return p;
+    }
+    launch_plan p;
+    p.reason = "No model was chosen.";
+    return p;
+}
+
 std::string gpu_fallback_text(model_kind cpu_model) {
     std::string s = "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.";
     const std::string name = model_name(cpu_model);
@@ -275,7 +419,7 @@ std::string server_impl_lib_name() {
 #endif
 }
 
-static std::string join_path(const std::string & dir, const std::string & file) {
+std::string join_path(const std::string & dir, const std::string & file) {
     if (dir.empty()) {
         return file;
     }
@@ -288,30 +432,62 @@ static std::string join_path(const std::string & dir, const std::string & file) 
 
 std::string hf_repo(model_kind m) {
     switch (m) {
-        case model_kind::mango:  return "aidevgen/Mango-Qwen4-35B-A3B-GGUF";
-        case model_kind::kiwi:   return "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF";
-        case model_kind::cherry: return "aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF";
-        case model_kind::none:   break;
+        case model_kind::mango:     return "aidevgen/Mango-Qwen4-35B-A3B-GGUF";
+        case model_kind::kiwi:      return "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF";
+        case model_kind::cherry:    return "aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF";
+        case model_kind::durian:    return "aidevgen/Durian-Qwen4-35B-A3B-Uncensored-GGUF";
+        case model_kind::ternberry: return "aidevgen/Ternberry-Qwen4-35B-A3B-Ternary-GGUF";
+        case model_kind::none:      break;
+    }
+    return "";
+}
+
+std::string mtp_companion_file(model_kind m) {
+    switch (m) {
+        // matches the file this model's expert tensors were actually built/measured with (v1.2.1
+        // release notes): Mango/Cherry share dense Q5_K bands, Kiwi (and Durian, not launcher-picked)
+        // share Q4_K -- the companion head's own quant type has to match the base model's block-40
+        // layout, not just "any updated head".
+        // Named "mtphead-", not "mtp-": llama.cpp's own generic sidecar auto-discovery (common/
+        // download.cpp's "mtp" sidecar table entry, common/preset.cpp's draft_prefixes) matches any
+        // filename that STARTS WITH or CONTAINS "mtp-" and tries to load it as a *separate* draft
+        // model via -hf/--models-dir, independent of --mtp-override. This file is shaped for
+        // --mtp-override's in-place block-40 tensor patch (only blk.40.* tensors), not for standalone
+        // loading as a draft model, so it must never match that scan. Checked against
+        // the sidecar scan: "mtphead-" contains neither "mtp-" nor "dflash-"/
+        // "dspark-"/"eagle3-", so it's clear of every sidecar prefix llama.cpp currently scans for.
+        case model_kind::mango:  return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
+        case model_kind::cherry: return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
+        case model_kind::kiwi:   return "mtphead-Qwen4-35B-A3B-Q4_K.gguf";
+        case model_kind::durian: return "mtphead-Qwen4-35B-A3B-Q4_K.gguf"; // same Q4_K band as Kiwi
+        // Ternberry's updated head is built into the model file itself;
+        // --mtp-override is not used for it at all.
+        case model_kind::ternberry: break;
+        case model_kind::none:      break;
     }
     return "";
 }
 
 std::string model_name(model_kind m) {
     switch (m) {
-        case model_kind::mango:  return "Mango";
-        case model_kind::kiwi:   return "Kiwi";
-        case model_kind::cherry: return "Cherry";
-        case model_kind::none:   break;
+        case model_kind::mango:     return "Mango";
+        case model_kind::kiwi:      return "Kiwi";
+        case model_kind::cherry:    return "Cherry";
+        case model_kind::durian:    return "Durian";
+        case model_kind::ternberry: return "Ternberry";
+        case model_kind::none:      break;
     }
     return "";
 }
 
 uint64_t model_file_bytes(model_kind m) {
     switch (m) {
-        case model_kind::kiwi:   return 21150000000ull;
-        case model_kind::mango:  return 34100000000ull;
-        case model_kind::cherry: return 31140000000ull;
-        case model_kind::none:   break;
+        case model_kind::kiwi:      return 21150000000ull;
+        case model_kind::mango:     return 34100000000ull;
+        case model_kind::cherry:    return 31140000000ull;
+        case model_kind::durian:    return 27400000000ull;
+        case model_kind::ternberry: return 17300000000ull;
+        case model_kind::none:      break;
     }
     return 0;
 }
@@ -395,7 +571,11 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
         const std::vector<std::string> cpu = {
             "--spec-type", "draft-mtp",
             "--spec-draft-n-min", "0",
-            "--spec-draft-n-max", "1",
+            // 3, not 1: matches the HF cards' own measured command (--mtp-override's whole point is
+            // a better drafter proposing more tokens ahead; at n-max 1 there's only one token for a
+            // better head to improve, which is most of why this used to show ~no gain). Speculative
+            // decoding verifies every token regardless of depth, so this is a speed-only change.
+            "--spec-draft-n-max", "3",
             "--spec-draft-p-min", "0",
             // relative: the child runs with its working directory = bindir, and llama-server opens this
             // with a narrow ifstream, which an absolute path in a non-ASCII folder name would break
@@ -404,10 +584,26 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
         args.insert(args.end(), cpu.begin(), cpu.end());
     }
 
+    // --mtp-override: on by default whenever the caller resolved the companion file (see
+    // mtp_override_path's own comment in launcher-core.h). Never set for low_ram (no --spec-* flags
+    // there at all, so there is nothing for an override to apply to) or when resolution failed/hasn't
+    // happened -- the server still starts, just without the swapped drafter head, same as today.
+    if (!p.low_ram && !p.mtp_override_path.empty()) {
+        args.push_back("--mtp-override");
+        args.push_back(p.mtp_override_path);
+    }
+
     // the engine keeps up to 8 GiB of old prompts in RAM by default; always set explicitly so a tight PC
     // never inherits that (prompt_cache_mib is sized from free RAM by cache_ram_mib(), 0 in low_ram)
     args.push_back("--cache-ram");
     args.push_back(std::to_string(p.prompt_cache_mib));
+
+    // default launch = the fastest measured config, zero env vars/flags required (user decision);
+    // --exact on the aidevgen command line swaps this to the lossless profile instead. Applies to
+    // every model/device, including low_ram -- balanced is still measured faster there too; only the
+    // --spec-* drafting flags above are dropped for low_ram, unrelated to this flag.
+    args.push_back("--dld-profile");
+    args.push_back(p.exact_mode ? "exact" : "balanced");
 
     const std::vector<std::string> net = {
         "--port", std::to_string(port),
@@ -652,15 +848,19 @@ bool parse_predicted_per_second(const std::string & json_response_body, double &
 }
 
 std::string model_download_size(model_kind m) {
-    // Hugging Face sizes, two files each (the model + the shared 11.52 GB part):
-    // Kiwi 9.63 + 11.52 = 21.2 GB, Cherry 19.62 + 11.52 = 31.1 GB, Mango 22.58 + 11.52 = 34.1 GB
+    // Hugging Face sizes, two files each (the model + the shared 11.52 GB part) for Mango/Kiwi/Cherry;
+    // Durian and Ternberry are each a plain 2-part gguf with no separate shared file:
+    // Kiwi 9.63 + 11.52 = 21.2 GB, Cherry 19.62 + 11.52 = 31.1 GB, Mango 22.58 + 11.52 = 34.1 GB,
+    // Durian 15.9 + 11.5 = 27.4 GB, Ternberry 11.5 + 5.8 = 17.3 GB (measured)
     switch (m) {
-        case model_kind::kiwi:   return "about 21 GB";
-        case model_kind::cherry: return "about 31 GB";
-        case model_kind::mango:  return "about 34 GB";
-        case model_kind::none:   break;
+        case model_kind::kiwi:      return "about 21 GB";
+        case model_kind::cherry:    return "about 31 GB";
+        case model_kind::mango:     return "about 34 GB";
+        case model_kind::durian:    return "about 27 GB";
+        case model_kind::ternberry: return "about 17 GB";
+        case model_kind::none:      break;
     }
-    return "about 21-34 GB";
+    return "about 17-34 GB";
 }
 
 std::string getting_ready_text(model_kind m) {
@@ -1101,6 +1301,8 @@ std::string help_text() {
         "                      1 to 256); also turns off the automatic prompt-reading speedup on hybrid\n"
         "                      Intel processors\n"
         "  --benchmark         run a few test prompts and write a speed report, then exit (no chat)\n"
+        "  --exact             identical output every time, at the cost of some speed (the default is\n"
+        "                      a fast mode with a small, measured quality cost)\n"
         "\n"
         "How aidevgen chooses (first row that fits wins):\n"
         "  1. NVIDIA graphics card (CUDA) with at least 8 GB of video memory, and at least 24 GB of RAM\n"

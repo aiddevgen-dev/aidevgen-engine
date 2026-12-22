@@ -15954,6 +15954,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // PTQ1_S (Pack of Pups / Ternberry experts): mat-vec, batches (dequantize + BLAS), MoE ids.
+    // Ported from the community reference patch; test_mul_mat_vec_fusion (its gate/up fusion
+    // coverage) doesn't exist in this engine and is skipped -- test-ptq1_s.cpp's own standalone
+    // 2000-trial SIMD-vs-generic-vs-float check is the primary correctness proof for this type.
+    for (int n : {1, 2, 3, 8, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 2048, n, 512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 67, n, 128, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 16, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 16, 8, false, 2048, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 16, 8, true, 70, n, 256));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_S, GGML_TYPE_F32, 7, 3, 384, {2, 2}, {2, 1}));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_PTQ1_S, 256, 5, 4, 1, 1, false));
+
     return test_cases;
 }
 #ifdef _MSC_VER

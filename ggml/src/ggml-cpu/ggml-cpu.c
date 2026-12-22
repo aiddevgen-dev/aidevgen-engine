@@ -250,6 +250,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
+    [GGML_TYPE_PTQ1_S] = {
+        .vec_dot                  = ggml_vec_dot_ptq1_s_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q4_0] = {
         .from_float               = quantize_row_q4_0,
         .vec_dot                  = ggml_vec_dot_q4_0_q8_0,
@@ -4478,6 +4483,7 @@ static int ggml_cpu_try_fuse_ops(
 struct ggml_aidev_op_time_bucket {
     uint64_t count;
     int64_t  total_us;
+    int64_t  bar_us;    // DLD g2: part of total_us spent waiting at the barrier after the op (thread 0)
 };
 
 // one extra column past GGML_TYPE_COUNT is the "N/A" bucket for every op outside the matmul family below
@@ -4485,6 +4491,7 @@ struct ggml_aidev_op_time_bucket {
 
 static struct ggml_aidev_op_time_bucket g_aidev_op_time_table[GGML_OP_COUNT][GGML_TYPE_COUNT + 1];
 static int64_t  g_aidev_op_time_grand_total_us  = 0;
+static int64_t  g_aidev_op_time_grand_bar_us    = 0;  // DLD g2
 static uint64_t g_aidev_op_time_graph_computes  = 0;
 
 static int ggml_aidev_op_time_enabled(void) {
@@ -4528,16 +4535,21 @@ static inline int ggml_aidev_op_time_type_idx(const struct ggml_tensor * node) {
 }
 
 // single-writer (ith==0 only, enforced by the caller); plain increments are intentional, see note above
-static inline void ggml_aidev_op_time_add(const struct ggml_tensor * node, int64_t elapsed_us) {
+static inline void ggml_aidev_op_time_add(const struct ggml_tensor * node, int64_t elapsed_us, int64_t bar_us) {
     if (elapsed_us < 0) {
         elapsed_us = 0; // guard against a backwards clock; never let it corrupt the grand total
+    }
+    if (bar_us < 0 || bar_us > elapsed_us) {
+        bar_us = bar_us < 0 ? 0 : elapsed_us;
     }
     const int op       = (int) node->op;
     const int type_idx  = ggml_aidev_op_time_type_idx(node);
 
     g_aidev_op_time_table[op][type_idx].count    += 1;
     g_aidev_op_time_table[op][type_idx].total_us += elapsed_us;
+    g_aidev_op_time_table[op][type_idx].bar_us   += bar_us;
     g_aidev_op_time_grand_total_us               += elapsed_us;
+    g_aidev_op_time_grand_bar_us                 += bar_us;
 }
 
 struct ggml_aidev_op_time_row {
@@ -4545,6 +4557,7 @@ struct ggml_aidev_op_time_row {
     int      type_idx;
     uint64_t count;
     int64_t  total_us;
+    int64_t  bar_us;
 };
 
 static int ggml_aidev_op_time_cmp_desc(const void * a, const void * b) {
@@ -4572,6 +4585,7 @@ static void ggml_aidev_op_time_print(const char * reason) {
             rows[n_rows].type_idx = t;
             rows[n_rows].count    = g_aidev_op_time_table[op][t].count;
             rows[n_rows].total_us = g_aidev_op_time_table[op][t].total_us;
+            rows[n_rows].bar_us   = g_aidev_op_time_table[op][t].bar_us;
             n_rows++;
         }
     }
@@ -4579,19 +4593,19 @@ static void ggml_aidev_op_time_print(const char * reason) {
     qsort(rows, n_rows, sizeof(rows[0]), ggml_aidev_op_time_cmp_desc);
 
     const double grand_total_ms = g_aidev_op_time_grand_total_us / 1000.0;
-    fprintf(stderr, "[optime] ===== AIDEV_OP_TIME summary (%s): graph_computes=%" PRIu64 " total=%.1fms =====\n",
-            reason, (uint64_t) g_aidev_op_time_graph_computes, grand_total_ms);
+    fprintf(stderr, "[optime] ===== AIDEV_OP_TIME summary (%s): graph_computes=%" PRIu64 " total=%.1fms barrier=%.1fms =====\n",
+            reason, (uint64_t) g_aidev_op_time_graph_computes, grand_total_ms, g_aidev_op_time_grand_bar_us / 1000.0);
 
     for (int i = 0; i < n_rows; i++) {
         const double total_ms = rows[i].total_us / 1000.0;
         const double pct      = grand_total_ms > 0.0 ? (100.0 * total_ms / grand_total_ms) : 0.0;
         if (rows[i].type_idx == GGML_AIDEV_OP_TIME_NA_TYPE) {
-            fprintf(stderr, "[optime] %s: n=%" PRIu64 " total=%.1fms (%.1f%%)\n",
-                    ggml_op_name((enum ggml_op) rows[i].op), rows[i].count, total_ms, pct);
+            fprintf(stderr, "[optime] %s: n=%" PRIu64 " total=%.1fms (%.1f%%) barrier=%.1fms\n",
+                    ggml_op_name((enum ggml_op) rows[i].op), rows[i].count, total_ms, pct, rows[i].bar_us / 1000.0);
         } else {
-            fprintf(stderr, "[optime] %s/%s: n=%" PRIu64 " total=%.1fms (%.1f%%)\n",
+            fprintf(stderr, "[optime] %s/%s: n=%" PRIu64 " total=%.1fms (%.1f%%) barrier=%.1fms\n",
                     ggml_op_name((enum ggml_op) rows[i].op), ggml_type_name((enum ggml_type) rows[i].type_idx),
-                    rows[i].count, total_ms, pct);
+                    rows[i].count, total_ms, pct, rows[i].bar_us / 1000.0);
         }
     }
     fflush(stderr);
@@ -4806,6 +4820,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // block of helpers above ggml_graph_compute_thread() for the full design rationale.
     const int aidev_op_time = ggml_aidev_op_time_enabled();
     int64_t               aidev_node_t0          = 0;
+    int64_t               aidev_node_t1          = 0;    // DLD g2: end of the op's own compute (thread 0)
     bool                   aidev_last_node_timing = false;
     struct ggml_tensor *   aidev_last_node        = NULL;
 
@@ -4876,6 +4891,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             // on top of the host node itself)
             aidev_ledger_real_nodes += (uint64_t) (n_fused > 0 ? n_fused + 1 : 1);
         }
+        if (aidev_op_time && state->ith == 0) {
+            aidev_node_t1 = ggml_time_us();   // DLD g2: compute done; the rest until the barrier returns is waiting
+        }
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -4904,7 +4922,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             // `node`'s compute, so timing thread 0's own compute+barrier approximates this node's real
             // wall-clock cost (see ggml_aidev_op_time_add() above).
             if (aidev_op_time && state->ith == 0) {
-                ggml_aidev_op_time_add(node, ggml_time_us() - aidev_node_t0);
+                const int64_t aidev_now = ggml_time_us();
+                ggml_aidev_op_time_add(node, aidev_now - aidev_node_t0, aidev_now - aidev_node_t1);
             }
         } else if (aidev_op_time && state->ith == 0) {
             // Last node in the graph: its bounding barrier is the unconditional one after this loop
@@ -4939,7 +4958,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     if (aidev_op_time && state->ith == 0) {
         if (aidev_last_node_timing) {
-            ggml_aidev_op_time_add(aidev_last_node, ggml_time_us() - aidev_node_t0);
+            const int64_t aidev_now = ggml_time_us();
+            ggml_aidev_op_time_add(aidev_last_node, aidev_now - aidev_node_t0, aidev_now - aidev_node_t1);
         }
         g_aidev_op_time_graph_computes++;
         const int every_n = ggml_aidev_op_time_every_n();

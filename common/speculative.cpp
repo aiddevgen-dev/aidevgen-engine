@@ -2499,6 +2499,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // unaffected by AIDEV_SPEC_GATE)
                 bool aidev_stop = cur_p->data[0].p < aidev_p_min_eff[seq_id];
 
+                // DLD E3 (AIDEV_SPEC_PMIN_NEXT=x, ik_llama.cpp's MTP rule): position 0 is always drafted; a later
+                // position is kept only if its own top probability is >= x (the stop after each kept draft is below)
+                static const float aidev_pmin_next = [] {
+                    const char * e = getenv("AIDEV_SPEC_PMIN_NEXT");
+                    return e ? (float) atof(e) : 0.0f;
+                }();
+                if (aidev_pmin_next > 0.0f) {
+                    aidev_stop = i > 0 && cur_p->data[0].p < aidev_pmin_next;
+                }
+
                 if (aidev_stop) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2525,6 +2535,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // limit. Matches the draft-simple implementation's check above (same file).
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                    drafting[seq_id] = false;
+                    n_drafting--;
+                    continue;
+                }
+
+                // DLD E3: with AIDEV_SPEC_PMIN_NEXT, stop drafting as soon as a kept draft's own top probability is
+                // below the threshold (for position 0: keep it, draft no further), before the next position's compute
+                if (aidev_pmin_next > 0.0f && cur_p->data[0].p < aidev_pmin_next) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

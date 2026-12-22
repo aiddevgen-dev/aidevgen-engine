@@ -98,6 +98,8 @@ typedef sycl::half2 ggml_half2;
 
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
+#define QI_PTQ1_S (QK_PTQ1_S / 16)   // CUDA mmvq work unit = 16 weights (vecdotq.cuh)
+#define QR_PTQ1_S 1
 
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
@@ -190,6 +192,41 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// PTQ1_0 (PrismML-private ternary, group 128): internal plumbing only, not registered as a ggml
+// type here (no enum value, no type_traits entry) -- Ternberry's n-gram table is Q2_0, not
+// PTQ1_0, so the only thing that needs this struct is PTQ1_S's own test-only encoder and its
+// shared trit-decode helpers. Ported from PrismML-Eng/llama.cpp @ 751851b, ggml/src/ggml-common.h.
+#define QK_PTQ1_0 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5]; // 24 B, 5 trits per byte -> 120 values
+    uint8_t qh[QK_PTQ1_0/64];                   //  2 B, 4 trits per byte ->   8 values
+    ggml_half d;                                // scale
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
+
+// PTQ1_S: the Pack of Pups (LoyalAI) expert format. 128 ternary-coded weights (same base-3 trit
+// packing/element order as PrismML's own PTQ1_0 -- see ptq1_0_trit() in ggml-cpu/arch/x86/quants.c
+// and ggml-cuda/common.cuh, ported from PrismML's fork for this type's own decode) plus one 2-bit
+// step code per group of 4 consecutive elements:
+//   code(g)   = (st[g >> 2] >> (2*(g & 3))) & 3,   g = e/4
+//   weight[e] = d * trit[e] * M[code][used],       used = nonzero trits in the group
+//   M[c][u]   = clamp(1 + LEVELS[c]/sqrt(max(u, 1)), 0.125, 2), in float32
+// LEVELS is the "levels" array of pack.json version 2; the table below is M, index 5*code + used.
+#define QK_PTQ1_S 128
+typedef struct {
+    uint8_t qs[(QK_PTQ1_S - 4*QK_PTQ1_S/64)/5]; // 24 B
+    uint8_t qh[QK_PTQ1_S/64];                   //  2 B
+    ggml_half d;                                // scale
+    uint8_t st[QK_PTQ1_S/16];                   //  8 B, 2-bit step code per 4 weights
+} block_ptq1_s;
+static_assert(sizeof(block_ptq1_s) == 36, "wrong ptq1_s block size/padding");
+
+#define GGML_PTQ1_S_STEP_TABLE \
+    5.212848e-01f,  5.212848e-01f,  6.6149724e-01f, 7.236136e-01f,  7.606424e-01f,  \
+    8.9164203e-01f, 8.9164203e-01f, 9.2337936e-01f, 9.374395e-01f,  9.4582105e-01f, \
+    1.310256e+00f,  1.310256e+00f,  1.2193841e+00f, 1.1791264e+00f, 1.155128e+00f,  \
+    1.8389428e+00f, 1.8389428e+00f, 1.5932221e+00f, 1.4843639e+00f, 1.4194714e+00f
 
 #define QK4_0 32
 typedef struct {

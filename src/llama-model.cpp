@@ -1568,7 +1568,7 @@ llama_model::~llama_model() {
     // pool the same way, but restores the working-set baseline only if this model owns the growth
     // (llama-server's no_alloc memory-check probe is freed before the real model's floor lock and
     // never owns it). aidev_ramtier::release_model() checks AIDEV_RAM_TIER before doing anything,
-    // so this costs nothing when the feature is unset (rule 1 in BRIEF.md).
+    // so this costs nothing when the feature is unset.
     aidev_ramtier::release_model(this);
 
     for (auto * lora : loras) {
@@ -2043,7 +2043,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // permanently locked in the consequences of) a floor of zero. This point, immediately after
     // done_getting_tensors(), is the earliest moment every tensor's size is known, which empirical
     // re-measurement confirmed precedes that first register_layer() call. All three calls are
-    // no-ops when AIDEV_RAM_TIER is unset (rule 1 in BRIEF.md).
+    // no-ops when AIDEV_RAM_TIER is unset.
     // aidevgenengine v1.2.0 Task 3 ("RAM-tier fixes"): floor_counts_tensor() now gates which
     // tensors actually count -- a routed-expert tensor never did (register_layer() tracks those
     // separately), and, new in this patch, a tensor that is itself read lazily (today, only
@@ -2372,14 +2372,15 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         if (axis != "input-last-dimension") {
             throw std::runtime_error(format("unsupported prism.hadamard.axis: %s", axis.c_str()));
         }
-        if (sign_mode != "identity" && sign_mode != "explicit") {
+        if (sign_mode != "identity" && sign_mode != "explicit" && sign_mode != "explicit-post") {
             throw std::runtime_error(format("unsupported prism.hadamard.sign_mode: %s", sign_mode.c_str()));
         }
         if (weight_names.empty()) {
             throw std::runtime_error("prism.hadamard.weight_names is empty");
         }
 
-        if (sign_mode == "explicit") {
+        hdmd.signs_after = sign_mode == "explicit-post";
+        if (sign_mode == "explicit" || sign_mode == "explicit-post") {
             std::vector<int32_t> sign_widths;
             std::vector<int32_t> sign_values;
             ml.get_arr(LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS, sign_widths);
@@ -2421,6 +2422,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP: // pack of pups: only the MoE experts are folded, they go through build_moe_ffn -> build_lora_mm_id
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2664,8 +2666,76 @@ void llama_model_base::load_tensors_hadamard() {
         }
     }
 
+    // aidevgenengine (ternberry): an expert weight kept in host memory (-cmoe) gets its rotation and signs in host memory
+    // too, so the activation transform runs on the CPU even when the MoE cache computes the experts on the GPU: two
+    // graph splits (GPU -> CPU -> GPU) per transform, ~4 per layer. Keep a copy on the device of the layer's router,
+    // where the layer's activations are; build_hadamard_input uses it when the context has a MoE cache. Nothing is
+    // created when the router is on the CPU or already shares the rotation's buffer type.
+    size_t n_dev_copies = 0;
+    {
+        std::map<std::pair<const ggml_tensor *, ggml_backend_buffer_type_t>, ggml_tensor *> dev_copies;
+        auto copy_to = [&](const ggml_tensor * src, ggml_backend_buffer_type_t buft) -> ggml_tensor * {
+            const auto key = std::make_pair(src, buft);
+            const auto found = dev_copies.find(key);
+            if (found != dev_copies.end()) {
+                return found->second;
+            }
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr ctx { ggml_init(params) };
+            if (!ctx) {
+                throw std::runtime_error("failed to create Hadamard device-copy context");
+            }
+            ggml_tensor * t = ggml_dup_tensor(ctx.get(), src);
+            char name[GGML_MAX_NAME];
+            snprintf(name, sizeof(name), "%s.dev", src->name);
+            ggml_set_name(t, name);
+            ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+            if (!buffer) {
+                throw std::runtime_error(format("unable to allocate %s Hadamard device-copy buffer", ggml_backend_buft_name(buft)));
+            }
+            ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            std::vector<uint8_t> data(ggml_nbytes(src));
+            ggml_backend_tensor_get(src, data.data(), 0, data.size());
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buffer));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+            dev_copies.emplace(key, t);
+            return t;
+        };
+        for (auto & [w, t] : hdmd.rot) {
+            const std::string wname = w->name;
+            const size_t pos = wname.find("_exps.");
+            const size_t ffn = pos == std::string::npos ? std::string::npos : wname.rfind(".ffn_", pos);
+            if (ffn == std::string::npos) {
+                continue;
+            }
+            const ggml_tensor * router = get_tensor((wname.substr(0, ffn) + ".ffn_gate_inp.weight").c_str());
+            if (router == nullptr || router->buffer == nullptr || t.rot->buffer == nullptr) {
+                continue;
+            }
+            ggml_backend_buffer_type_t rbuft = ggml_backend_buffer_get_type(router->buffer);
+            ggml_backend_dev_t rdev = ggml_backend_buft_get_device(rbuft);
+            if (rdev == nullptr || ggml_backend_dev_type(rdev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                rbuft == ggml_backend_buffer_get_type(t.rot->buffer)) {
+                continue;
+            }
+            t.rot_dev   = copy_to(t.rot, rbuft);
+            t.signs_dev = t.signs ? copy_to(t.signs, rbuft) : nullptr;
+            n_dev_copies++;
+        }
+    }
+
     LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+    if (n_dev_copies > 0) {
+        LLAMA_LOG_INFO("%s: aidev: %zu host-memory expert weight(s) also get their activation transform on the router's device (used with the MoE cache)\n",
+                __func__, n_dev_copies);
+    }
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -3427,7 +3497,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached (BRIEF.md rule 1). Unset or 0:
+// aidevgenengine (R5): AIDEV_DELTANET_F16, read once and cached. Unset or 0:
 // today's code path, byte-for-byte unchanged (the qwen4exp Gated DeltaNet recurrent state, s_l[il],
 // stays GGML_TYPE_F32). Set to 1: that same state tensor (and its rs_replay pending-input snapshots
 // spk_l/spv_l/spgb_l, which share type_s) are allocated GGML_TYPE_F16 instead, roughly halving the

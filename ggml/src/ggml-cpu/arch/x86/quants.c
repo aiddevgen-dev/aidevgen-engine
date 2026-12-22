@@ -913,6 +913,103 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__AVX2__)
+// PTQ1_S's own AVX2 kernel reuses PrismML's private PTQ1_0 trit-unpack helpers (same base-3
+// digit packing as upstream TQ1_0, just at group 128) -- ported from PrismML-Eng/llama.cpp
+// @ 751851b, ggml/src/ggml-cpu/arch/x86/quants.c. PTQ1_0 itself is not exposed as a type here.
+
+// per-byte x*c mod 256, c is the same for both bytes of each 16-bit lane
+static inline __m256i ptq1_0_mul_u8(__m256i x, __m256i c) {
+    const __m256i lo = _mm256_and_si256(_mm256_mullo_epi16(x, c), _mm256_set1_epi16(0x00FF));
+    const __m256i hi = _mm256_mullo_epi16(_mm256_and_si256(x, _mm256_set1_epi16((short) 0xFF00)), c);
+    return _mm256_or_si256(lo, hi);
+}
+
+// trit (3*v)>>8 in {0,1,2}: unsigned v >= 86 and v >= 171 as signed compares of v ^ 0x80 (masks are -1)
+static inline __m256i ptq1_0_trit(__m256i v) {
+    const __m256i vs = _mm256_xor_si256(v, _mm256_set1_epi8((char) 0x80));
+    const __m256i m1 = _mm256_cmpgt_epi8(vs, _mm256_set1_epi8((char) (85 ^ 0x80)));
+    const __m256i m2 = _mm256_cmpgt_epi8(vs, _mm256_set1_epi8((char) (170 ^ 0x80)));
+    return _mm256_sub_epi8(_mm256_setzero_si256(), _mm256_add_epi8(m1, m2));
+}
+#endif // __AVX2__
+
+// PTQ1_S x Q8_0: the PTQ1_0 unpack above, then per group of 4 weights (one int32 lane) the integer sum
+// times the step multiplier M[5*code + used] (see ggml-common.h). AVX2 only, anything else is generic.
+void ggml_vec_dot_ptq1_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__) && !(defined(__AVX512BW__) && defined(__AVX512VNNI__))
+    const int qk = QK_PTQ1_S;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_ptq1_s * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    static const float step_table[20] = { GGML_PTQ1_S_STEP_TABLE };
+
+    const __m256i c0 = _mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3);
+    const __m256i c1 = _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27);
+    const __m256i c2 = _mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3);
+    const __m256i c3 = _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27);
+    const __m256i sh2 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                         4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11);
+    const __m256i sh3 = _mm256_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11,
+                                         4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13);
+    const __m256i one8   = _mm256_set1_epi8(1);
+    const __m256i one16  = _mm256_set1_epi16(1);
+    const __m256i shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i three  = _mm256_set1_epi32(3);
+    const __m256i one32  = _mm256_set1_epi32(1);
+    // the step table in registers instead of a gather: M[5*code + used] with used 0 and 1 equal (max(used, 1)), so
+    // 16 distinct values, index 4*code + max(used,1)-1; codes 0,1 in tA, codes 2,3 in tB (exact float values)
+    const __m256 tA = _mm256_setr_ps(step_table[1],  step_table[2],  step_table[3],  step_table[4],
+                                     step_table[6],  step_table[7],  step_table[8],  step_table[9]);
+    const __m256 tB = _mm256_setr_ps(step_table[11], step_table[12], step_table[13], step_table[14],
+                                     step_table[16], step_table[17], step_table[18], step_table[19]);
+
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * GGML_RESTRICT xb = (const uint8_t *) &x[i];
+        const __m128i a = _mm_loadu_si128((const __m128i *) xb);
+        const __m128i b = _mm_loadu_si128((const __m128i *) (xb + 12));
+        __m256i t[4];
+        t[0] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_broadcastsi128_si256(a), c0));
+        t[1] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_broadcastsi128_si256(a), c1));
+        t[2] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2), c2));
+        t[3] = ptq1_0_trit(ptq1_0_mul_u8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3), c3));
+
+        const block_q8_0 * GGML_RESTRICT yb = &y[4*i];
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int k = 0; k < 4; k++) {
+            const __m256i yq = _mm256_loadu_si256((const __m256i *) yb[k].qs);
+            // sum((t-1)*y) per group of 4
+            const __m256i s16 = _mm256_sub_epi16(_mm256_maddubs_epi16(t[k], yq), _mm256_maddubs_epi16(one8, yq));
+            const __m256i p   = _mm256_madd_epi16(s16, one16);
+            // used = number of trits != 0, i.e. t != 1
+            const __m256i nz   = _mm256_andnot_si256(_mm256_cmpeq_epi8(t[k], one8), one8);
+            const __m256i used = _mm256_madd_epi16(_mm256_maddubs_epi16(nz, one8), one16);
+            // 2-bit codes of the 8 groups of this sub-block
+            const uint32_t bits = (uint32_t) x[i].st[2*k] | ((uint32_t) x[i].st[2*k + 1] << 8);
+            const __m256i code = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) bits), shifts), three);
+            const __m256i u1   = _mm256_sub_epi32(_mm256_max_epi32(used, one32), one32);
+            const __m256i idx  = _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(code, one32), 2), u1);
+            const __m256  m    = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tA, idx), _mm256_permutevar8x32_ps(tB, idx),
+                                                  _mm256_castsi256_ps(_mm256_cmpgt_epi32(code, one32)));
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(p), m), _mm256_set1_ps(d0*GGML_CPU_FP16_TO_FP32(yb[k].d)), acc);
+        }
+    }
+    *s = hsum_float_8(acc);
+#else
+    ggml_vec_dot_ptq1_s_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;

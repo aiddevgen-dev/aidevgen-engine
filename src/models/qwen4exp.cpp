@@ -8,6 +8,9 @@
 #include <cinttypes>
 #include <cstdio>  // aidevgenengine (qsahoist): fprintf for the AIDEV_QSAHOIST one-time proof line
 #include <cstdlib> // aidevgenengine (hcops): getenv/atoi for AIDEV_HC_FAST
+#include <sstream> // aidevgenengine (DLD v5): AIDEV_DLD_SKIP_LAYERS parsing
+#include <string>
+#include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -441,6 +444,50 @@ llama_model_qwen4exp::graph::build_hc_mix(
     return { mixed, inject };
 }
 
+// aidevgenengine DLD v5 (load-time layer rules on the original file): AIDEV_DLD_SKIP_LAYERS="7,9,12-13" runs those
+// trunk layers as identity (the hc residual streams pass through; the layer's weights are never read). Read once.
+static const std::vector<bool> & aidev_dld_skip_layers(int n_layer) {
+    static const std::vector<bool> skip = [n_layer] {
+        std::vector<bool> s(n_layer, false);
+        const char * e = getenv("AIDEV_DLD_SKIP_LAYERS");
+        if (!e || !*e) {
+            return s;
+        }
+        std::stringstream ss(e);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) {
+                continue;
+            }
+            const size_t dash = item.find('-');
+            const int a = atoi(item.c_str());
+            const int b = dash == std::string::npos ? a : atoi(item.c_str() + dash + 1);
+            for (int il = a; il <= b; ++il) {
+                if (il >= 0 && il < n_layer) {
+                    s[il] = true;
+                }
+            }
+        }
+        std::string list;
+        int n = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            if (s[il]) {
+                list += (n++ ? "," : "") + std::to_string(il);
+            }
+        }
+        // stderr, as the other aidev proof lines: the first call is inside the muted graph reserve at load
+        fprintf(stderr, "aidev: DLD: %d of %d trunk layers run as identity (AIDEV_DLD_SKIP_LAYERS): %s\n", n, n_layer, list.c_str());
+        return s;
+    }();
+    return skip;
+}
+
+// aidevgenengine DLD v5: AIDEV_DLD_HEAD_SHORTLIST=1 scores the main head over the --spec-draft-vocab rows only
+static bool aidev_dld_head_shortlist() {
+    static const bool v = [] { const char * e = getenv("AIDEV_DLD_HEAD_SHORTLIST"); return e && atoi(e) != 0; }();
+    return v;
+}
+
 // aidevgenengine (hcops): env flag, read once and cached. Unset/0 = today's
 // code path below (two extra graph nodes: ggml_sigmoid then ggml_scale(2.0f), feeding the
 // fused DSV4_HC_POST as a plain "post" tensor). Set to 1 = fold that sigmoid+scale into the
@@ -552,6 +599,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
+        if (aidev_dld_skip_layers(n_layer)[il]) {
+            // DLD v5: identity layer; keep the last layer's crop to the output rows
+            if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
+            continue;
+        }
+
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
@@ -623,7 +680,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (aidev_dld_head_shortlist() && model.output_dft != nullptr) {
+        // DLD v5: the target head over the draft vocabulary rows (tokens outside it get -inf)
+        static std::atomic<bool> said { false };
+        if (!said.exchange(true)) {
+            LLAMA_LOG_WARN("DLD: main head restricted to the %" PRId64 " draft-vocabulary tokens (AIDEV_DLD_HEAD_SHORTLIST)\n",
+                    model.output_dft->ne[1]);
+        }
+        cur = build_output_draft(cur);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1417,6 +1484,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // aidevgenengine DLD B8 (AIDEV_PREFILL_EXPERTS=K, AIDEV_PREFILL_MIN_TOKENS=M, default 8): graphs with more than
+    // M tokens (prompt processing; MTP checks carry 2-4 tokens) use K routed experts in every trunk layer; the MTP
+    // layer keeps its own count. Unset: hparams.n_expert_used(il), byte-for-byte as before.
+    int64_t n_used_il = hparams.n_expert_used(il);
+    {
+        static const int pf_k = [] { const char * e = getenv("AIDEV_PREFILL_EXPERTS"); return e ? atoi(e) : 0; }();
+        static const int pf_m = [] { const char * e = getenv("AIDEV_PREFILL_MIN_TOKENS"); const int v = e ? atoi(e) : 8; return v > 0 ? v : 8; }();
+        const bool trunk = il < (int) (hparams.n_layer_all - hparams.n_layer_nextn);
+        if (pf_k > 0 && pf_k <= (int) n_expert && trunk && n_tokens > pf_m) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LLAMA_LOG_WARN("%s: AIDEV_PREFILL_EXPERTS=%d: graphs with more than %d tokens use %d experts in trunk layers\n",
+                        __func__, pf_k, pf_m, pf_k);
+            }
+            n_used_il = pf_k;
+        }
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1425,7 +1511,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_down_exps,
             nullptr,
             // per layer: build_moe_ffn sums hparams.n_expert_used(il) experts (llama_model_set_moe_experts_per_layer)
-            n_expert, hparams.n_expert_used(il),
+            n_expert, n_used_il,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,

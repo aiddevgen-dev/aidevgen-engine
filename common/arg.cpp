@@ -660,7 +660,14 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             params.mmproj.path = finalize(plan.mmproj);
         });
     }
-    if (!plan.mtp.local_path.empty() && !had_spec_url) {
+    // --mtp-override already targets this exact file as an in-place block-N tensor patch on the main
+    // model (see aidev_apply_mtp_override, common/common.cpp) -- it is not a standalone model and
+    // loading it as a separate draft model (what the fallback below does) segfaults (confirmed
+    // 2026-12-21: missing blk.0..N-1 tensors for a file that only carries one block). An explicit
+    // --mtp-override therefore must suppress this sidecar promotion the same way an explicit draft
+    // path already does.
+    const bool mtp_override_requested = !params.mtp_override_path.empty();
+    if (!plan.mtp.local_path.empty() && !had_spec_url && !mtp_override_requested) {
         tasks.emplace_back(plan.mtp, opts, [&]() {
             // only fall back to the discovered MTP head when no draft was explicitly provided
             if (params.speculative.draft.mparams.empty()) {

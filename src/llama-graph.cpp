@@ -1857,7 +1857,12 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         return cur;
     }
     const auto & t = it->second;
-    if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
+    // aidevgenengine (ternberry): with the MoE cache the experts kept in host memory are computed on the router's device,
+    // so transform the activation there too (see llama_model_base::load_tensors_hadamard)
+    const bool use_dev = t.rot_dev != nullptr && moe_cache != nullptr;
+    ggml_tensor * rot   = use_dev ? t.rot_dev   : t.rot;
+    ggml_tensor * signs = use_dev ? t.signs_dev : t.signs;
+    if (ggml_tensor * x = res->get_hdmd_input(cur, rot)) {
         return x;
     }
     ggml_tensor * x = cur;
@@ -1869,11 +1874,14 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));
         x = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
     }
-    if (t.signs) {
-        x = ggml_mul(ctx0, x, t.signs);
+    if (signs && !hdmd->signs_after) {
+        x = ggml_mul(ctx0, x, signs);
     }
-    x = llama_mul_mat_hadamard(ctx0, x, t.rot);
-    res->set_hdmd_input(cur, t.rot, x);
+    x = llama_mul_mat_hadamard(ctx0, x, rot);
+    if (signs && hdmd->signs_after) {
+        x = ggml_mul(ctx0, x, signs); // explicit-post: W_f = W*H*D, so W*x = W_f*(D*(H*x))
+    }
+    res->set_hdmd_input(cur, rot, x);
     return x;
 }
 
@@ -2564,13 +2572,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // <arch>.expert_weights_norm_topk = N > n_expert_used (plain softmax top-k routing): select the top N experts as the
+    // model was trained to, normalise by their probability sum, then keep the first n_expert_used, so a run with fewer
+    // experts keeps the original weights instead of rescaling them to sum to 1. The selection is sorted descending, so the
+    // first n_expert_used are the top n_expert_used. N <= n_expert_used: unchanged.
+    const int64_t n_norm_topk = hparams.expert_weights_norm_topk;
+    const bool norm_topk = selected_experts_in == nullptr && norm_w && gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
+            exp_probs_b == nullptr && hparams.n_expert_groups <= 1 && arch != LLM_ARCH_GROVEMOE &&
+            n_norm_topk > n_expert_used && n_norm_topk <= n_expert;
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, norm_topk ? n_norm_topk : n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
-    cb(selected_experts, "ffn_moe_topk", il);
+    cb(selected_experts, norm_topk ? "ffn_moe_topk_n" : "ffn_moe_topk", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
@@ -2584,6 +2601,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
+    ggml_tensor * weights_sum_topk = nullptr;
+    if (norm_topk) {
+        weights_sum_topk = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, weights, n_norm_topk, n_tokens)); // [1, n_tokens]
+        cb(weights_sum_topk, "ffn_moe_weights_sum_topk", il);
+        selected_experts = ggml_cont(ctx0, ggml_view_2d(ctx0, selected_experts, n_expert_used, n_tokens, selected_experts->nb[1], 0));
+        cb(selected_experts, "ffn_moe_topk", il);
+        weights = ggml_cont(ctx0, ggml_view_3d(ctx0, weights, 1, n_expert_used, n_tokens, weights->nb[1], weights->nb[2], 0));
+        cb(weights, "ffn_moe_weights_kept", il);
+    }
+
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -2595,7 +2622,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (norm_w) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        ggml_tensor * weights_sum = weights_sum_topk ? weights_sum_topk : ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {

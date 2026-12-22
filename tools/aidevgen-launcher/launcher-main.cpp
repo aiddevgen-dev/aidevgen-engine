@@ -227,6 +227,18 @@ static void setup_console() {
 #endif
 }
 
+// the model-choice menu's own non-interactive bypass (user decision 2026-12-21): a script, Juicer, or
+// any other automated caller redirects stdin (a pipe, /dev/null, NUL), which this correctly reports as
+// not a console -- same GetConsoleMode/isatty pattern setup_console() already uses for stdout
+static bool stdin_is_console() {
+#ifdef _WIN32
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
 #ifdef _WIN32
 static DWORD g_input_mode_saved = 0;
 static bool  g_input_mode_set   = false;
@@ -390,6 +402,41 @@ static bool file_exists(const std::string & path) {
 #else
     return access(path.c_str(), X_OK) == 0;
 #endif
+}
+
+// like file_exists(), but for a data file (a .gguf), not an executable -- file_exists() checks X_OK
+// on Linux, which a readable, non-executable data file correctly fails
+static bool data_file_exists(const std::string & path) {
+#ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(to_wide(path).c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    return access(path.c_str(), R_OK) == 0;
+#endif
+}
+
+// Resolves plan.mtp_override_path to the companion head's local path when the user has already
+// placed it next to the launcher -- the same one-time manual step the model's own HF card
+// documents ("hf download <repo> <mtp-file> --local-dir ." into the same folder as aidevgen.exe).
+// Left empty, not an error, when the file isn't there yet: the launcher has no generic HTTP
+// client (every real download is delegated to the spawned llama-server's own -hf mechanism, see
+// CMakeLists.txt's "self-contained" design), and that mechanism is specifically unsafe to use for
+// this file (common/arg.cpp's mtp- sidecar auto-discovery loads it as a standalone draft model,
+// which segfaults -- fixed engine-side, but the launcher still shouldn't rely on triggering it).
+// build_args() only adds --mtp-override when this is non-empty, so a missing file just means no
+// speed-up this run, never a blocked startup.
+static void resolve_mtp_override(launch_plan & plan, const std::string & bindir) {
+    if (plan.low_ram) {
+        return; // build_args() drops --mtp-override for low_ram regardless; don't even look
+    }
+    const std::string file = mtp_companion_file(plan.model);
+    if (file.empty()) {
+        return;
+    }
+    const std::string candidate = join_path(bindir, file);
+    if (data_file_exists(candidate)) {
+        plan.mtp_override_path = candidate;
+    }
 }
 
 static void set_env(const std::string & name, const std::string & value) {
@@ -2087,6 +2134,7 @@ static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std
 int main(int argc, char ** argv) {
     bool                     help       = false;
     bool                     benchmark  = false;
+    bool                     exact      = false;
     bool                     bad_option = false; // an unknown option, or a file dropped on aidevgen
     std::string              force;
     std::string              threads_opt;        // --threads value, as given; "" = not given
@@ -2101,6 +2149,8 @@ int main(int argc, char ** argv) {
             // no saved choice this round: every start detects again
         } else if (a == "--benchmark") {
             benchmark = true;
+        } else if (a == "--exact") {
+            exact = true;
         } else if (a == "--force" && i + 1 < argc) {
             force = argv[++i];
             args.push_back(force);
@@ -2221,13 +2271,51 @@ int main(int argc, char ** argv) {
         return 130;
     }
 
-    launch_plan plan = force.empty() ? choose(hw) : force_plan(force, hw);
+    // user decision 2026-12-21: no silent auto-pick when a console is there to ask. Bypass (behaves
+    // exactly as before this change) for: --force (a specific plan was already requested), --benchmark
+    // (unattended by its own contract), or stdin not a console (Juicer, the release gate's automated
+    // launcher tests, or any other scripted caller) -- never breaks an existing non-interactive caller.
+    launch_plan plan;
+    const launch_plan recommended_plan = choose(hw);
+    if (!force.empty() || benchmark || !stdin_is_console() || recommended_plan.model == model_kind::none) {
+        // the last condition: no model fits this PC at all (cpu_rows()'s own refusal branch) -- there is
+        // nothing to meaningfully choose between, so show the same plain refusal the bypass path would,
+        // not a menu whose "[recommended]" marker would default to Mango with nothing to back it.
+        plan = force.empty() ? recommended_plan : force_plan(force, hw);
+    } else {
+        const auto           models          = all_models();
+        int                  recommended_1based = 1;
+        for (size_t i = 0; i < models.size(); ++i) {
+            if (models[i] == recommended_plan.model) {
+                recommended_1based = (int) i + 1;
+                break;
+            }
+        }
+        say(model_menu_text(hw, recommended_plan.model));
+        int chosen_1based = recommended_1based;
+        for (;;) {
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                break; // stdin closed mid-prompt: fall back to the recommendation, same as a plain Enter
+            }
+            if (parse_menu_choice(line, (int) models.size(), recommended_1based, chosen_1based)) {
+                break;
+            }
+            say("Please type a number from 1 to " + std::to_string(models.size()) + ", or just press Enter.");
+        }
+        plan = plan_for_model(models[chosen_1based - 1], hw);
+    }
+    plan.exact_mode = exact;
     if (threads_given) {
         std::string error; // already validated above; this can't fail
         apply_threads_override(plan, threads_opt, error);
     }
+    resolve_mtp_override(plan, bindir);
     // the one summary line; loading takes a while even when the model is already downloaded
     say(summary_line(hw, plan) + (plan.model != model_kind::none ? std::string(". Starting, please wait") + ELLIPSIS : std::string()));
+    if (plan.model != model_kind::none && !plan.exact_mode) {
+        say("Fast mode (balanced): small quality cost. For identical output use --exact.");
+    }
     log_plan("plan", plan);
     if (plan.model == model_kind::none) {
         say(plan.reason);
@@ -2243,7 +2331,8 @@ int main(int argc, char ** argv) {
     // a forced plan is a test of exactly that plan: no switching
     run_result result = run_server(plan, bindir, force.empty());
     if (result.gpu_retry) {
-        const launch_plan cpu = cpu_fallback_plan(hw);
+        launch_plan cpu = cpu_fallback_plan(hw);
+        resolve_mtp_override(cpu, bindir);
         say(gpu_fallback_text(cpu.model));
         log_plan("retry plan", cpu);
         if (cpu.model == model_kind::none) {

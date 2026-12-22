@@ -2822,6 +2822,17 @@ static void test_task_assembly() {
         REQUIRE_EQ(params.speculative.draft.mparams.path, cached("test/main", "mtp-model-Q8_0.gguf"));
     }
     {
+        // --mtp-override targets the same sidecar file as an in-place block-N tensor patch on the
+        // main model, not a standalone draft model -- loading it as one (what the fallback above
+        // does) segfaults on a file that carries only one block's tensors. An explicit --mtp-override
+        // must suppress the main-repo sidecar fallback instead of racing it. Confirmed 2026-12-21.
+        common_params params;
+        assemble({"server", "-hf", "test/main:Q8_0", "--spec-type", "draft-mtp",
+                   "--mtp-override", "/local/mtp-override.gguf"}, params);
+        REQUIRE(params.speculative.draft.mparams.path.empty());
+        REQUIRE_EQ(params.mtp_override_path, "/local/mtp-override.gguf");
+    }
+    {
         // -hfd with a spec type wires the draft repo sidecar at its tag,
         // not its full model, and suppresses the main repo fallback
         common_params params;

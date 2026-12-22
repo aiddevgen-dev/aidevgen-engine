@@ -233,6 +233,10 @@ endif()
 # math, no model/ggml/mmap dependency, so it needs no gating and no non-exported llama symbols.
 llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
 
+# aidevgenengine: "ptq1s" piece (v1.2.2, Ternberry/Pack-of-Pups expert format). Pure ggml-level
+# vec_dot/dequantize correctness (AVX2 vs generic vs a float reference), no model/mmap dependency.
+llama_build_and_test(test-ptq1_s.cpp  LABEL behavior  LINK ggml)
+
 # aidevgenengine: "mtpoverride" piece (--mtp-override, DLD consolidated release task 2). Builds a
 # tiny in-memory llama_model with a handful of real, CPU-backend-allocated "blk.<N>.*" tensors and
 # a tiny synthetic companion GGUF file on disk. No real model/mmap dependency, but it does build
@@ -386,6 +390,11 @@ llama_build_and_test(test-aidev-rotation.cpp  LABEL behavior)
 # All cases in this test are SIMULATED/fabricated topologies (no GGML dependency, no hardware
 # query needed to exercise the planner) -- see the test file header.
 llama_build_and_test(test-aidev-topology.cpp  LABEL behavior)
+# aidevgenengine: auto-apply the 13 proven AIDEV_* speed flags for this
+# project's own qwen4exp models (common/aidev-defaults.{h,cpp}). Exercises the pure, model-free
+# entry point directly -- no GGUF/model loading needed, no GGML dependency, LINK llama-common
+# (default) -- aidev_topology_detect()/COM_INF are already part of that library.
+llama_build_and_test(test-aidev-defaults.cpp  LABEL behavior)
 # aidevgenengine "dldprofile": --dld-profile CLI flag (common/dld-profiles.{h,cpp}, common/arg.cpp), no GGML
 # dependency, LINK llama-common (default) -- common_params_parse is already part of that library.
 llama_build_and_test(test-dld-profiles.cpp  LABEL behavior)

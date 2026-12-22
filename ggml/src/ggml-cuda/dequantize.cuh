@@ -23,6 +23,25 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
+// PTQ1_S (Ternberry experts): iqs is even, so both elements sit in the same group of 4
+static __device__ __forceinline__ void dequantize_ptq1_s(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_ptq1_s * x = (const block_ptq1_s *) vx;
+
+    const int g = iqs >> 2;
+    int t[4];
+    int used = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        t[e]  = ptq1_s_trit(&x[ib], 4*g + e);
+        used += t[e] != 0;
+    }
+    const int   code = (x[ib].st[g >> 2] >> (2*(g & 3))) & 3;
+    const float ds   = (float) x[ib].d * ptq1_s_step_table[5*code + used];
+
+    v.x = t[(iqs & 3) + 0] * ds;
+    v.y = t[(iqs & 3) + 1] * ds;
+}
+
 static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q2_0 * x = (const block_q2_0 *) vx;
 

@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include "aidev-defaults.h"
 #include "aidev-topology.h"
 #include "fit.h"
 #include "log.h"
@@ -564,8 +565,7 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
     }
 
     // AIDEV_AUTO_TOPOLOGY ("topopin"): read once and cached, rule 1 pattern. Generalizes the
-    // machine-specific "T2" thread-mask setting (round 9/10 thread screening,
-    // engine/wt-logs/round10_prep/threads_and_pages.md) into a topology-aware auto-pinning
+    // machine-specific "T2" thread-mask setting into a topology-aware auto-pinning
     // mechanism -- see common/aidev-topology.h for the full design and the real-hardware
     // findings it is grounded in. PLACEMENT ONLY: runs AFTER cpuparams.n_threads has already
     // been resolved above (whether that came from an explicit -t, a role_model copy, or the
@@ -1569,6 +1569,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
+
+    // aidevgenengine: apply this project's proven AIDEV_* speed defaults
+    // automatically for its own qwen4exp models, before anything below reads cpuparams or any
+    // AIDEV_* env var -- see aidev-defaults.h for why this is the one universal point (works for
+    // every binary and both -m/-hf, no raw-GGUF peek or arg.cpp reordering needed).
+    aidev_apply_qwen4exp_defaults(params, model);
 
     // before any context is created: the graphs and the MoE cache read the per-layer counts
     if (!params.moe_experts_per_layer.empty() &&

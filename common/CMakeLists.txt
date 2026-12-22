@@ -57,6 +57,8 @@ include(parsers/sources.cmake)
 
 add_library(${TARGET}
     ${LLAMA_CHAT_PARSERS_SOURCES}
+    aidev-defaults.cpp
+    aidev-defaults.h
     aidev-rotation.cpp
     aidev-rotation.h
     aidev-topology.cpp

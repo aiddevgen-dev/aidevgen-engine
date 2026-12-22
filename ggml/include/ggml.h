@@ -260,7 +260,10 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // 44-145 reserved (PrismML-fork-private types this project doesn't implement: PQ2_0=142,
+        // PTQ1_0=143, PQ1_0=144, PQ2_0M=145 -- only PTQ1_S itself is needed for Ternberry's experts)
+        GGML_TYPE_PTQ1_S  = 146, // Pack of Pups ternary, group 128, plus a 2-bit step per 4 weights
+        GGML_TYPE_COUNT   = 147,
     };
 
     // [TAG_GGML_PREC]

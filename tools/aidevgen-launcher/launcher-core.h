@@ -56,7 +56,7 @@ struct hw_info {
     std::vector<gpu> gpus;
 };
 
-enum class model_kind { none, mango, kiwi, cherry };
+enum class model_kind { none, mango, kiwi, cherry, durian, ternberry };
 
 struct launch_plan {
     model_kind  model = model_kind::none;
@@ -68,11 +68,50 @@ struct launch_plan {
     int         moe_cache_mib = 0;  // GPU plans only
     bool        low_ram       = false; // CPU plans only: 15 GiB <= RAM < the Kiwi cutoff, or --force cpu-lowram
     int         prompt_cache_mib = 0;  // --cache-ram value for any plan with a model; see cache_ram_mib()
+    // local path to the model's MTP companion head, for --mtp-override; set by the caller (launcher-main.cpp,
+    // after choose()/force_plan() picks the model) once it has resolved/downloaded the file named by
+    // mtp_companion_file() below -- build_args() stays a pure function, so this is empty (no override
+    // passed) whenever that resolution hasn't happened yet or failed, never a build_args-level decision.
+    // Always empty for low_ram plans (see build_args(): MTP is dropped there regardless, upstream #34485).
+    std::string mtp_override_path;
+    // user decision: the default launch (zero env vars, zero flags) should be the fastest measured
+    // config, not the lossless one -- so every plan with a model passes --dld-profile balanced unless
+    // the user asked for --exact (lossless, identical-output) on the command line. Never research
+    // tiers or extra_fast. Applies even to low_ram (balanced still measured faster there, per the
+    // 4-core tester's 5.2 vs 3.5 tok/s); only the --spec-* drafting flags stay off for low_ram, which
+    // build_args() already does regardless of this field.
+    bool        exact_mode    = false;
     std::string reason;             // one plain sentence: why this plan, or why nothing can run
 };
 
 // the decision table above
 launch_plan choose(const hw_info & hw);
+
+// user decision 2026-12-21: no silent auto-pick when a console is there to ask -- see launcher-main.cpp's
+// main() for the non-interactive bypass (stdin not a console, or --force/an explicit model override is
+// given) that keeps today's behavior unchanged for Juicer, the release gate, and any other automated caller.
+// Every model this launcher can pick, in menu order (model_kind::none excluded).
+std::vector<model_kind> all_models();
+// true when this PC's RAM (and, for a GPU-only model, VRAM) meets the model's own minimum -- the same
+// thresholds choose()/cpu_rows() use, exposed per-model for the menu. model_kind::none is never a fit.
+bool model_fits(model_kind m, const hw_info & hw);
+// a short, explicitly-labelled reference speed ("~23 tok/s on our Ryzen 9 5900X") -- never implies this
+// PC's own speed, since it is unmeasured (standing project rule). "" for model_kind::none.
+std::string model_speed_text(model_kind m);
+// a short quality line ("KL 0.586 vs the base model") from this project's own measured figures. "" for none.
+std::string model_quality_text(model_kind m);
+// the full menu: one line per all_models() entry (fit status, speed, quality, download size), the
+// recommended one marked "[recommended]". Pure text, no I/O -- launcher-main.cpp prints it and reads the
+// reply.
+std::string model_menu_text(const hw_info & hw, model_kind recommended);
+// parses a menu reply: "" (just Enter) -> recommended; a whole number 1..count -> that index (1-based);
+// anything else -> false (the caller re-prompts). Never throws on garbage input.
+bool parse_menu_choice(const std::string & input, int count, int recommended_1based, int & chosen_1based);
+// the launch_plan for a specific model the user (or a non-interactive caller) picked, independent of
+// whether it is the auto-recommended one or whether model_fits() said yes. Cherry finds its own best GPU
+// (same search choose() uses internally); if none is found, model = none with a plain-English reason
+// (matching cpu_rows()'s own refusal-text shape) rather than a broken launch attempt.
+launch_plan plan_for_model(model_kind m, const hw_info & hw);
 
 // the CPU rows of the table (Mango, else Kiwi, else none + the not-enough-memory sentence): the retry when
 // a GPU plan's server dies before it listens
@@ -97,7 +136,13 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
 std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p);
 
 std::string hf_repo(model_kind m);
-std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | ""
+std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | "Durian" | "Ternberry" | ""
+// dir + "/" + file, tolerating a trailing "/" or "\\" on dir already; dir == "" returns file as-is
+std::string join_path(const std::string & dir, const std::string & file);
+// the filename of this model's MTP companion head (for --mtp-override), already published in the
+// model's own HF repo (hf_repo()) -- the caller resolves/downloads it (an OS/network operation, so
+// not done here) and sets launch_plan::mtp_override_path before calling build_args(). "" for none.
+std::string mtp_companion_file(model_kind m);
 // a model's .gguf download size on disk, decimal bytes (the model file plus the shared part); 0 for model none
 uint64_t model_file_bytes(model_kind m);
 // the --cache-ram value (MiB): 0 when low_ram (the engine's prompt cache is skipped entirely - see

@@ -110,6 +110,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
+#define VDR_PTQ1_S_Q8_1_MMVQ 1 // one 32-weight sub-block per call (Ternberry experts)
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
@@ -749,6 +750,87 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     // Apply Q1_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d1 * d8 * sumi;
+}
+
+// PTQ1_S x Q8_1 (Ternberry / Pack of Pups experts), ported from the community patch
+// (DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF runtime/pack-of-pups-ptq1s-prism.patch). PTQ1_0 trits, then per group of
+// 4 weights the integer dot times the step multiplier M[5*code + used] (see ggml-common.h).
+static __device__ __forceinline__ float ptq1_s_group(const uint32_t q4, const int u, const int code) {
+    // q4: four digits {0,1,2} as bytes, u: four int8 activations
+    const int      sg   = ggml_cuda_dp4a((int) q4, u, 0) - ggml_cuda_dp4a(0x01010101, u, 0);
+    const uint32_t x    = q4 ^ 0x01010101u;                 // 0 where the trit is 0
+    const int      used = __popc((x | (x >> 1)) & 0x01010101u);
+    return ptq1_s_step_table[5*code + used] * (float) sg;
+}
+
+// four base-3 digits (digit n of four packed bytes), as bytes {0,1,2}
+static __device__ __forceinline__ uint32_t ptq1_s_digits4(const uint32_t packed, const uint32_t pow3n) {
+    // bytes in the low bytes of 16-bit lanes: 255 * 81 < 2^16, so no cross-lane carry
+    uint32_t v_lo = (packed & 0xFFu) | ((packed & 0xFF00u) << 8);           // [b0,0,b1,0]
+    uint32_t v_hi = ((packed >> 16) & 0xFFu) | ((packed >> 8) & 0xFF0000u); // [b2,0,b3,0]
+    v_lo = ((v_lo * pow3n) & 0x00FF00FFu) * 3u;
+    v_hi = ((v_hi * pow3n) & 0x00FF00FFu) * 3u;
+    return ((v_lo >> 8) & 0xFFu) | ((v_lo >> 16) & 0xFF00u) | ((v_hi << 8) & 0xFF0000u) | (v_hi & 0xFF000000u);
+}
+
+// base-3 place value 3^n for n = 0..4, without a (local-memory) lookup array
+static __device__ __forceinline__ uint32_t ptq1_s_pow3(const int n) {
+    return n == 0 ? 1u : n == 1 ? 3u : n == 2 ? 9u : n == 3 ? 27u : 81u;
+}
+
+// One call consumes HALF a 32-weight sub-block: 4 groups of 4 weights (iqs = 0..7, QI_PTQ1_S = 8), so a 512-wide
+// MoE down row (4 blocks = 32 calls) fills a whole warp and a 2048-wide gate/up row fills 4 warps (the generic
+// small-K path then packs one row per warp). Sub-block k = iqs/2 covers groups 8k..8k+7, this call groups
+// j = 4*(iqs&1) .. +3; group -> (byte offset, digit):
+//   k = 0, 1: qs[0..15]  word j%4, digit 2k + j/4
+//   k = 2:    j < 4: qs[0..15] word j, digit 4;  j >= 4: qs[16..23] word j%2, digit (j-4)/2
+//   k = 3:    j < 6: qs[16..23] word j%2, digit 2 + j/2;  j = 6, 7: the qh digits (0,1) and (2,3)
+static __device__ __forceinline__ float vec_dot_ptq1_s_q8_1(const void * __restrict__ vbq,
+                                                            const block_q8_1 * __restrict__ bq8_1,
+                                                            const int & kbx,
+                                                            const int & iqs) {
+    const block_ptq1_s * bq = (const block_ptq1_s *) vbq + kbx;
+    const int      k   = iqs >> 1;
+    const int      j0  = 4*(iqs & 1);
+    const uint32_t st8 = bq->st[2*k + (iqs & 1)];   // 2-bit codes of groups j0..j0+3
+
+    float acc = 0.0f;
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+        const int j = j0 + jj;
+        uint32_t q4;
+        if (k == 3 && j >= 6) {
+            // qh: digit t of byte h is element 120 + 2t + h; group 30 = digits 0,1, group 31 = digits 2,3
+            const uint32_t h0 = bq->qh[0];
+            const uint32_t h1 = bq->qh[1];
+            const int      t0 = 2*(j - 6);
+            const uint32_t a0 = (((h0 * ptq1_s_pow3(t0))     & 0xFFu) * 3u) >> 8;
+            const uint32_t a1 = (((h1 * ptq1_s_pow3(t0))     & 0xFFu) * 3u) >> 8;
+            const uint32_t a2 = (((h0 * ptq1_s_pow3(t0 + 1)) & 0xFFu) * 3u) >> 8;
+            const uint32_t a3 = (((h1 * ptq1_s_pow3(t0 + 1)) & 0xFFu) * 3u) >> 8;
+            q4 = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+        } else {
+            int off, n;
+            if (k < 2) {
+                off = 4*(j & 3);
+                n   = 2*k + (j >> 2);
+            } else if (k == 2) {
+                off = j < 4 ? 4*j : 16 + 4*(j & 1);
+                n   = j < 4 ? 4   : (j - 4) >> 1;
+            } else {
+                off = 16 + 4*(j & 1);
+                n   = 2 + (j >> 1);
+            }
+            uint32_t packed;
+            memcpy(&packed, bq->qs + off, 4);
+            q4 = ptq1_s_digits4(packed, ptq1_s_pow3(n));
+        }
+        const int code = (st8 >> (2*jj)) & 3;
+        const int u    = get_int_b4(bq8_1[k].qs, j);
+        acc += ptq1_s_group(q4, u, code);
+    }
+
+    return (float) bq->d * __low2float(bq8_1[k].ds) * acc;
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
