@@ -8,6 +8,9 @@ Those Upstream Components remain under their original licenses, which are reprod
 directory and are not modified by the AIDevGen Community License:
 
   - llama.cpp and ggml        Copyright (c) 2023-2026 The ggml authors        MIT License        licenses/LICENSE-llama.cpp
+  - PrismML-Eng/llama.cpp     (ported PTQ1_0 trit/step-code primitives)       MIT License        licenses/LICENSE-llama.cpp
+  - Pack-of-Pups-PTQ1_S (DogukanUrker) (ported PTQ1_S kernels)                Apache License 2.0 licenses/LICENSE-dogukanurker
+  - loyal-6gb (LoyalAI)       (ported explicit-post Hadamard sign mode)       Apache License 2.0 licenses/LICENSE-loyalai
   - ik_llama.cpp              (ported CPU kernel pieces)                      MIT License        licenses/LICENSE-ik_llama.cpp
   - nari-llama.cpp            (ported MoE engine pieces)                      MIT License        licenses/LICENSE-nari-llama.cpp
   - openset-llm               Copyright (c) 2026 Open Set Labs (ported pieces) MIT License       licenses/LICENSE-openset-llm

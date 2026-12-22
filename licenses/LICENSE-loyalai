@@ -1,0 +1,7 @@
+The "explicit-post" Hadamard sign-mode (signs applied after the Hadamard transform, rather than
+before) is adapted from LoyalAI's loyal-6gb llama.cpp patch
+(https://huggingface.co/LoyalAI/loyal-6gb).
+
+Per that project's own LICENSE file: Apache License 2.0, no copyright line, no NOTICE file. The
+full Apache License 2.0 text is reproduced in licenses/LICENSE-dogukanurker in this same
+directory (identical text, a different upstream component).
