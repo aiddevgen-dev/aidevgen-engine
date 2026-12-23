@@ -6,7 +6,7 @@ is expected to work but was not measured. **The Linux build has no speed measure
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
 **Which version do I have?** Run `aidevgen.exe --version` (or `llama-server.exe --version`).
-This guide describes the **current release, v1.2.3**. Anywhere it says "as of v1.2.2" or
+This guide describes the **current release, v1.2.3prod**. Anywhere it says "as of v1.2.2" or
 "requires v1.2.2", that behavior does **not** exist on a build older than v1.2.2. If `--version`
 doesn't print `aidevgen: 1.2.3` or newer, download the
 [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.

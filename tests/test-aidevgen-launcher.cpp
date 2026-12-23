@@ -599,6 +599,9 @@ static void test_hf_repo() {
     CHECK(hf_repo(model_kind::cherry) == "aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF");
     CHECK(hf_repo(model_kind::kiwi)   == "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF");
     CHECK(hf_repo(model_kind::none).empty());
+    CHECK(hf_model_file(model_kind::kiwi)   == "Kiwi-Qwen4-35B-A3B-00001-of-00002.gguf");
+    CHECK(hf_model_file(model_kind::durian) == "Durian-Qwen4-35B-A3B-00001-of-00002.gguf");
+    CHECK(hf_model_file(model_kind::none).empty());
 }
 
 static void test_mtp_companion_file() {
@@ -609,7 +612,7 @@ static void test_mtp_companion_file() {
     // (and Durian, not launcher-picked) the Q4_K band, matching each model's own block-40 layout.
     CHECK(mtp_companion_file(model_kind::mango)  == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
     CHECK(mtp_companion_file(model_kind::cherry) == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
-    CHECK(mtp_companion_file(model_kind::kiwi)   == "mtphead-Qwen4-35B-A3B-Q4_K.gguf");
+    CHECK(mtp_companion_file(model_kind::kiwi)   == "mtphead-Qwen4-35B-A3B_Q4_K.gguf");
     CHECK(mtp_companion_file(model_kind::none).empty());
     for (const char * bad : {"mtp-", "dflash-", "dspark-", "eagle3-"}) {
         CHECK(mtp_companion_file(model_kind::mango).find(bad) == std::string::npos);
@@ -737,6 +740,7 @@ static void test_build_args_cpu_mango() {
     CHECK(!args.empty());
     CHECK(args[0] == bindir + "/" + server_exe_name());
     CHECK(has_pair(args, "-hf", "aidevgen/Mango-Qwen4-35B-A3B-GGUF"));
+    CHECK(has_pair(args, "--hf-file", "Mango-Qwen4-35B-A3B-00001-of-00002.gguf"));
     CHECK(has_pair(args, "-dev", "none"));
     CHECK(has_pair(args, "-ngl", "0"));
     CHECK(has_pair(args, "-ot", "per_layer_token_embd.weight=CPU"));
@@ -771,9 +775,9 @@ static void test_build_args_cpu_mango() {
     // the prompt cache is always set explicitly; 48 GiB RAM - Mango's file - 8 GiB headroom, capped at 8192
     CHECK(has_pair(args, "--cache-ram", "8192"));
 #ifdef _WIN32
-    CHECK(args.size() == 43); // exe + 34 CPU tokens + --dld-profile balanced + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+    CHECK(args.size() == 45); // exe + 34 CPU tokens + --dld-profile balanced + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
 #else
-    CHECK(args.size() == 41); // exe + 34 tokens of the verified CPU config + --dld-profile balanced + --cache-ram N + --cors-origins localhost
+    CHECK(args.size() == 43); // exe + 34 tokens of the verified CPU config + --dld-profile balanced + --cache-ram N + --cors-origins localhost
 #endif
 }
 
@@ -825,9 +829,9 @@ static void test_build_args_cuda_cherry() {
     // 64 GiB RAM - Cherry's file - 8 GiB headroom is well past the cap
     CHECK(has_pair(args, "--cache-ram", "8192"));
 #ifdef _WIN32
-    CHECK(args.size() == 56); // exe + 47 GPU tokens + --dld-profile exact + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
+    CHECK(args.size() == 58); // exe + 47 GPU tokens + --dld-profile exact + --cache-ram N + --cors-origins localhost + --prio 1 (Windows only)
 #else
-    CHECK(args.size() == 54); // exe + 47 tokens of the verified GPU config + --dld-profile exact + --cache-ram N + --cors-origins localhost
+    CHECK(args.size() == 56); // exe + 47 tokens of the verified GPU config + --dld-profile exact + --cache-ram N + --cors-origins localhost
 #endif
 }
 

@@ -460,6 +460,11 @@ std::string hf_repo(model_kind m) {
     return "";
 }
 
+std::string hf_model_file(model_kind m) {
+    const std::string name = model_name(m);
+    return name.empty() ? "" : name + "-Qwen4-35B-A3B-00001-of-00002.gguf";
+}
+
 std::string mtp_companion_file(model_kind m) {
     switch (m) {
         // matches the file this model's expert tensors were actually built/measured with (v1.2.1
@@ -476,8 +481,8 @@ std::string mtp_companion_file(model_kind m) {
         // "dspark-"/"eagle3-", so it's clear of every sidecar prefix llama.cpp currently scans for.
         case model_kind::mango:  return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
         case model_kind::cherry: return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
-        case model_kind::kiwi:   return "mtphead-Qwen4-35B-A3B-Q4_K.gguf";
-        case model_kind::durian: return "mtphead-Qwen4-35B-A3B-Q4_K.gguf"; // same Q4_K band as Kiwi
+        case model_kind::kiwi:   return "mtphead-Qwen4-35B-A3B_Q4_K.gguf";
+        case model_kind::durian: return "mtphead-Qwen4-35B-A3B_Q4_K.gguf"; // same Q4_K band as Kiwi
         // Ternberry's updated head is built into the model file itself;
         // --mtp-override is not used for it at all.
         case model_kind::ternberry: break;
@@ -540,6 +545,7 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
     std::vector<std::string> args = {
         join_path(bindir, server_exe_name()),
         "-hf", hf_repo(p.model),
+        "--hf-file", hf_model_file(p.model),
         "-dev", p.device,
         "-ngl", p.model == model_kind::cherry ? "99" : "0",
         "-ot", "per_layer_token_embd.weight=CPU",

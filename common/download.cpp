@@ -750,6 +750,12 @@ std::vector<common_download_partial> common_download_plan_partials(const common_
 
 // true when `name` carries the keyword of a sidecar kind
 static bool name_is_sidecar(const std::string & name) {
+    // aidevgen: "mtphead-" files are tensor patches for --mtp-override, never a model of their own.
+    // Without this a repo whose helper ends in -Q4_K.gguf had the helper downloaded as the model
+    if (name.find("mtphead-") != std::string::npos) {
+        return true;
+    }
+
     for (const auto & s : sidecars) {
         if (name.find(s.keyword) != std::string::npos) {
             return true;

@@ -433,9 +433,18 @@ static void resolve_mtp_override(launch_plan & plan, const std::string & bindir)
     if (file.empty()) {
         return;
     }
-    const std::string candidate = join_path(bindir, file);
-    if (data_file_exists(candidate)) {
-        plan.mtp_override_path = candidate;
+    // the Q4_K head was renamed in its repo (2026-12-23); a copy saved under the old name still counts
+    std::string old_name = file;
+    const size_t at = old_name.find("_Q4_K");
+    if (at != std::string::npos) {
+        old_name[at] = '-';
+    }
+    for (const std::string & name : { file, old_name }) {
+        const std::string candidate = join_path(bindir, name);
+        if (data_file_exists(candidate)) {
+            plan.mtp_override_path = candidate;
+            return;
+        }
     }
 }
 

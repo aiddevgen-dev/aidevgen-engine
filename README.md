@@ -15,11 +15,11 @@ of upstream llama.cpp), and — where it touches the math rather than just sched
 checked against the unflagged path for identical output before it ships. This repo is not
 affiliated with `ggml-org` or `ggml.ai`.
 
-**Use v1.2.3, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
-Every earlier release is superseded. v1.2.3 is faster on NVIDIA cards in our tests and fixes the first model
-download on Linux, so if you have an older version, please upgrade (`--version` shows which you have). The
-[usage guide](docs/usage.md) is written for v1.2.3; features and defaults called out there as "v1.2.2" don't
-exist on v1.2.1 or earlier.
+**Use v1.2.3prod, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
+Every earlier release is superseded. v1.2.3prod is v1.2.3 with one fix: for the Kiwi and Durian models, v1.2.3 could
+download the small drafter file instead of the model. If you have an older version, please upgrade (`--version`
+shows which you have). The [usage guide](docs/usage.md) is written for v1.2.3prod; features and defaults called out
+there as "v1.2.2" don't exist on v1.2.1 or earlier.
 
 ## Highlights
 

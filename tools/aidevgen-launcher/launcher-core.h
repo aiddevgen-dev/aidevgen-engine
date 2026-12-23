@@ -136,6 +136,8 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
 std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p);
 
 std::string hf_repo(model_kind m);
+// the first part of the model inside hf_repo(), passed as --hf-file so the engine never chooses a file itself
+std::string hf_model_file(model_kind m);
 std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | "Durian" | "Ternberry" | ""
 // dir + "/" + file, tolerating a trailing "/" or "\\" on dir already; dir == "" returns file as-is
 std::string join_path(const std::string & dir, const std::string & file);
