@@ -15,10 +15,11 @@ of upstream llama.cpp), and — where it touches the math rather than just sched
 checked against the unflagged path for identical output before it ships. This repo is not
 affiliated with `ggml-org` or `ggml.ai`.
 
-**On an older build?** Run `--version` to check. The [usage guide](docs/usage.md) is written for
-the current release, v1.2.3; features and defaults called out there as "v1.2.2" don't exist on
-v1.2.1 or earlier — see the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest)
-to upgrade.
+**Use v1.2.3, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
+Every earlier release is superseded. v1.2.3 is faster on NVIDIA cards in our tests and fixes the first model
+download on Linux, so if you have an older version, please upgrade (`--version` shows which you have). The
+[usage guide](docs/usage.md) is written for v1.2.3; features and defaults called out there as "v1.2.2" don't
+exist on v1.2.1 or earlier.
 
 ## Highlights
 
