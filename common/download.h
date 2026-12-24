@@ -62,6 +62,7 @@ struct common_download_opts {
     bool download_eagle3  = false;
     bool download_dflash  = false;
     bool download_dspark  = false;
+    std::string mtp_override_file; // aidevgen, --mtp-override-hf: one more file of the repo, by its exact name, never a sidecar
     common_download_callback * callback = nullptr;
 };
 
@@ -133,6 +134,7 @@ struct common_download_hf_plan {
     hf_cache::hf_file dflash;
     hf_cache::hf_file dspark;
     hf_cache::hf_file preset; // if set, only this file is downloaded
+    hf_cache::hf_file mtp_override; // opts.mtp_override_file, empty when the repo (offline: the cache) has no such file
 };
 common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts);
 

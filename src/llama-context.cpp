@@ -1644,7 +1644,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
-    return logits.data;
+    return output_top.k > 0 ? nullptr : logits.data;
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1682,6 +1682,9 @@ float * llama_context::get_logits_ith(int32_t i) {
     try {
         if (logits.data == nullptr) {
             throw std::runtime_error("no logits");
+        }
+        if (output_top.k > 0) {
+            throw std::runtime_error("only the best scores were kept, see llama_set_output_top_k");
         }
 
         const int64_t j = output_resolve_row(i);
@@ -1843,6 +1846,15 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 float * llama_context::get_sampled_logits_ith(int32_t idx) {
     output_reorder();
 
+    if (output_top.k > 0) {
+        try {
+            return output_top.scores.data() + output_resolve_row(idx)*output_top.k;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid output id %d, reason: %s\n", __func__, idx, err.what());
+            return nullptr;
+        }
+    }
+
     if (!sampling.logits.has_data()) {
         return nullptr;
     }
@@ -1862,6 +1874,15 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
     output_reorder();
 
+    if (output_top.k > 0) {
+        try {
+            return output_top.tokens.data() + output_resolve_row(idx)*output_top.k;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: invalid output id %d, reason: %s\n", __func__, idx, err.what());
+            return nullptr;
+        }
+    }
+
     try {
         const int64_t row = output_resolve_row(idx);
         if (sampling.candidates.has_data() &&
@@ -1879,6 +1900,10 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 
 size_t llama_context::get_sampled_candidates_count(int32_t idx) {
     output_reorder();
+
+    if (output_top.k > 0) {
+        return output_top.k;
+    }
 
     if (!sampling.candidates.has_data()) {
         return 0;
@@ -1898,6 +1923,10 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
+
+    if (output_top.k > 0) {
+        return output_top.k;
+    }
 
     if (!sampling.logits.has_data()) {
         return model.vocab.n_tokens();
@@ -1985,6 +2014,63 @@ void llama_context::set_embeddings(bool value) {
     }
 
     cparams.embeddings = value;
+}
+
+void llama_context::set_output_top_k(uint32_t k) {
+    // the short lists are made by the CPU, a head on a GPU gives the full scores
+    const auto on_host = [](const ggml_tensor * w) { return w != nullptr && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer); };
+    const ggml_tensor * head = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.output_dft ? model.output_dft : model.output;
+    output_top.k_next = on_host(head) ? k : 0;
+}
+
+float * llama_context::get_logits_full_ith(int32_t i) {
+    if (output_top.k == 0 || output_top.inp.empty() || backend_cpu == nullptr) {
+        return nullptr;
+    }
+    output_reorder();
+
+    try {
+        const int64_t j      = output_resolve_row(i);
+        const int64_t n_embd = model.output->ne[0];
+
+        ggml_tensor * w = output_top.w;
+        if (w != model.output && (w == nullptr || w != model.output_dft)) {
+            throw std::runtime_error("the draft vocabulary changed after the decode");
+        }
+
+        ggml_context_ptr ctx0 { ggml_init({ 4*ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true }) };
+        ggml_tensor * inp = ggml_new_tensor_1d(ctx0.get(), GGML_TYPE_F32, n_embd);
+        ggml_tensor * out = ggml_mul_mat(ctx0.get(), w, inp);
+        ggml_cgraph * gf  = ggml_new_graph_custom(ctx0.get(), 8, false);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors(ctx0.get(), backend_cpu) };
+        if (!buf) {
+            throw std::runtime_error("unable to allocate the full scores");
+        }
+        ggml_backend_tensor_set(inp, output_top.inp.data() + j*n_embd, 0, ggml_nbytes(inp));
+        if (ggml_backend_graph_compute(backend_cpu, gf) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("unable to compute the full scores");
+        }
+        output_top.full.resize(ggml_nelements(out));
+        ggml_backend_tensor_get(out, output_top.full.data(), 0, ggml_nbytes(out));
+
+        if (w != model.output) {
+            // this head has only the rows of the draft vocabulary, the other tokens get -inf as in build_output_draft
+            const std::vector<llama_token> & ids = model.draft_vocab;
+            GGML_ASSERT(ids.size() == output_top.full.size());
+            std::vector<float> all(model.output->ne[1], -INFINITY);
+            for (size_t r = 0; r < ids.size(); r++) {
+                all[ids[r]] = output_top.full[r];
+            }
+            output_top.full = std::move(all);
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: output id %d, reason: %s\n", __func__, i, err.what());
+        return nullptr;
+    }
+
+    return output_top.full.data();
 }
 
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -2425,6 +2511,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        // aidevgenengine: the read-ahead below runs when a graph is built, this is its place for a kept one
+        // (AIDEV_EXPERT_PREFETCH_REUSE). No-op when that is unset.
+        aidev_ramtier::note_reuse(this);
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2436,7 +2525,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // graph needs to clear the previous build's capture list -- the graph-reuse branch above
         // keeps the same tensors (same pointers), so its registrations from the prior build are
         // still correct. No-op when AIDEV_RAM_TIER is unset.
-        aidev_ramtier::begin_build();
+        aidev_ramtier::begin_build(this);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -2446,6 +2535,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
             gf = nullptr;
         }
+        aidev_ramtier::end_build();
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2505,7 +2595,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // note_layer_build() during this build (or a reused prior build) now has final, host-visible
     // data: reads back each MoE layer's resolved expert ids, updates residency/prefetch state,
     // and evicts cold experts to stay within budget. No-op when AIDEV_RAM_TIER is unset.
-    aidev_ramtier::harvest();
+    aidev_ramtier::harvest(this);
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -2538,6 +2628,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         cparams.embeddings_input_dev = true;
         sched_need_reserve = true;
     }
+
+    output_top.k = 0;
+    cparams.output_top_k = 0;
 
     // note: during encode, we skip position continuity checks and output all tokens
     //       a decoder without memory (see decode()) outputs the marked tokens, unless it extracts embeddings
@@ -2913,6 +3006,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // reserve for the full scores, they need the larger buffers
+    output_top.k = 0;
+    output_top.inp.clear();
+    output_top.w = nullptr;
+    cparams.output_top_k = 0;
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2974,6 +3073,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
+    }
+
+    // all ubatches of the batch keep the same kind of scores
+    // from 8 outputs on the tiled ggml_mul_mat is faster than the op of the short lists
+    if (n_outputs_all < 8 && (sampling.samplers.empty() || sampling.samplers.size() == cparams.n_seq_max)) {
+        cparams.output_top_k = output_top.k_next;
     }
 
     int64_t n_outputs_prev = 0;
@@ -3094,6 +3199,38 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            }
+        }
+
+        // extract the best scores
+        if (n_outputs > 0 && res->t_top != nullptr && needs_raw_logits(ubatch, sampling.samplers)) {
+            const uint32_t k = res->t_top->ne[0]/2;
+            GGML_ASSERT(n_outputs_prev == 0 || output_top.k == k);
+            output_top.k = k;
+            output_top.buf.resize(2*k*n_outputs);
+            output_top.scores.resize(k*(n_outputs_prev + n_outputs));
+            output_top.tokens.resize(k*(n_outputs_prev + n_outputs));
+
+            ggml_backend_t backend_top = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_top);
+            GGML_ASSERT(backend_top != nullptr);
+            ggml_backend_tensor_get_async(backend_top, res->t_top, output_top.buf.data(), 0, output_top.buf.size()*sizeof(float));
+            ggml_backend_synchronize(backend_top);
+
+            for (int64_t i = 0; i < n_outputs; ++i) {
+                const float * row = output_top.buf.data() + 2*k*i;
+                std::copy(row, row + k, output_top.scores.data() + k*(n_outputs_prev + i));
+                std::transform(row + k, row + 2*k, output_top.tokens.data() + k*(n_outputs_prev + i), [](float id) { return (llama_token) id; });
+            }
+
+            if (res->t_top_inp != nullptr) {
+                const size_t n_embd = res->t_top_inp->ne[0];
+                output_top.inp.resize(n_embd*(n_outputs_prev + n_outputs));
+                output_top.w = res->t_top_w;
+
+                ggml_backend_t backend_inp = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_top_inp);
+                GGML_ASSERT(backend_inp != nullptr);
+                ggml_backend_tensor_get_async(backend_inp, res->t_top_inp, output_top.inp.data() + n_embd*n_outputs_prev, 0, n_embd*n_outputs*sizeof(float));
+                ggml_backend_synchronize(backend_inp);
             }
         }
 
@@ -3513,6 +3650,15 @@ void llama_context::output_reorder() {
             }
         }
 
+        for (uint64_t k = 0; k < output_top.k; k++) {
+            std::swap(output_top.scores[i0*output_top.k + k], output_top.scores[i1*output_top.k + k]);
+            std::swap(output_top.tokens[i0*output_top.k + k], output_top.tokens[i1*output_top.k + k]);
+        }
+        if (output_top.k > 0 && !output_top.inp.empty()) {
+            const int64_t n_embd = model.output->ne[0];
+            std::swap_ranges(output_top.inp.begin() + i0*n_embd, output_top.inp.begin() + (i0 + 1)*n_embd, output_top.inp.begin() + i1*n_embd);
+        }
+
         if (embd.size > 0) {
             for (uint64_t k = 0; k < n_embd_out; k++) {
                 std::swap(embd.data[i0*n_embd_out + k], embd.data[i1*n_embd_out + k]);
@@ -3594,6 +3740,7 @@ uint32_t llama_context::graph_max_nodes() const {
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
     }
+    res += (uint32_t) aidev_ramtier::extra_nodes_per_layer()*model.hparams.n_layer_all; // 0 unless a read-ahead switch is on
 
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
@@ -5503,6 +5650,16 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
     ctx->synchronize();
 
     return ctx->get_embeddings_span(span);
+}
+
+void llama_set_output_top_k(llama_context * ctx, uint32_t k) {
+    ctx->set_output_top_k(k);
+}
+
+float * llama_get_logits_full_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_logits_full_ith(i);
 }
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {

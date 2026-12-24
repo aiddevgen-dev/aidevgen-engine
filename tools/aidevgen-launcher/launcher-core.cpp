@@ -1,7 +1,11 @@
 #include "launcher-core.h"
 
+#include "aidev-plan.h"
+#include "launcher-ui.h" // chat_full_text
+
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,36 +13,12 @@
 #include <map>
 #include <set>
 
-// pure logic only: no OS calls in this file, so the unit test builds with nothing but this file
+// pure logic only: no OS calls in this file, so the unit test builds without an engine
 
 static const uint64_t MiB = 1024ull * 1024;
 static const uint64_t GiB = 1024ull * 1024 * 1024;
 
-// "8 GB class" card: an 8 GB card reports a little under 8 GiB total (e.g. 8191 MiB), so TOTAL VRAM is
-// compared with 7.5 GiB
-static const uint64_t CHERRY_MIN_VRAM = 7680 * MiB;
-// an "N GB" PC reports a little under N GiB of total physical RAM (hardware reservations, an iGPU), so the
-// cutoffs carry a tolerance like the VRAM one; the sentences keep the nominal 24 / 26 / 40 GB
-static const uint64_t CHERRY_MIN_RAM  = 23 * GiB + 512 * MiB; // "24 GB"
-static const uint64_t MANGO_MIN_RAM   = 39 * GiB;             // "40 GB"
-static const uint64_t KIWI_MIN_RAM    = 25 * GiB + 512 * MiB; // "26 GB"
-// low-memory mode: no fractional tolerance (like MANGO_MIN_RAM, not the 0.5 GiB CHERRY/KIWI ones) - a
-// "16 GB" PC reports a little less than 16 GiB, so the cutoff sits a full GiB below the nominal number
-static const uint64_t LOWRAM_MIN_RAM  = 15 * GiB;             // "16 GB"
-// Durian's own file (27.4 GB, 2-part gguf) is between Kiwi's and Mango's; no independently-measured RAM
-// threshold exists for it yet (unlike Mango/Kiwi/Cherry's, each backed by real testing), so this is
-// estimated from its file size with the same ~5 GB margin pattern Mango/Kiwi's own thresholds use --
-// labelled here, not presented as equally solid. Menu-only: choose()'s own auto-pick table is unchanged.
-static const uint64_t DURIAN_MIN_RAM  = 32 * GiB;
-// Ternberry: real measured figures, re-confirmed on the release packages
-// (2026-12-22) -- CPU peak working set 13.4-13.6 GB with -lm none (anonymous memory, not mmap-backed,
-// so it doesn't shrink under memory pressure the way a mapped file would), on top of Windows' own
-// ~3-4 GB baseline -- totals to ~17-17.6 GB, which does NOT fit a genuine 16 GB system (LOWRAM_MIN_RAM
-// was set from the model's own peak alone, without accounting for the OS baseline -- never tested at
-// 16 GB, corrected here before shipping). Raised to a "fits comfortably" bar instead, between Kiwi's
-// 26 GB and the low-RAM cutoff; GPU setup separately measured at 12.7 GB RAM + 10.5-10.7 GB VRAM.
-static const uint64_t TERNBERRY_MIN_RAM  = 23 * GiB + 512 * MiB; // "24 GB"
-static const uint64_t TERNBERRY_MIN_VRAM = 11 * GiB;       // a "12 GB" card, not just an "8 GB" one
+// the card cache of the --force plans; a planned setup brings its own size (common/aidev-plan-place.cpp)
 static const int      MOE_CACHE_CAP   = 7488; // MiB
 // CUDA: the cache gets the free video memory that the rest of the model does not need
 static const int      CUDA_CACHE_CAP     = 7056; // MiB, the largest size measured
@@ -53,11 +33,8 @@ static const int      CACHE_RAM_CAP_MIB   = 8192;
 static const int      MIN_THREADS     = 4;
 static const int      PORT_FIRST      = 8080;
 static const int      PORT_LAST       = 8089;
-
-// Same cutoff as LOWRAM_MIN_RAM above, as one constant, so
-// the iGPU-gap wording in refusal_text() appears exactly when cpu_rows() refuses the PC (< LOWRAM_MIN_RAM)
-static const uint64_t REFUSAL_VISIBLE_RAM_MAX   = LOWRAM_MIN_RAM; // below this, visible RAM alone could be the gap
-static const uint64_t REFUSAL_INSTALLED_RAM_MIN = 16 * GiB; // at/above this, a gap this big must be the iGPU
+static const int      PORT_HAND_FIRST = 1024;  // what --port takes (launcher-options.cpp)
+static const int      PORT_HAND_LAST  = 65535;
 
 // plain ASCII only in user-facing text (constraints.md): these used to be U+2192/U+2026/U+2014
 static const char * ARROW    = "->";
@@ -96,22 +73,6 @@ static std::string gb_rounded(uint64_t bytes) {
     return std::to_string((bytes + GiB / 2) / GiB) + " GB";
 }
 
-static std::string gb_one_decimal(uint64_t bytes) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%.1f GB", (double) bytes / (double) GiB);
-    return buf;
-}
-
-// the RAM a PC has, worded so it never reads as enough next to the "needs at least N GB" it failed:
-// 25.6 GiB rounds to "26 GB", so below a threshold that rounding would hide, one decimal is shown
-static std::string ram_below(uint64_t bytes, uint64_t needed) {
-    const uint64_t rounded = (bytes + GiB / 2) / GiB;
-    if (rounded * GiB >= needed) {
-        return gb_one_decimal(bytes);
-    }
-    return std::to_string(rounded) + " GB";
-}
-
 static int physical_cores(const hw_info & hw) {
     if (hw.physical_cores > 0) {
         return hw.physical_cores; // measured: right for hybrid CPUs where only the P-cores have SMT
@@ -142,11 +103,11 @@ static int cuda_moe_cache_mib(uint64_t vram_free) {
     return (int) std::max<int64_t>(CUDA_CACHE_FLOOR, std::min<int64_t>(CUDA_CACHE_CAP, left));
 }
 
-// the GPU of one backend with the most VRAM, at least min_vram; nullptr if none
-static const hw_info::gpu * best_gpu(const hw_info & hw, const std::string & backend, uint64_t min_vram) {
+// the GPU of one backend with the most VRAM; nullptr if none
+static const hw_info::gpu * best_gpu(const hw_info & hw, const std::string & backend) {
     const hw_info::gpu * best = nullptr;
     for (const auto & g : hw.gpus) {
-        if (g.backend != backend || g.vram_total < min_vram) {
+        if (g.backend != backend) {
             continue;
         }
         if (best == nullptr || g.vram_total > best->vram_total) {
@@ -187,205 +148,95 @@ static launch_plan gpu_plan(const hw_info::gpu & g, const hw_info & hw) {
 }
 
 //
-// decision table
+// the models: every fact comes from the one table (common/aidev-models.inc)
 //
 
-// rows 3-6: Mango, else Kiwi, else low-memory Kiwi (15 GiB <= RAM < KIWI_MIN_RAM, whether or not a usable
-// graphics card is present - a GPU alongside too little RAM gets no GPU-specific sentence any more), else
-// none with the not-enough-memory sentence
-static launch_plan cpu_rows(const hw_info & hw) {
-    if (hw.ram_bytes >= MANGO_MIN_RAM) {
-        launch_plan p = cpu_plan(model_kind::mango, hw);
-        p.reason = "This PC has " + gb_rounded(hw.ram_bytes) + " of RAM, so the AI runs on the processor.";
-        return p;
-    }
-    if (hw.ram_bytes >= KIWI_MIN_RAM) {
-        launch_plan p = cpu_plan(model_kind::kiwi, hw);
-        p.reason = "This PC has " + gb_rounded(hw.ram_bytes) + " of RAM, so the AI runs on the processor using the smaller model.";
-        return p;
-    }
-    if (hw.ram_bytes >= LOWRAM_MIN_RAM) {
-        launch_plan p = cpu_plan(model_kind::kiwi, hw, /* low_ram = */ true);
-        // A spinning/USB disk replaces the generic "slow
-        // replies" sentence with the specific disk warning; launcher-main.cpp fills hw.model_disk before
-        // choose()/cpu_fallback_plan() run, so this is never stale
-        const std::string disk_sentence = disk_warning_sentence(hw.model_disk);
-        p.reason = "This PC has " + gb_rounded(hw.ram_bytes) +
-                   " of RAM, so the AI runs in low-memory mode with the smaller model. " +
-                   (disk_sentence.empty() ? "Replies will be slow." : disk_sentence);
-        return p;
-    }
-    launch_plan p;
-    pick_threads(p, hw);
-    // refusal_text() adds the iGPU-gap wording when
-    // installed RAM is well above what's visible, else the same plain not-enough-memory sentence as before
-    p.reason = refusal_text(hw.ram_bytes, hw.installed_ram_bytes);
-    return p;
+const aidev_plan::model_row * model_row_of(model_kind m) {
+    // the enum is made from the same rows in the same order, after none
+    const size_t i = (size_t) m;
+    return i >= 1 && i <= aidev_plan::models().size() ? &aidev_plan::models()[i - 1] : nullptr;
 }
 
-launch_plan choose(const hw_info & hw) {
-    const hw_info::gpu * g = best_gpu(hw, "CUDA", CHERRY_MIN_VRAM);
-    if (g == nullptr) {
-        g = best_gpu(hw, "Vulkan", CHERRY_MIN_VRAM);
+model_kind model_kind_of(const std::string & id) {
+    for (model_kind m : all_models()) {
+        if (model_row_of(m)->id == id) {
+            return m;
+        }
     }
-
-    if (g != nullptr && hw.ram_bytes >= CHERRY_MIN_RAM) {
-        launch_plan p = gpu_plan(*g, hw);
-        p.reason = "This PC has a graphics card with " + gb_rounded(g->vram_total) +
-                   " of video memory, so the AI runs on it (" + g->backend + ").";
-        return p;
-    }
-    return cpu_rows(hw);
+    return model_kind::none;
 }
-
-launch_plan cpu_fallback_plan(const hw_info & hw) {
-    return cpu_rows(hw);
-}
-
-//
-// model-choice menu (user decision 2026-12-21: no silent auto-pick)
-//
 
 std::vector<model_kind> all_models() {
-    return { model_kind::mango, model_kind::cherry, model_kind::kiwi, model_kind::durian, model_kind::ternberry };
+    std::vector<model_kind> v;
+    for (size_t i = 1; i <= aidev_plan::models().size(); ++i) {
+        v.push_back((model_kind) i);
+    }
+    return v;
 }
 
-bool model_fits(model_kind m, const hw_info & hw) {
-    switch (m) {
-        case model_kind::mango:     return hw.ram_bytes >= MANGO_MIN_RAM;
-        case model_kind::kiwi:      return hw.ram_bytes >= LOWRAM_MIN_RAM; // low-memory mode covers 15 GiB+
-        case model_kind::durian:    return hw.ram_bytes >= DURIAN_MIN_RAM;
-        case model_kind::ternberry: return hw.ram_bytes >= TERNBERRY_MIN_RAM; // CPU path only, see plan_for_model()
-        case model_kind::cherry:    return best_gpu(hw, "CUDA", CHERRY_MIN_VRAM) != nullptr ||
-                                            (best_gpu(hw, "Vulkan", CHERRY_MIN_VRAM) != nullptr && hw.ram_bytes >= CHERRY_MIN_RAM);
-        case model_kind::none:      break;
-    }
-    return false;
+std::string hf_repo(model_kind m) {
+    const auto * row = model_row_of(m);
+    return row != nullptr ? row->hf_repo : "";
 }
 
-std::string model_speed_text(model_kind m) {
-    // measured reference numbers, explicitly labelled -- never presented as this PC's own speed (it is
-    // unmeasured). Durian/Mango/Cherry/Kiwi: v1.2.1 release notes, Ryzen 9 5900X + RTX 3060. Ternberry:
-    // measured 2026-12-21, same machine.
-    switch (m) {
-        case model_kind::mango:     return "fast class (~28 tok/s on our Ryzen 9 5900X)";
-        case model_kind::kiwi:      return "fast class, smaller model (~30 tok/s on our Ryzen 9 5900X)";
-        case model_kind::cherry:    return "fastest class, needs a supported GPU (~65-95 tok/s on our RTX 3060)";
-        case model_kind::durian:    return "fast class (~22-25 tok/s on our Ryzen 9 5900X)";
-        case model_kind::ternberry: return "fast class (~27-29 tok/s on our Ryzen 9 5900X; ~57 tok/s on our RTX 3060 if you add GPU flags by hand)";
-        case model_kind::none:      break;
-    }
-    return "";
+std::string hf_model_file(model_kind m) {
+    const auto * row = model_row_of(m);
+    return row != nullptr ? row->hf_file : "";
 }
 
-std::string model_quality_text(model_kind m) {
-    // KL divergence vs the unquantized base model, this project's own measured figures (lower = closer).
-    // The default launch is --dld-profile balanced (user decision), which adds its own small KL
-    // cost on top of each model's own base quantization -- these figures are the balanced-profile
-    // numbers, with the lossless --exact figure noted too. CUDA plans always run exact.
-    switch (m) {
-        case model_kind::mango:     return "lower quality (KL 0.195 vs base; 0.099 with --exact)";
-        case model_kind::kiwi:      return "lower quality (1-bit, KL 0.343 vs base; 0.302 with --exact)";
-        case model_kind::cherry:    return "lower quality (KL 0.092 vs base on NVIDIA cards, 0.186 on others)";
-        case model_kind::durian:    return "lower quality, uncensored safety behavior (KL 0.269 vs base; 0.201 with --exact)";
-        case model_kind::ternberry: return "lower quality (ternary, KL 0.651 vs base; 0.586 with --exact)";
-        case model_kind::none:      break;
-    }
-    return "";
+std::string mtp_companion_file(model_kind m) {
+    // the file must fit the model's own guessing layer, so it is a column of the table, not "any newer head".
+    // named "mtphead-", never "mtp-": llama.cpp loads every "mtp-*" file of a repo as a separate draft model
+    // (common/download.cpp), and this file only holds the tensors --mtp-override puts into the model itself
+    const auto * row = model_row_of(m);
+    return row != nullptr ? row->helper_file : "";
 }
 
-bool parse_menu_choice(const std::string & input, int count, int recommended_1based, int & chosen_1based) {
-    const std::string t = trim(input);
-    if (t.empty()) {
-        chosen_1based = recommended_1based;
-        return count >= 1 && recommended_1based >= 1 && recommended_1based <= count;
-    }
-    for (char c : t) {
-        if (!std::isdigit((unsigned char) c)) {
-            return false;
-        }
-    }
-    long v;
-    try {
-        v = std::stol(t);
-    } catch (...) {
-        return false;
-    }
-    if (v < 1 || v > count) {
-        return false;
-    }
-    chosen_1based = (int) v;
-    return true;
+std::string model_name(model_kind m) {
+    const auto * row = model_row_of(m);
+    return row != nullptr ? row->name : "";
 }
 
-std::string model_menu_text(const hw_info & hw, model_kind recommended) {
-    const auto models = all_models();
-    std::string s = "Which AI model would you like to run?\n\n";
-    for (size_t i = 0; i < models.size(); ++i) {
-        const model_kind m  = models[i];
-        const bool       fit = model_fits(m, hw);
-        s += "  " + std::to_string(i + 1) + ". " + model_name(m);
-        if (m == recommended) {
-            s += " [recommended]";
-        }
-        s += "\n";
-        if (!fit) {
-            s += "     Won't fit this PC (needs more RAM or a supported graphics card).\n";
-        }
-        s += "     " + model_speed_text(m) + "\n";
-        s += "     " + model_quality_text(m) + "\n";
-        s += "     Download size: " + model_download_size(m) + " (skipped if already downloaded)\n";
-    }
-    s += "\nType a number and press Enter, or just press Enter for the recommended choice.\n";
-    return s;
+uint64_t model_file_bytes(model_kind m) {
+    const auto * row = model_row_of(m);
+    return row != nullptr ? row->file_bytes : 0;
 }
 
-launch_plan plan_for_model(model_kind m, const hw_info & hw) {
-    if (m == model_kind::cherry) {
-        const hw_info::gpu * g = best_gpu(hw, "CUDA", CHERRY_MIN_VRAM);
-        if (g == nullptr) {
-            g = best_gpu(hw, "Vulkan", CHERRY_MIN_VRAM);
-        }
-        if (g == nullptr) {
-            launch_plan p;
-            p.reason = "Cherry needs a supported graphics card, and none was found on this PC.";
-            return p;
-        }
-        launch_plan p = gpu_plan(*g, hw);
-        p.reason = "Cherry runs on the graphics card (" + g->backend + ").";
-        return p;
-    }
-    if (m == model_kind::kiwi) {
-        launch_plan p = cpu_plan(m, hw, /* low_ram = */ hw.ram_bytes < KIWI_MIN_RAM);
-        p.reason = p.low_ram ? "Kiwi runs in low-memory mode on this PC." : "Kiwi runs on the processor.";
-        return p;
-    }
-    if (m == model_kind::mango || m == model_kind::durian || m == model_kind::ternberry) {
-        // CPU only for now (Ternberry can also run on a GPU with hand-set flags; the menu's own GPU
-        // selection for it is a follow-up, not scoped into v1.2.2 -- see model_speed_text()'s note).
-        launch_plan p = cpu_plan(m, hw);
-        p.reason = model_name(m) + " runs on the processor.";
-        return p;
-    }
-    launch_plan p;
-    p.reason = "No model was chosen.";
-    return p;
+// whole decimal GB, as Hugging Face shows a file's size
+static std::string decimal_gb(uint64_t bytes) {
+    return std::to_string((bytes + 500000000ull) / 1000000000ull);
 }
 
-std::string gpu_fallback_text(model_kind cpu_model) {
-    std::string s = "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.";
-    const std::string name = model_name(cpu_model);
-    if (!name.empty()) {
-        // sizes always come from model_download_size(), never a literal here
-        s += " That uses the " + name + " model, a separate download of " + model_download_size(cpu_model) +
-             " if it isn't on this computer yet.";
+static uint64_t largest_model_bytes() {
+    uint64_t bytes = 0;
+    for (const auto & row : aidev_plan::models()) {
+        bytes = std::max(bytes, row.file_bytes);
     }
-    return s;
+    return bytes;
+}
+
+std::string model_download_size(model_kind m) {
+    if (m != model_kind::none) {
+        return "about " + decimal_gb(model_file_bytes(m)) + " GB";
+    }
+    uint64_t smallest = largest_model_bytes();
+    for (const auto & row : aidev_plan::models()) {
+        smallest = std::min(smallest, row.file_bytes);
+    }
+    return "about " + decimal_gb(smallest) + "-" + decimal_gb(largest_model_bytes()) + " GB";
+}
+
+//
+// --force: the fixed setups
+//
+
+const std::vector<std::string> & force_names() {
+    static const std::vector<std::string> names = { "cpu-kiwi", "cpu-mango", "cpu-lowram", "cuda-cherry", "vulkan-cherry" };
+    return names;
 }
 
 bool is_force_name(const std::string & which) {
-    return which == "cpu-kiwi" || which == "cpu-mango" || which == "cpu-lowram" || which == "cuda-cherry" ||
-           which == "vulkan-cherry";
+    return std::find(force_names().begin(), force_names().end(), which) != force_names().end();
 }
 
 launch_plan force_plan(const std::string & which, const hw_info & hw) {
@@ -397,7 +248,7 @@ launch_plan force_plan(const std::string & which, const hw_info & hw) {
     }
     if (which == "cuda-cherry" || which == "vulkan-cherry") {
         const std::string backend = which == "cuda-cherry" ? "CUDA" : "Vulkan";
-        const hw_info::gpu * g = best_gpu(hw, backend, 0);
+        const hw_info::gpu * g = best_gpu(hw, backend);
         if (g == nullptr) {
             launch_plan p;
             pick_threads(p, hw);
@@ -446,73 +297,6 @@ std::string join_path(const std::string & dir, const std::string & file) {
         return dir + file;
     }
     return dir + "/" + file;
-}
-
-std::string hf_repo(model_kind m) {
-    switch (m) {
-        case model_kind::mango:     return "aidevgen/Mango-Qwen4-35B-A3B-GGUF";
-        case model_kind::kiwi:      return "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF";
-        case model_kind::cherry:    return "aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF";
-        case model_kind::durian:    return "aidevgen/Durian-Qwen4-35B-A3B-Uncensored-GGUF";
-        case model_kind::ternberry: return "aidevgen/Ternberry-Qwen4-35B-A3B-Ternary-GGUF";
-        case model_kind::none:      break;
-    }
-    return "";
-}
-
-std::string hf_model_file(model_kind m) {
-    const std::string name = model_name(m);
-    return name.empty() ? "" : name + "-Qwen4-35B-A3B-00001-of-00002.gguf";
-}
-
-std::string mtp_companion_file(model_kind m) {
-    switch (m) {
-        // matches the file this model's expert tensors were actually built/measured with (v1.2.1
-        // release notes): Mango/Cherry share dense Q5_K bands, Kiwi (and Durian, not launcher-picked)
-        // share Q4_K -- the companion head's own quant type has to match the base model's block-40
-        // layout, not just "any updated head".
-        // Named "mtphead-", not "mtp-": llama.cpp's own generic sidecar auto-discovery (common/
-        // download.cpp's "mtp" sidecar table entry, common/preset.cpp's draft_prefixes) matches any
-        // filename that STARTS WITH or CONTAINS "mtp-" and tries to load it as a *separate* draft
-        // model via -hf/--models-dir, independent of --mtp-override. This file is shaped for
-        // --mtp-override's in-place block-40 tensor patch (only blk.40.* tensors), not for standalone
-        // loading as a draft model, so it must never match that scan. Checked against
-        // the sidecar scan: "mtphead-" contains neither "mtp-" nor "dflash-"/
-        // "dspark-"/"eagle3-", so it's clear of every sidecar prefix llama.cpp currently scans for.
-        case model_kind::mango:  return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
-        case model_kind::cherry: return "mtphead-Qwen4-35B-A3B-Q5_K.gguf";
-        case model_kind::kiwi:   return "mtphead-Qwen4-35B-A3B_Q4_K.gguf";
-        case model_kind::durian: return "mtphead-Qwen4-35B-A3B_Q4_K.gguf"; // same Q4_K band as Kiwi
-        // Ternberry's updated head is built into the model file itself;
-        // --mtp-override is not used for it at all.
-        case model_kind::ternberry: break;
-        case model_kind::none:      break;
-    }
-    return "";
-}
-
-std::string model_name(model_kind m) {
-    switch (m) {
-        case model_kind::mango:     return "Mango";
-        case model_kind::kiwi:      return "Kiwi";
-        case model_kind::cherry:    return "Cherry";
-        case model_kind::durian:    return "Durian";
-        case model_kind::ternberry: return "Ternberry";
-        case model_kind::none:      break;
-    }
-    return "";
-}
-
-uint64_t model_file_bytes(model_kind m) {
-    switch (m) {
-        case model_kind::kiwi:      return 21150000000ull;
-        case model_kind::mango:     return 34100000000ull;
-        case model_kind::cherry:    return 31140000000ull;
-        case model_kind::durian:    return 27400000000ull;
-        case model_kind::ternberry: return 17300000000ull;
-        case model_kind::none:      break;
-    }
-    return 0;
 }
 
 int cache_ram_mib(model_kind m, uint64_t ram_bytes, bool low_ram) {
@@ -659,16 +443,20 @@ std::vector<std::string> build_args(const launch_plan & p, int port, const std::
     return args;
 }
 
+const std::vector<std::string> & cpu_speed_flags() {
+    static const std::vector<std::string> flags = {
+        "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT", "AIDEV_SKIP_EMPTY",
+        "AIDEV_SMALLFOLDS", "AIDEV_QSAHOIST", "AIDEV_MASK_SKIP", "AIDEV_AUTO_TOPOLOGY", "AIDEV_SPEC_GATE",
+    };
+    return flags;
+}
+
 std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p) {
     if (p.model == model_kind::none || p.model == model_kind::cherry) {
         return {};
     }
-    static const char * flags[] = {
-        "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT", "AIDEV_SKIP_EMPTY",
-        "AIDEV_SMALLFOLDS", "AIDEV_QSAHOIST", "AIDEV_MASK_SKIP", "AIDEV_AUTO_TOPOLOGY", "AIDEV_SPEC_GATE",
-    };
     std::vector<std::pair<std::string, std::string>> env;
-    for (const char * f : flags) {
+    for (const auto & f : cpu_speed_flags()) {
         env.emplace_back(f, "1");
     }
     if (p.low_ram) {
@@ -678,7 +466,10 @@ std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p
     return env;
 }
 
-int pick_port(const std::function<bool(int)> & is_free) {
+int pick_port(const std::function<bool(int)> & is_free, int by_hand) {
+    if (by_hand > 0) {
+        return is_free(by_hand) ? by_hand : -1;
+    }
     for (int port = PORT_FIRST; port <= PORT_LAST; ++port) {
         if (is_free(port)) {
             return port;
@@ -775,45 +566,88 @@ line_class classify_line(const std::string & line) {
 
 static const long MIN_SPEED_TOKENS = 8; // shorter replies say nothing useful about speed
 
-std::string speed_text(const std::string & line) {
+// the speed in a reply's timing line, also as the server wrote it (`word`); 0 when the line says nothing useful
+static double parse_reply_speed(const std::string & line, std::string & word) {
     // "... eval time =   12210.41 ms /   256 tokens (   47.88 ms per token,    20.88 tokens per second)"
     const size_t eval = line.find("eval time");
     const size_t tps  = line.find(" tokens per second");
     if (eval == std::string::npos || tps == std::string::npos || tps < eval) {
-        return "";
+        return 0;
     }
     // the reply length: the number after the '/'
     const size_t slash = line.find('/', eval);
     if (slash == std::string::npos || slash > tps) {
-        return "";
+        return 0;
     }
     char * end = nullptr;
     const long n_tokens = std::strtol(line.c_str() + slash + 1, &end, 10);
     if (end == line.c_str() + slash + 1 || n_tokens < MIN_SPEED_TOKENS) {
-        return "";
+        return 0;
     }
     // the speed: the word right before " tokens per second", a finite positive number
     size_t b = tps;
     while (b > 0 && line[b - 1] != ' ') {
         --b;
     }
-    const std::string word = line.substr(b, tps - b);
+    word = line.substr(b, tps - b);
     if (word.empty()) {
-        return "";
+        return 0;
     }
     const double v = std::strtod(word.c_str(), &end);
     if (end != word.c_str() + word.size() || !std::isfinite(v) || v <= 0.0) {
-        return "";
+        return 0;
     }
-    return "Reply speed: " + word + " tokens per second";
+    return v;
 }
 
-std::string runtime_notice(const std::string & line) {
+std::string speed_text(const std::string & line) {
+    std::string word;
+    return parse_reply_speed(line, word) > 0 ? "Reply speed: " + word + " tokens per second" : "";
+}
+
+double reply_speed(const std::string & line) {
+    std::string word;
+    return parse_reply_speed(line, word);
+}
+
+std::string runtime_notice(const std::string & line, int limit) {
     const std::string low = to_lower(line);
     if (contains(low, "exceeds the available context size") || contains(low, "larger than the max context size")) {
-        return "This conversation is too long for the AI's memory. Start a new chat.";
+        return chat_full_text(limit);
     }
     return "";
+}
+
+int chat_tokens_in_line(const std::string & line, int * slot, bool * cut) {
+    static const std::string KEY = "stop processing: n_tokens = ";
+    const size_t at = line.find(KEY);
+    if (at == std::string::npos) {
+        return -1;
+    }
+    const char * number = line.c_str() + at + KEY.size();
+    char *       end    = nullptr;
+    const long long n   = std::isdigit((unsigned char) *number) ? std::strtoll(number, &end, 10) : -1;
+    if (n < 0 || n > INT_MAX || (*end != ',' && *end != '\0' && *end != ' ')) {
+        return -1;
+    }
+    if (slot != nullptr) {
+        const size_t id = line.rfind(" id ", at);
+        *slot = id == std::string::npos ? 0 : std::atoi(line.c_str() + id + 4);
+    }
+    if (cut != nullptr) {
+        static const std::string CUT = "truncated = ";
+        const size_t             t   = line.find(CUT, at);
+        *cut = t != std::string::npos && std::atoi(line.c_str() + t + CUT.size()) != 0;
+    }
+    return (int) n;
+}
+
+bool chat_fill_watch::nearly_full(int slot, int used, int limit) {
+    if (limit <= 0 || (int64_t) used * 100 < (int64_t) limit * NEARLY_FULL_PERCENT) {
+        said_.erase(slot);
+        return false;
+    }
+    return said_.insert(slot).second;
 }
 
 // sum of every `"key":<number>` in s
@@ -835,19 +669,44 @@ static uint64_t sum_json_field(const std::string & s, const std::string & key) {
     return sum;
 }
 
-bool parse_download_progress(const std::string & sse_line, uint64_t & done, uint64_t & total) {
+// true when every file of a download_progress event is a helper file ("mtphead-", see mtp_companion_file):
+// the keys of its progress map are the files' addresses, each followed by its own done and total
+static bool only_helper_files(const std::string & event) {
+    static const std::string KEY_END = ".gguf\":";
+    size_t files   = 0;
+    size_t helpers = 0;
+    for (size_t at = event.find(KEY_END); at != std::string::npos; at = event.find(KEY_END, at + KEY_END.size())) {
+        const size_t quote = event.rfind('"', at);
+        const size_t slash = event.rfind('/', at);
+        const size_t name  = slash != std::string::npos && (quote == std::string::npos || slash > quote) ? slash + 1 : quote + 1;
+        ++files;
+        helpers += event.compare(name, 8, "mtphead-") == 0;
+    }
+    return files > 0 && helpers == files;
+}
+
+bool parse_download_progress(const std::string & sse_line, uint64_t & done, uint64_t & total, bool * helper_only) {
     // data: {"model":"...","event":"download_progress","data":{"progress":{"<url>":{"done":N,"total":M},...}}}
     if (sse_line.rfind("data:", 0) != 0 || !contains(sse_line, "\"download_progress\"")) {
         return false;
     }
     done  = sum_json_field(sse_line, "done");
     total = sum_json_field(sse_line, "total");
+    if (helper_only != nullptr) {
+        *helper_only = only_helper_files(sse_line);
+    }
     return total > 0;
 }
 
-std::string download_text(uint64_t done, uint64_t total) {
+std::string download_text(uint64_t done, uint64_t total, bool helper) {
     const uint64_t pct = total > 0 ? std::min<uint64_t>(100, done * 100 / total) : 0;
     char buf[128];
+    if (helper) {
+        // small against the model, so in MB, and it must not read as the model itself
+        snprintf(buf, sizeof(buf), "Downloading a small helper file: %.0f of %.0f MB (%d%%)",
+                 (double) done / 1e6, (double) total / 1e6, (int) pct);
+        return buf;
+    }
     // decimal GB (1e9), like Hugging Face and the "about N GB" sizes; RAM and VRAM stay in binary GB
     snprintf(buf, sizeof(buf), "Downloading the AI model (first start only): %.1f of %.1f GB (%d%%)",
              (double) done / 1e9, (double) total / 1e9, (int) pct);
@@ -890,22 +749,6 @@ bool parse_predicted_per_second(const std::string & json_response_body, double &
     return true;
 }
 
-std::string model_download_size(model_kind m) {
-    // Hugging Face sizes, two files each (the model + the shared 11.52 GB part) for Mango/Kiwi/Cherry;
-    // Durian and Ternberry are each a plain 2-part gguf with no separate shared file:
-    // Kiwi 9.63 + 11.52 = 21.2 GB, Cherry 19.62 + 11.52 = 31.1 GB, Mango 22.58 + 11.52 = 34.1 GB,
-    // Durian 15.9 + 11.5 = 27.4 GB, Ternberry 11.5 + 5.8 = 17.3 GB (measured)
-    switch (m) {
-        case model_kind::kiwi:      return "about 21 GB";
-        case model_kind::cherry:    return "about 31 GB";
-        case model_kind::mango:     return "about 34 GB";
-        case model_kind::durian:    return "about 27 GB";
-        case model_kind::ternberry: return "about 17 GB";
-        case model_kind::none:      break;
-    }
-    return "about 17-34 GB";
-}
-
 std::string getting_ready_text(model_kind m) {
     return "Getting the AI model ready. The first start downloads it (" + model_download_size(m) +
            ") and can take a long time; later starts take a minute or two.";
@@ -915,9 +758,9 @@ std::string loading_text() {
     return std::string("Loading the AI model into memory") + ELLIPSIS + " (this can take a minute or two)";
 }
 
-std::string startup_notices::progress(uint64_t done, uint64_t total) {
+std::string startup_notices::progress(uint64_t done, uint64_t total, bool helper) {
     saw_progress_ = true;
-    return download_text(done, total);
+    return download_text(done, total, helper);
 }
 
 void startup_notices::download_over() {
@@ -1240,11 +1083,12 @@ bool apply_threads_override(launch_plan & p, const std::string & value, std::str
 // console text
 //
 
-std::string summary_line(const hw_info & hw, const launch_plan & p) {
-    // the GPU in use; for a CPU plan the biggest GPU found, so people see it was noticed
+// the GPU in use; for a CPU plan the biggest GPU found, so people see it was noticed
+static const hw_info::gpu * gpu_to_name(const hw_info & hw, const launch_plan & p) {
+    const bool on_card = !p.backend.empty() && p.backend != "CPU";
     const hw_info::gpu * g = nullptr;
     for (const auto & cand : hw.gpus) {
-        if (p.model == model_kind::cherry) {
+        if (on_card) {
             if (cand.dev_name == p.device) {
                 g = &cand;
             }
@@ -1252,6 +1096,11 @@ std::string summary_line(const hw_info & hw, const launch_plan & p) {
             g = &cand;
         }
     }
+    return g;
+}
+
+std::string summary_line(const hw_info & hw, const launch_plan & p) {
+    const hw_info::gpu * g = gpu_to_name(hw, p);
 
     std::string s = "Found: ";
     if (g != nullptr) {
@@ -1274,9 +1123,7 @@ static std::string tok_s_text(double v) {
     return buf;
 }
 
-// the median of the non-negative entries (failed runs, < 0, are left out); "no successful runs" when
-// every run failed
-static std::string median_tok_s_text(const std::vector<double> & tok_s) {
+double benchmark_median(const std::vector<double> & tok_s) {
     std::vector<double> good;
     for (double v : tok_s) {
         if (v >= 0) {
@@ -1284,27 +1131,31 @@ static std::string median_tok_s_text(const std::vector<double> & tok_s) {
         }
     }
     if (good.empty()) {
-        return "no successful runs";
+        return -1;
     }
     std::sort(good.begin(), good.end());
     const size_t n = good.size();
-    const double median = (n % 2 == 1) ? good[n / 2] : (good[n / 2 - 1] + good[n / 2]) / 2.0;
-    return tok_s_text(median);
+    return (n % 2 == 1) ? good[n / 2] : (good[n / 2 - 1] + good[n / 2]) / 2.0;
+}
+
+static std::string median_tok_s_text(const std::vector<double> & tok_s) {
+    const double median = benchmark_median(tok_s);
+    return median < 0 ? "no successful runs" : tok_s_text(median);
+}
+
+std::string benchmark_speed_text(const std::vector<double> & tok_s, int chats) {
+    for (double v : tok_s) {
+        if (v >= 0) {
+            // the screen's estimate is for all chats together, the test asks one at a time
+            return std::string(chats > 1 ? "Measured speed with one chat: " : "Measured speed: ") + median_tok_s_text(tok_s) + ".";
+        }
+    }
+    return "The speed test did not work with this setup.";
 }
 
 std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, const std::vector<double> & tok_s,
-                                   const std::string & memory_line) {
-    // the GPU in use, the same way summary_line() picks it
-    const hw_info::gpu * g = nullptr;
-    for (const auto & cand : hw.gpus) {
-        if (p.model == model_kind::cherry) {
-            if (cand.dev_name == p.device) {
-                g = &cand;
-            }
-        } else if (g == nullptr || cand.vram_total > g->vram_total) {
-            g = &cand;
-        }
-    }
+                                   const std::string & memory_line, const std::string & command) {
+    const hw_info::gpu * g = gpu_to_name(hw, p);
 
     std::string s;
     s += "aidevgen benchmark report\n";
@@ -1313,6 +1164,9 @@ std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, con
     s += "RAM: " + gb_rounded(hw.ram_bytes) + "\n";
     s += "GPU: " + std::string(g != nullptr ? (g->description.empty() ? g->dev_name : g->description) : "none") +
          "\n";
+    if (!command.empty()) {
+        s += "Setup: " + command + "\n";
+    }
     s += "Model: " + model_name(p.model) + "\n";
     s += "Backend: " + p.backend + "\n";
     s += "Threads: " + std::to_string(p.threads) + "\n";
@@ -1326,51 +1180,6 @@ std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, con
     }
     s += "Median: " + median_tok_s_text(tok_s) + "\n";
     return s;
-}
-
-std::string help_text() {
-    return
-        "aidevgen runs the Qwen4-35B-A3B AI model on this computer and opens a chat page in your browser.\n"
-        "\n"
-        "Usage: double-click aidevgen (or run it with no options). Keep its window open while you chat;\n"
-        "close the window to stop the AI.\n"
-        "\n"
-        "Options:\n"
-        "  --help              show this text and exit\n"
-        "  --force <plan>      skip the automatic choice (for testing); <plan> is one of\n"
-        "                      cpu-kiwi, cpu-mango, cpu-lowram, cuda-cherry, vulkan-cherry\n"
-        "  --redetect          same as no options (the hardware is checked on every start)\n"
-        "  --threads N         use N reply threads instead of the automatic count (a whole number from\n"
-        "                      1 to 256); also turns off the automatic prompt-reading speedup on hybrid\n"
-        "                      Intel processors\n"
-        "  --benchmark         run a few test prompts and write a speed report, then exit (no chat)\n"
-        "  --exact             identical output every time, at the cost of some speed (NVIDIA cards\n"
-        "                      always run this way; elsewhere the default is a fast mode with a\n"
-        "                      small, measured quality cost)\n"
-        "\n"
-        "How aidevgen chooses (first row that fits wins):\n"
-        "  1. NVIDIA graphics card (CUDA) with at least 8 GB of video memory, and at least 24 GB of RAM\n"
-        "     -> Cherry on the graphics card (CUDA)\n"
-        "  2. Any other graphics card that works with Vulkan, with at least 8 GB of video memory,\n"
-        "     and at least 24 GB of RAM -> Cherry on the graphics card (Vulkan)\n"
-        "  3. At least 40 GB of RAM -> Mango on the processor (CPU)\n"
-        "  4. At least 26 GB of RAM -> Kiwi on the processor (CPU)\n"
-        "  5. At least 16 GB of RAM -> Kiwi on the processor, in low-memory mode\n"
-        "  6. Less than that: aidevgen says what is missing and stops.\n"
-        "\n"
-        "Models (downloaded on first start, then reused):\n"
-        "  Cherry  " + hf_repo(model_kind::cherry) + "  " + model_download_size(model_kind::cherry) +
-        " download; graphics card with 8 GB+ video memory, and 24 GB+ RAM\n"
-        "  Mango   " + hf_repo(model_kind::mango)  + "       " + model_download_size(model_kind::mango) +
-        " download; 40 GB+ RAM\n"
-        "  Kiwi    " + hf_repo(model_kind::kiwi)   + "   " + model_download_size(model_kind::kiwi) +
-        " download; 26 GB+ RAM\n"
-        "\n"
-        "The chat opens at http://127.0.0.1:8080 (or the next free port up to 8089).\n"
-        "Everything the AI engine prints is saved in aidevgen-log.txt next to aidevgen.\n"
-        "\n"
-        "For automated tests: with the environment variable AIDEVGEN_NO_BROWSER=1 set, aidevgen starts\n"
-        "everything but does not open the browser.\n";
 }
 
 static bool any_line_has(const std::vector<std::string> & lines, std::initializer_list<const char *> needles) {
@@ -1409,8 +1218,10 @@ model_drive locate_model_drive(const std::function<std::string(const char *)> & 
 }
 
 std::string disk_full_message(const model_drive & drive) {
-    // 40 GB: the largest model (Mango, 34.1 GB) plus room for the partial file while it downloads
-    const char * what_to_do = " is full or can't be written to. Free up at least 40 GB there and open aidevgen again.";
+    // the largest model of the table plus 5 GB of room, rounded up to a full 10 GB (40 with today's table)
+    const uint64_t    gb         = (largest_model_bytes() + 5000000000ull + 9999999999ull) / 10000000000ull * 10;
+    const std::string what_to_do = " is full or can't be written to. Free up at least " + std::to_string(gb) +
+                                   " GB there and open aidevgen again.";
     if (!drive.letter.empty()) {
         return "The drive where the AI model is saved (" + drive.letter + ")" + what_to_do;
     }
@@ -1440,28 +1251,6 @@ disk_kind disk_kind_from_sysfs(const std::string & rotational, const std::string
         return disk_kind::ssd;
     }
     return disk_kind::unknown; // removable missing/unreadable/garbage, and no "/usb" in the path either
-}
-
-std::string disk_warning_sentence(disk_kind d) {
-    if (d == disk_kind::hdd || d == disk_kind::removable) {
-        return "This PC keeps the AI model on a hard disk or USB drive, not a solid-state drive, so each "
-               "reply could take several minutes.";
-    }
-    return ""; // ssd, unknown: fail open, keep today's wording
-}
-
-std::string refusal_text(uint64_t visible_bytes, uint64_t installed_bytes) {
-    if (visible_bytes < REFUSAL_VISIBLE_RAM_MAX && installed_bytes >= REFUSAL_INSTALLED_RAM_MIN) {
-        return "This PC shows " + gb_rounded(visible_bytes) + " of memory to Windows, but " +
-               gb_rounded(installed_bytes) + " is installed. Some of it may be reserved for the built-in "
-               "graphics. If your BIOS has a setting for shared graphics memory (UMA Frame Buffer, DVMT or "
-               "Shared Memory), lowering it leaves more for the AI.";
-    }
-    // ram_below()'s own escape threshold must be the real cutoff this PC failed to
-    // reach (REFUSAL_VISIBLE_RAM_MAX, same constant as LOWRAM_MIN_RAM), not the "16 GB" wording value -
-    // otherwise a PC at e.g. 14.5 GiB rounds to the literal "15 GB" instead of escaping to one decimal
-    return "This PC doesn't have enough memory to run this AI model. It needs at least 16 GB of RAM; this "
-           "PC has " + ram_below(visible_bytes, REFUSAL_VISIBLE_RAM_MAX) + ".";
 }
 
 // why llama-server stopped, from its exit code and E-level lines; the checks run in this order
@@ -1506,7 +1295,7 @@ std::string exit_message(long long exit_code, const std::vector<std::string> & e
             return "The AI model couldn't be downloaded. "
                    "Check that this PC is connected to the internet, then close this window and open aidevgen again.";
         case exit_reason::memory:
-            return "The AI model didn't fit in this PC's free memory. "
+            return "The AI engine ran out of free memory while it was starting. "
                    "Close other programs (especially games and other AI apps), then open aidevgen again.";
         case exit_reason::port:
             return "Another program took the chat port while aidevgen was starting. "
@@ -1529,9 +1318,48 @@ bool should_retry_on_cpu(long long exit_code, const std::vector<std::string> & e
     return r == exit_reason::memory || r == exit_reason::other;
 }
 
+const char * error_code_name(launcher_exit e) {
+    switch (e) {
+        case launcher_exit::fine:            return "";
+        case launcher_exit::bad_option:      return "bad_option";
+        case launcher_exit::cannot_run:      return "cannot_run";
+        case launcher_exit::download_failed: return "download_failed";
+        case launcher_exit::did_not_start:   return "did_not_start";
+        case launcher_exit::port_taken:      return "port_taken";
+        case launcher_exit::other:           break;
+    }
+    return "other";
+}
+
+launcher_exit exit_of_engine(long long exit_code, const std::vector<std::string> & error_lines, bool listened,
+                             bool port_by_hand) {
+    if (listened) {
+        return exit_code == 0 ? launcher_exit::fine : launcher_exit::other;
+    }
+    switch (classify_exit(exit_code, error_lines)) {
+        case exit_reason::disk:     return launcher_exit::cannot_run; // the drive became full during the download
+        case exit_reason::download: return launcher_exit::download_failed;
+        case exit_reason::port:     return port_by_hand ? launcher_exit::port_taken : launcher_exit::did_not_start;
+        case exit_reason::files_missing:
+        case exit_reason::memory:
+        case exit_reason::other:    break;
+    }
+    return launcher_exit::did_not_start;
+}
+
 std::string port_busy_message() {
     return "Ports 8080 to 8089 are all in use by other programs. "
            "Close other AI chat or web-server programs, then open aidevgen again.";
+}
+
+std::string port_taken_message(int port) {
+    return "Port " + std::to_string(port) + " is in use by another program, so aidevgen did not start. "
+           "Close that program or give another number with --port.";
+}
+
+std::string no_help_page_text(const std::string & closest) {
+    return "aidevgen has no help page for that." + (closest.empty() ? "" : " Did you mean --help " + closest + "?") +
+           "\nThe help pages are: model, where, profile, context, chats, threads, benchmark, dothemath, json.\n";
 }
 
 std::string missing_server_message(bool windows) {
@@ -1564,7 +1392,7 @@ std::string already_running_opening_text() {
 int parse_port_file(const std::string & text) {
     const std::string t = trim(text);
     uint64_t port = 0;
-    if (!parse_u64(t, port) || port < (uint64_t) PORT_FIRST || port > (uint64_t) PORT_LAST) {
+    if (!parse_u64(t, port) || port < (uint64_t) PORT_HAND_FIRST || port > (uint64_t) PORT_HAND_LAST) {
         return -1;
     }
     return (int) port;

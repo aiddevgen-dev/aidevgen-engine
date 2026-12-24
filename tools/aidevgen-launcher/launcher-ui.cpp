@@ -1,0 +1,1305 @@
+// aidevgen launcher v1.2.4: what people see (see launcher-ui.h). pure text: nothing here reads or prints.
+// every name, number and option comes from the plan, the two tables and the options list, so the screen,
+// --dothemath, --help and the messages say the same things in the same words.
+// the words: short plain sentences; "graphics card", "processor", "memory", "drive". technical numbers only on
+// the help page of one option and with --dothemath --details.
+
+#include "launcher-ui.h"
+
+#include "launcher-core.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+
+using aidev_plan::answer;
+using aidev_plan::pc_facts;
+using aidev_plan::place;
+using aidev_plan::plan_result;
+using aidev_plan::setup;
+using aidev_plan::user_choice;
+
+namespace {
+
+// every line fits a console window of this many columns (the release's rule for texts)
+constexpr size_t WIDTH = 100;
+
+const char * const KEYS =
+    "Enter = start it\n"
+    "M = choose another AI model\n"
+    "W = choose where it runs (graphics card or processor)\n"
+    "P = choose quality against speed\n"
+    "C = choose how much of a chat it remembers\n"
+    "D = show every choice for this PC, with its speed\n"
+    "H = help          Q = quit";
+
+// only for a plan without a single setup, which parse_cli() rules out
+const char * const NOTHING = "aidevgen found nothing it can start with these choices.\n";
+
+// the chat lengths of the C list and of the help; --context takes every size in between too
+const int CONTEXT_SIZES[] = { 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024 };
+
+// the three places: in the W list (title, note) and in the help
+struct place_text {
+    place        where;
+    const char * title;
+    const char * note;
+    const char * help;
+};
+const place_text PLACES[] = {
+    { place::cpu, "Processor only", "works on every PC", "processor only; works on every PC" },
+    { place::hybrid, "Graphics card, with memory behind it", "fastest when the model is bigger than the card",
+      "graphics card, with memory behind it" },
+    { place::gpu, "Graphics card only", "for a model that fits on the card",
+      "graphics card only; for a model that fits on the card" },
+};
+
+// text from the system (card names, driver messages) can hold other bytes; only plain ASCII is printed
+std::string plain(const std::string & s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == '\n' || (c >= ' ' && c <= '~')) {
+            out += c;
+        } else if (c == '\t') {
+            out += ' ';
+        }
+    }
+    return out;
+}
+
+std::string pad(const std::string & s, size_t width) {
+    return s.size() < width ? s + std::string(width - s.size(), ' ') : s + " ";
+}
+
+std::string rtrim(std::string s) {
+    while (!s.empty() && s.back() == ' ') {
+        s.pop_back();
+    }
+    return s;
+}
+
+// puts `units` on lines of at most WIDTH columns, never splitting a unit. the first line starts with
+// `lead`, the others with `hang` spaces. no newline at the end
+std::string flow(const std::vector<std::string> & units, const std::string & lead, const std::string & sep, size_t hang) {
+    std::string out;
+    std::string line  = lead;
+    bool        empty = true;
+    for (const auto & u : units) {
+        if (!empty && line.size() + sep.size() + u.size() > WIDTH) {
+            out  += rtrim(line) + "\n";
+            line  = std::string(hang, ' ');
+            empty = true;
+        }
+        line += (empty ? "" : sep) + u;
+        empty = false;
+    }
+    return out + rtrim(line);
+}
+
+// flow() for a sentence: breaks at spaces, a '\n' in the text stays a new line
+std::string wrap(const std::string & text, const std::string & lead = "", size_t hang = 0) {
+    std::string out;
+    std::string first = lead;
+    size_t      begin = 0;
+    while (begin <= text.size()) {
+        size_t end = text.find('\n', begin);
+        if (end == std::string::npos) {
+            end = text.size();
+        }
+        std::vector<std::string> words;
+        std::string              word;
+        for (size_t i = begin; i <= end; ++i) {
+            if (i == end || text[i] == ' ') {
+                if (!word.empty()) {
+                    words.push_back(word);
+                }
+                word.clear();
+            } else {
+                word += text[i];
+            }
+        }
+        out  += (begin == 0 ? "" : "\n") + flow(words, first, " ", hang);
+        first = std::string(hang, ' ');
+        begin = end + 1;
+    }
+    return out;
+}
+
+// "Durian (uncensored)". the other kinds say how a file was made: only `--help model` names them (every_kind)
+std::string model_label(const aidev_plan::model_row & m, bool every_kind = false) {
+    const bool named = !m.kind.empty() && (every_kind || m.kind == "uncensored");
+    return named ? m.name + " (" + m.kind + ")" : m.name;
+}
+
+std::string model_name_of(const setup & s) {
+    const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+    return m != nullptr ? m->name : plain(s.model);
+}
+
+std::string quality_words(const setup & s) {
+    const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+    return m != nullptr ? std::string(aidev_plan::quality_word(*m)) + " quality" : "";
+}
+
+// the same in a column: "very good" says enough without the second word
+std::string quality_cell(const aidev_plan::model_row & m) {
+    const std::string word = aidev_plan::quality_word(m);
+    return word.find(' ') == std::string::npos ? word + " quality" : word;
+}
+
+// gpu and hybrid are one thing on the screens: the graphics card does the work
+bool on_card(const setup & s) {
+    return s.where != place::cpu;
+}
+
+std::string place_words(const setup & s) {
+    return on_card(s) ? "the graphics card" : "the processor";
+}
+
+std::string number_text(int64_t n) {
+    std::string s = std::to_string(n);
+    for (int at = (int) s.size() - 3; at > 0; at -= 3) {
+        s.insert((size_t) at, ",");
+    }
+    return s;
+}
+
+std::string context_words(int tokens) {
+    return "about " + number_text(aidev_plan::about_words(tokens)) + " words";
+}
+
+std::string context_gb(int tokens, int chats = 1) {
+    return aidev_plan::context_gb_text(tokens, chats);
+}
+
+// "Remembers about 49,000 words of a chat (64k)."; "" for the usual length
+std::string remembers_text(const setup & s) {
+    if (s.context == aidev_plan::DEFAULT_CONTEXT) {
+        return "";
+    }
+    return "Remembers " + context_words(s.context) + (s.chats > 1 ? " of each chat (" : " of a chat (") +
+           aidev_plan::context_text(s.context) + ").";
+}
+
+// download sizes are decimal, as web pages and file managers show them
+std::string download_size(uint64_t bytes) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.1f GB", (double) bytes / 1e9);
+    return buf;
+}
+
+// what a start still downloads, never "0.0 GB"
+std::string left_size(const setup & s) {
+    return download_size(std::max<uint64_t>((uint64_t) s.to_download, 100000000));
+}
+
+bool partly_here(const setup & s) {
+    const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+    return m != nullptr && s.to_download > 0 && (uint64_t) s.to_download < m->file_bytes;
+}
+
+// "" when the drive was not checked
+std::string download_text(const setup & s) {
+    if (s.to_download <= 0) {
+        return s.to_download == 0 ? "Already downloaded." : "";
+    }
+    return (partly_here(s) ? "Downloads the other " : "Downloads ") + left_size(s) + " first. This happens only once.";
+}
+
+std::string card_size(uint64_t bytes) {
+    if (bytes < aidev_plan::GiB) {
+        return std::to_string((long long) (bytes / aidev_plan::MiB)) + " MB";
+    }
+    return std::to_string((long long) ((bytes + aidev_plan::GiB / 2) / aidev_plan::GiB)) + " GB";
+}
+
+// "NVIDIA GeForce RTX 3060" -> "RTX 3060": the part people know their card by
+std::string card_name(const aidev_plan::card_fact & c) {
+    std::string s = plain(c.description);
+    for (const std::string mark : { "(R)", "(TM)" }) {
+        for (size_t at = s.find(mark); at != std::string::npos; at = s.find(mark)) {
+            s.erase(at, mark.size());
+        }
+    }
+    for (const std::string maker : { "NVIDIA ", "GeForce ", "AMD ", "Intel " }) {
+        if (s.rfind(maker, 0) == 0) {
+            s.erase(0, maker.size());
+        }
+    }
+    // a driver's own code name in brackets at the end says nothing to people
+    const size_t bracket = s.rfind(" (");
+    if (bracket != std::string::npos && s.back() == ')') {
+        s.erase(bracket);
+    }
+    return s.empty() ? "graphics card" : s;
+}
+
+// two figures are as much as an estimate can carry
+std::string two_figures(double v) {
+    const double step   = std::pow(10.0, std::floor(std::log10(v)) - 1);
+    const double rounded = std::round(v / step) * step;
+    const int    digits  = rounded >= 10 ? 0 : rounded >= 1 ? 1 : 2;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.*f", digits, rounded);
+    std::string s = buf;
+    if (digits > 0) {
+        while (s.back() == '0') {
+            s.pop_back();
+        }
+        if (s.back() == '.') {
+            s.pop_back();
+        }
+    }
+    return s;
+}
+
+// "about 63": the cell under "speed on your PC"
+std::string speed_cell(const setup & s) {
+    if (!(s.est_tok_s > 0)) {
+        return "no estimate";
+    }
+    return s.est_tok_s < 0.1 ? "under 0.1" : "about " + two_figures(s.est_tok_s);
+}
+
+std::string speed_words(const setup & s) {
+    return s.est_tok_s > 0 ? speed_cell(s) + " tokens a second" : "no speed estimate";
+}
+
+// the three answers that are not full speed: the word and its sentence
+const char * answer_word(answer a) {
+    return a == answer::slower ? "slower" : a == answer::very_slow ? "very slow" : a == answer::cannot_run ? "cannot run" : "";
+}
+
+const char * answer_sentence(answer a) {
+    switch (a) {
+        case answer::slower:     return "Part of the model is read from the drive while replying. It still runs.";
+        case answer::very_slow:  return "The memory is very small for this model. It still runs.";
+        case answer::cannot_run: return "There is no room on the drive to download the model.";
+        case answer::full_speed: break;
+    }
+    return "";
+}
+
+// the one extra line under a setup that is not full speed; "" for full speed
+std::string answer_line(const setup & s) {
+    return s.ans == answer::full_speed ? "" : pad(answer_word(s.ans), 13) + answer_sentence(s.ans);
+}
+
+// the shortest command that gives this setup on this PC: what aidevgen picks by itself anyway is left out. asks
+// the plan, so what the screen says to type is what the screen shows
+std::string short_command(const pc_facts & pc, const setup & s) {
+    user_choice c;
+    c.model   = s.model;
+    c.chats   = s.chats;
+    c.context = s.context;
+
+    bool hand_threads = false;
+    const std::pair<place, std::string> tries[] = {
+        { place::any, "" }, { s.where, "" }, { place::any, s.profile }, { s.where, s.profile },
+    };
+    for (const auto & t : tries) {
+        c.where   = t.first;
+        c.profile = t.second;
+        const plan_result plan = aidev_plan::make_plan(pc, c);
+        if (plan.recommended < 0) {
+            continue;
+        }
+        const setup & got = plan.setups[(size_t) plan.recommended];
+        if (got.where == s.where && got.profile == s.profile) {
+            hand_threads = got.threads != s.threads || got.threads_batch != s.threads_batch;
+            break;
+        }
+    }
+    // the cards were not looked at (a processor-only start was asked for): a start without the option looks at
+    // them and may pick one, so the option stays in the command
+    if (pc.card_probe == aidev_plan::probe_state::not_run && s.where == place::cpu) {
+        c.where = place::cpu;
+    }
+
+    std::string cmd = "aidevgen " + aidev_plan::model_option(s.model);
+    if (c.where != place::any) {
+        cmd += std::string(" ") + aidev_plan::place_option(c.where);
+    }
+    if (!c.profile.empty()) {
+        cmd += " --profile " + c.profile;
+    }
+    if (s.context != aidev_plan::DEFAULT_CONTEXT) {
+        cmd += " --context " + aidev_plan::context_text(s.context);
+    }
+    if (s.chats > 1) {
+        cmd += " --chats " + std::to_string(s.chats);
+    }
+    if (hand_threads) {
+        cmd += " --threads " + std::to_string(s.threads);
+    }
+    return cmd;
+}
+
+// what a profile gives and costs. from the row's own columns, so a new row gets its words by itself
+std::string profile_words(const aidev_plan::profile_row & p, bool in_full) {
+    if (p.warn >= 3) {
+        return "known to give broken replies"; // never offered, but a typed name is taken
+    }
+    if (p.warn >= 2) {
+        return p.name == "turbo_plus" ? "fastest, expect some worse replies" : "faster, quality not checked";
+    }
+    if (p.warn == 1) {
+        return "small quality cost";
+    }
+    if (!p.cpu_step) {
+        return "the model's own output, unchanged";
+    }
+    return std::string("like exact, faster on the processor") + (in_full ? "; same replies in every test so far" : "");
+}
+
+std::vector<const aidev_plan::profile_row *> offered_profiles() {
+    std::vector<const aidev_plan::profile_row *> v;
+    for (const auto & p : aidev_plan::profiles()) {
+        if (p.offered) {
+            v.push_back(&p);
+        }
+    }
+    return v;
+}
+
+std::vector<place_text> offered_places(const pc_facts & pc) {
+    const std::vector<place> here = aidev_plan::possible_places(pc);
+    std::vector<place_text>  v;
+    for (const auto & p : PLACES) {
+        if (std::find(here.begin(), here.end(), p.where) != here.end()) {
+            v.push_back(p);
+        }
+    }
+    return v;
+}
+
+// the key letter of a list: a model, a place, a profile, a chat length
+bool is_list(const std::string & key) {
+    return key == "M" || key == "W" || key == "P" || key == "C";
+}
+
+// the rows behind M, W, P and C, without their numbers. row 1 is entry 0 here and in take_pick()
+std::vector<std::string> list_rows(const std::string & key, const pc_facts & pc) {
+    std::vector<std::string> rows;
+    if (key == "M") {
+        for (const auto & m : aidev_plan::models()) {
+            const int64_t     left  = aidev_plan::download_left(pc, m);
+            const std::string state = left < 0 ? "" : left == 0 ? "downloaded"
+                                    : (uint64_t) left < m.file_bytes ? "partly downloaded" : "not downloaded yet";
+            rows.push_back(pad(model_label(m), 23) + pad(quality_cell(m), 17) + pad(download_size(m.file_bytes), 10) + state);
+        }
+    } else if (key == "W") {
+        for (const auto & p : offered_places(pc)) {
+            rows.push_back(pad(p.title, 42) + p.note);
+        }
+    } else if (key == "P") {
+        for (const auto * p : offered_profiles()) {
+            rows.push_back(pad(p->name, 14) + profile_words(*p, true));
+        }
+    } else {
+        for (const int size : CONTEXT_SIZES) {
+            rows.push_back(pad(aidev_plan::context_text(size), 8) + pad(context_words(size), 22) +
+                           (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size" : "takes about " + context_gb(size) + " of memory"));
+        }
+    }
+    return rows;
+}
+
+std::string list_text(const std::string & key, const pc_facts & pc) {
+    std::string s = key + "   " + (key == "M" ? "Which AI model?"
+                                 : key == "W" ? "Where should it run?"
+                                 : key == "P" ? "Quality against speed"
+                                              : "How much of a chat should it remember?") + "\n";
+    s += "  0  Let aidevgen pick (just press Enter)\n";
+    int n = 0;
+    for (const auto & row : list_rows(key, pc)) {
+        s += rtrim("  " + std::to_string(++n) + "  " + row) + "\n";
+    }
+    return s + "\nType a number and press Enter.";
+}
+
+// puts row n (0 = let aidevgen pick) of the list behind `key` into `choice`; n was checked by the caller
+void take_pick(const std::string & key, int n, const pc_facts & pc, user_choice & choice) {
+    if (key == "M") {
+        choice.model = n == 0 ? "" : aidev_plan::models()[n - 1].id;
+    } else if (key == "W") {
+        choice.where = n == 0 ? place::any : offered_places(pc)[n - 1].where;
+    } else if (key == "P") {
+        choice.profile = n == 0 ? "" : offered_profiles()[n - 1]->name;
+    } else {
+        choice.context = n == 0 ? 0 : CONTEXT_SIZES[n - 1];
+    }
+}
+
+// the three blocks of --dothemath as indexes into plan.setups
+struct table_blocks {
+    int              best = -1;    // the recommended setup
+    std::vector<int> others;       // the other models, best quality first
+    std::vector<int> without_card; // on the processor, when others can use the card; fastest first
+};
+
+table_blocks blocks_of(const plan_result & plan) {
+    table_blocks t;
+    const auto & all  = plan.setups;
+    const bool   card = std::any_of(all.begin(), all.end(), on_card);
+    if (plan.recommended >= 0 && plan.recommended < (int) all.size()) {
+        t.best = plan.recommended;
+    }
+
+    std::vector<std::string> on_card_already; // a model is listed once on the card: gpu or hybrid, the better one
+    if (t.best >= 0 && on_card(all[t.best])) {
+        on_card_already.push_back(all[t.best].model);
+    }
+    for (int i = 0; i < (int) all.size(); ++i) {
+        if (i == t.best) {
+            continue;
+        }
+        if (!on_card(all[i])) {
+            (card ? t.without_card : t.others).push_back(i);
+        } else if (std::find(on_card_already.begin(), on_card_already.end(), all[i].model) == on_card_already.end()) {
+            on_card_already.push_back(all[i].model); // the plan has the better one first
+            t.others.push_back(i);
+        }
+    }
+
+    const auto loss = [&](int i) {
+        const aidev_plan::model_row * m = aidev_plan::find_model(all[i].model);
+        return m != nullptr ? std::atof(m->kl_exact.c_str()) : 1e9;
+    };
+    std::stable_sort(t.others.begin(), t.others.end(), [&](int a, int b) {
+        return all[a].ans != all[b].ans ? all[a].ans < all[b].ans : loss(a) < loss(b);
+    });
+    return t;
+}
+
+// a typed number; the length limit keeps it far from overflow
+bool parse_number(const std::string & s, int & n) {
+    if (s.empty() || s.size() > 4) {
+        return false;
+    }
+    n = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        n = n * 10 + (c - '0');
+    }
+    return true;
+}
+
+// spaces (and a stray '\r') are dropped and letters are upper case: "t 3" is "T3"
+std::string typed(const std::string & line) {
+    std::string s;
+    for (const char c : line) {
+        if (!std::isspace((unsigned char) c)) {
+            s += (char) std::toupper((unsigned char) c);
+        }
+    }
+    return s;
+}
+
+//
+// the help pages
+//
+
+// every page of `--help <name>`; --details shares the page of --dothemath, --no-browser and --port that of --json
+const char * const TOPICS[] = {
+    "model", "where", "profile", "context", "chats", "threads", "benchmark", "dothemath", "details",
+    "json", "no-browser", "port", "help", "exact", "force", "redetect",
+};
+
+// one layout for all pages: the option and what it does, its values, then the facts ("Left out:", "Example:")
+std::string help_page(const std::string & first, const std::vector<std::string> & values,
+                      const std::vector<std::pair<std::string, std::string>> & facts) {
+    std::string s = first + "\n\n";
+    for (const auto & v : values) {
+        s += "  " + v + "\n";
+    }
+    s += values.empty() ? "" : "\n";
+    for (const auto & f : facts) {
+        s += wrap(f.second, "  " + pad(f.first, 12), 14) + "\n";
+    }
+    return s;
+}
+
+std::string model_page() {
+    std::vector<std::string> values;
+    std::string              asked; // the models that are never picked by themselves
+    for (const auto & m : aidev_plan::models()) {
+        values.push_back(pad(aidev_plan::model_option(m.id), 21) + pad(model_label(m, true), 22) + pad(quality_cell(m), 17) +
+                         pad(download_size(m.file_bytes), 11) + "exact " + m.kl_exact);
+        if (!m.auto_pick) {
+            asked += " " + m.name + " only when you ask for it.";
+        }
+    }
+    return help_page("--model NAME     which AI model runs", values, {
+        { "Left out:", "aidevgen picks the model for this PC." + asked },
+        { "Size:", "the download on the first start; after that it is reused." },
+        { "The number:", "difference from the original model. Smaller is better." },
+        { "Example:", "aidevgen --model kiwi" },
+    });
+}
+
+std::string where_page() {
+    std::vector<std::string> values;
+    for (const auto & p : PLACES) {
+        values.push_back(pad(aidev_plan::place_option(p.where), 19) + p.help);
+    }
+    return help_page("--where PLACE     where the AI model runs", values, {
+        { "Left out:", "aidevgen picks for this PC: the graphics card when it helps, else the processor." },
+        { "hybrid:", "fastest when the model is bigger than the card." },
+        { "gpu:", "a model that is bigger than the card runs as hybrid. aidevgen says so." },
+        { "No card:", "gpu and hybrid run on the processor then. aidevgen says so." },
+        { "Example:", "aidevgen --model kiwi --where cpu" },
+    });
+}
+
+std::string profile_page() {
+    std::vector<std::string> values;
+    for (const auto * p : offered_profiles()) {
+        values.push_back(pad("--profile " + p->name, 25) + profile_words(*p, true));
+    }
+    std::string cost;
+    for (const auto & m : aidev_plan::models()) {
+        cost += (cost.empty() ? "" : ", ") + m.name + " " + m.kl_exact + " and " + m.kl_balanced;
+    }
+    return help_page("--profile NAME     quality against speed", values, {
+        // recommended_profile() in aidev-plan-rules.cpp
+        { "Left out:", "exact when an NVIDIA graphics card does the work, else balanced." },
+        { "The cost:", "difference from the original model with exact and with balanced. Smaller is better.\n" + cost + "." },
+        { "Example:", "aidevgen --model kiwi --profile balanced" },
+    });
+}
+
+std::string context_page() {
+    std::vector<std::string> values;
+    for (const int size : CONTEXT_SIZES) {
+        values.push_back(rtrim(pad("--context " + aidev_plan::context_text(size), 19) + pad(context_words(size), 22) +
+                               pad(context_gb(size), 10) + (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size" : "")));
+    }
+    return help_page("--context SIZE     how much of one chat the AI keeps in mind", values, {
+        { "Left out:", aidev_plan::context_text(aidev_plan::DEFAULT_CONTEXT) + "." },
+        { "Size:", "k means 1024 tokens; a token is a piece of a word. A plain number of tokens works too.\n"
+                   "The largest is " + aidev_plan::context_text(aidev_plan::MAX_CONTEXT) + "." },
+        { "Memory:", "a longer chat takes memory where the model runs: on the graphics card, or in the PC's memory "
+                     "when the processor does the work. The GB are estimates for one chat." },
+        { "Reading:", "a long text is read far more slowly on the processor than on a graphics card. A text that "
+                      "fills a 64k chat takes minutes there before the reply starts." },
+        { "Chats:", "with --chats N every chat gets this size." },
+        { "Full chat:", "aidevgen says so. Start a new chat, or start aidevgen with a larger --context." },
+        { "Example:", "aidevgen --model kiwi --context 64k" },
+    });
+}
+
+std::string chats_page() {
+    return help_page("--chats N     N chats at the same time", {
+        "N     a whole number from 1 to " + std::to_string(aidev_plan::MAX_WORDS_PER_STEP),
+    }, {
+        { "Left out:", "1." },
+        { "Speed:", "the chats share the speed of this PC." },
+        { "Memory:", "every chat needs memory of its own. See aidevgen --help context." },
+        { "Example:", "aidevgen --model kiwi --chats 2" },
+    });
+}
+
+std::string threads_page() {
+    return help_page("--threads N     use N processor threads", {
+        "N     a whole number from 1 to 256",
+    }, {
+        { "Left out:", "aidevgen picks the number for this PC." },
+        { "Speed:", "more threads are not always faster. --benchmark measures it." },
+        { "Example:", "aidevgen --model kiwi --where cpu --threads 8" },
+    });
+}
+
+std::string benchmark_page() {
+    return help_page("--benchmark     measure the real speed, write a report, then stop", {}, {
+        { "Left out:", "aidevgen starts the AI model for a chat." },
+        { "The test:", "starts the AI model, gives it a few test questions and shows the tokens a second." },
+        { "Report:", "aidevgen-benchmark.txt, next to aidevgen." },
+        { "The model:", "the one aidevgen picks, or the one you name with --model, --where and --profile." },
+        { "Example:", "aidevgen --model kiwi --benchmark" },
+    });
+}
+
+std::string dothemath_page() {
+    return help_page("--dothemath     shows every choice for this PC, with its speed", {
+        "--dothemath               every AI model, what it uses and about how fast it is here",
+        "--dothemath --details     the same with the technical reasons, the memory numbers and the commands",
+    }, {
+        { "Left out:", "aidevgen shows only the best setup for this PC." },
+        { "Speed:", "the speeds are estimates. A token is a piece of a word." },
+        { "Then:", "type a number to start that one, or T and a number to measure its real speed first." },
+        { "Fewer rows:", "together with --model, --where or --profile it shows only what matches." },
+        { "Example:", "aidevgen --dothemath --details" },
+    });
+}
+
+std::string json_page() {
+    return help_page("--json     for apps: answers as data, one line per event; never asks a question", {
+        "--json           every line is one JSON object; no screen, and the chat page is not opened",
+        "--no-browser     does not open the chat page",
+        "--port N         uses this port for the chat API, from 1024 to 65535",
+    }, {
+        { "Left out:", "aidevgen opens the chat page and takes the first free port from 8080 to 8089." },
+        { "Events:", "plan, download, starting, retry, ready, speed, warning, error, stopped.\n"
+                     "The last line is always stopped. --benchmark adds benchmark.\n"
+                     "--dothemath gives one line: choices." },
+        { "Address:", "the event ready names the address of the chat API." },
+        { "Port:", "when the port given with --port is taken, aidevgen stops. It never tries another one." },
+        { "Browser:", "the environment variable AIDEVGEN_NO_BROWSER=1 does the same as --no-browser." },
+        { "Log:", "aidevgen-log.txt is written as always." },
+        { "Exit codes:", "0 = fine\n"
+                         "1 = another error\n"
+                         "2 = wrong option, name or value\n"
+                         "3 = cannot run: no room on the drive\n"
+                         "4 = the download failed\n"
+                         "5 = the AI model did not start, every try failed\n"
+                         "6 = the port given with --port is taken" },
+        { "Example:", "aidevgen --model kiwi --where cpu --port 8090 --no-browser --json" },
+    });
+}
+
+std::string help_help_page() {
+    std::string pages;
+    for (const char * t : TOPICS) {
+        pages += (pages.empty() ? "" : ", ") + std::string(t);
+    }
+    return help_page("--help     shows all options", {
+        "--help          all options on one page",
+        "--help NAME     the page of one option",
+    }, {
+        { "Left out:", "aidevgen starts." },
+        { "Pages:", pages + "." },
+        { "Example:", "aidevgen --help model" },
+    });
+}
+
+std::string exact_page() {
+    return help_page("--exact     the older way to write --profile exact", {}, {
+        { "Left out:", "aidevgen picks the profile. See aidevgen --help profile." },
+        { "Example:", "aidevgen --model kiwi --exact" },
+    });
+}
+
+std::string force_page() {
+    std::vector<std::string> values;
+    for (const auto & name : force_names()) {
+        values.push_back("--force " + name);
+    }
+    return help_page("--force <plan>     an older option: starts one fixed setup", values, {
+        { "Left out:", "aidevgen picks the setup for this PC." },
+        { "Alone:", "it goes with none of --model, --where, --profile, --context, --chats and --dothemath." },
+        { "Better:", "choose with --model and --where." },
+        { "Example:", "aidevgen --force " + force_names().front() },
+    });
+}
+
+std::string redetect_page() {
+    return help_page("--redetect     an older option: checks this PC again", {}, {
+        { "Left out:", "the same: every start checks this PC." },
+        { "Example:", "aidevgen --redetect" },
+    });
+}
+
+// small letters, without the dashes in front: "--Model" is "model"
+std::string topic_word(const std::string & text) {
+    std::string s = text.substr(std::min(text.find_first_not_of('-'), text.size()));
+    for (auto & c : s) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return s;
+}
+
+// single-letter slips between two words: a wrong, missing or extra letter, or two swapped neighbours
+size_t slips(const std::string & a, const std::string & b) {
+    std::vector<std::vector<size_t>> d(a.size() + 1, std::vector<size_t>(b.size() + 1, 0));
+    for (size_t i = 0; i <= a.size(); ++i) {
+        for (size_t j = 0; j <= b.size(); ++j) {
+            if (i == 0 || j == 0) {
+                d[i][j] = i + j;
+                continue;
+            }
+            d[i][j] = std::min({ d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1) });
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    return d[a.size()][b.size()];
+}
+
+} // namespace
+
+std::string help_text_from(const std::vector<option_row> & rows) {
+    // the four choices are explained from the tables, everything else from its own row. a row that is in none of
+    // the known places still shows up, under MORE OPTIONS
+    bool        model = false, where = false, profile = false, context = false, math = false, help = false;
+    std::string more, apps, older;
+    for (const auto & r : rows) {
+        const std::string word = r.value.empty() ? r.name : r.name + " " + r.value;
+        const std::string line = wrap(r.help, "  " + pad(word, 21), 23) + "\n";
+        if (r.name == "--model") {
+            model = true;
+        } else if (r.name == "--where") {
+            where = true;
+        } else if (r.name == "--profile") {
+            profile = true;
+        } else if (r.name == "--context") {
+            context = true;
+        } else if (r.name == "--dothemath") {
+            math = true;
+        } else if (r.name == "--help") {
+            help = true;
+        } else if (r.group == "Apps") {
+            apps += line;
+        } else if (r.group == "Older") {
+            older += (older.empty() ? "" : "     ") + word; // each has its help page
+        } else {
+            more += line;
+        }
+    }
+
+    std::string s = "aidevgen runs an AI model on this PC and opens a chat page in the browser.\n";
+    s += "\nSTART\n";
+    s += "  aidevgen                    picks the best setup for this PC and shows it. Enter starts it.\n";
+    if (math) {
+        s += "  aidevgen --dothemath        shows every choice for this PC, with its speed.\n";
+    }
+    s += "  aidevgen --model kiwi       starts Kiwi at once, no questions.\n";
+
+    s += "\nYOU CAN CHOOSE FOUR THINGS (leave any out and aidevgen picks it)\n";
+    if (model) {
+        s += "\n1. The AI model\n";
+        for (const auto & m : aidev_plan::models()) {
+            s += "  " + pad(aidev_plan::model_option(m.id), 21) + pad(model_label(m), 22) + pad(quality_cell(m), 17) +
+                 download_size(m.file_bytes) + (m.auto_pick ? "" : "   only if you ask for it") + "\n";
+        }
+    }
+    if (where) {
+        s += "\n2. Where it runs\n";
+        for (const auto & p : PLACES) {
+            s += "  " + pad(aidev_plan::place_option(p.where), 21) + p.help + "\n";
+        }
+    }
+    if (profile) {
+        s += "\n3. Quality against speed\n";
+        std::string rest; // the profiles without a passed quality check share one row
+        for (const auto * p : offered_profiles()) {
+            if (p->warn >= 2) {
+                rest += (rest.empty() ? "" : " | ") + p->name;
+            } else {
+                s += "  " + pad("--profile " + p->name, 25) + profile_words(*p, false) + "\n";
+            }
+        }
+        s += rest.empty() ? "" : "  --profile " + rest + "      faster, quality not checked\n";
+    }
+    if (context) {
+        s += "\n4. How much of a chat it remembers\n";
+        std::string longer;
+        for (const int size : CONTEXT_SIZES) {
+            if (size != aidev_plan::DEFAULT_CONTEXT) {
+                longer += (longer.empty() ? "" : " | ") + aidev_plan::context_text(size);
+            }
+        }
+        s += "  " + pad("--context " + aidev_plan::context_text(aidev_plan::DEFAULT_CONTEXT), 21) +
+             context_words(aidev_plan::DEFAULT_CONTEXT) + " of one chat; the usual size\n";
+        s += "  --context " + longer + "      longer chats; they need more memory\n";
+    }
+
+    s += more.empty() ? "" : "\nMORE OPTIONS\n" + more;
+    s += apps.empty() ? "" : "\nFOR APPS\n" + apps;
+    if (help) {
+        s += "\nHELP ON ONE OPTION\n";
+        s += "  aidevgen --help model  (also: where, profile, context, chats, threads, benchmark, dothemath, json)\n";
+    }
+
+    s += "\nEXAMPLES\n";
+    s += "  aidevgen --model kiwi\n";
+    s += "  aidevgen --model durian --where cpu --profile balanced\n";
+    s += "  aidevgen --model kiwi --where cpu --profile balanced --context 64k\n";
+    s += "  aidevgen --model kiwi --where cpu --port 8090 --no-browser --json\n";
+
+    s += older.empty() ? "" : "\nOLDER OPTIONS (still work)\n  " + older + "\n";
+
+    s += "\nGOOD TO KNOW\n";
+    s += "  The model does not have to fit in memory. Memory size decides how fast it runs.\n";
+    s += "  Keep the aidevgen window open while you chat; closing it stops the AI.\n";
+    s += "  The chat page opens at http://127.0.0.1:8080\n";
+    return s;
+}
+
+std::string help_text_v2() {
+    return help_text_from(launcher_options());
+}
+
+std::string help_topic_text(const std::string & topic) {
+    const std::string t = topic_word(topic);
+    if (t == "model") {
+        return model_page();
+    }
+    if (t == "where") {
+        return where_page();
+    }
+    if (t == "profile") {
+        return profile_page();
+    }
+    if (t == "context") {
+        return context_page();
+    }
+    if (t == "chats") {
+        return chats_page();
+    }
+    if (t == "threads") {
+        return threads_page();
+    }
+    if (t == "benchmark") {
+        return benchmark_page();
+    }
+    if (t == "dothemath" || t == "details") {
+        return dothemath_page();
+    }
+    if (t == "json" || t == "no-browser" || t == "port") {
+        return json_page();
+    }
+    if (t == "help") {
+        return help_help_page();
+    }
+    if (t == "exact") {
+        return exact_page();
+    }
+    if (t == "force") {
+        return force_page();
+    }
+    if (t == "redetect") {
+        return redetect_page();
+    }
+    return "";
+}
+
+std::string closest_help_topic(const std::string & typed) {
+    const std::string word = topic_word(typed);
+    if (word.empty() || word.size() > 32) {
+        return "";
+    }
+    // a short word is one slip away from many others, so only one slip counts there
+    const size_t limit = word.size() <= 4 ? 1 : 2;
+    size_t       best  = limit + 1;
+    std::string  name;
+    for (const char * t : TOPICS) {
+        const size_t n = slips(word, t);
+        if (n < best) {
+            best = n;
+            name = t;
+        }
+    }
+    return name;
+}
+
+std::string facts_text(const pc_facts & pc) {
+    std::vector<std::string> facts;
+    if (pc.ram_total > 0) {
+        facts.push_back(std::to_string(aidev_plan::ram_size_gb(pc.ram_total)) + " GB memory");
+    }
+    if (pc.cores > 0) {
+        facts.push_back(std::to_string(pc.cores) + "-core processor");
+    }
+
+    // an older card is not used through one part of aidevgen and is used through another: it has two entries
+    // then, and is named once, by the one that works
+    std::vector<aidev_plan::card_fact> cards;
+    for (const auto & c : pc.cards) {
+        const bool works_elsewhere = !c.usable && std::any_of(pc.cards.begin(), pc.cards.end(),
+            [&](const aidev_plan::card_fact & o) { return o.usable && o.backend != c.backend && card_name(o) == card_name(c); });
+        if (!works_elsewhere) {
+            cards.push_back(c);
+        }
+    }
+
+    // "no card" is said only when the check really ran
+    if (!cards.empty()) {
+        std::string list = cards.size() == 1 ? "graphics card " : "graphics cards ";
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const auto &      c    = cards[i];
+            const std::string size = c.mem_total > 0 ? card_size(c.mem_total) : "";
+            const std::string note = size + (size.empty() || c.usable ? "" : ", ") + (c.usable ? "" : "not used");
+            list += (i > 0 ? ", " : "") + card_name(c) + (note.empty() ? "" : " (" + note + ")");
+        }
+        facts.push_back(list);
+    } else if (pc.card_probe == aidev_plan::probe_state::ok) {
+        facts.push_back("no graphics card");
+    }
+
+    std::string all;
+    for (size_t i = 0; i < facts.size(); ++i) {
+        all += (i > 0 ? ", " : "") + facts[i];
+    }
+    std::string s = wrap(all, "Your PC: ", 9);
+
+    if (!pc.card_message.empty()) {
+        s += "\n" + wrap(plain(pc.card_message));
+    } else if (pc.card_probe == aidev_plan::probe_state::failed || pc.card_probe == aidev_plan::probe_state::timed_out) {
+        s += "\nCould not check the graphics card.";
+    }
+    for (const auto & c : cards) {
+        if (!c.usable && !c.why_not.empty()) {
+            s += "\n" + wrap(card_name(c) + " is not used: " + plain(c.why_not));
+        }
+    }
+    return s;
+}
+
+std::string setup_title(const setup & s) {
+    return model_name_of(s) + " on " + place_words(s) + ", profile " + s.profile;
+}
+
+std::string changed_place_text(const setup & s) {
+    if (!s.changed_where) {
+        return "";
+    }
+    return on_card(s) ? model_name_of(s) + " needs more than the graphics card has free, so the PC's memory works behind it."
+                      : "No graphics card can be used for this, so the processor does the work.";
+}
+
+std::string answer_text(const setup & s) {
+    if (s.ans == answer::full_speed) {
+        return "";
+    }
+    std::string out = answer_sentence(s.ans);
+    if (s.ans == answer::cannot_run) {
+        const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+        std::string todo = "Free space on the drive";
+        if (m != nullptr) {
+            // rounded up, so that this much is really enough. a part of a file that is there already does not count
+            const uint64_t need = s.to_download > 0 ? (uint64_t) s.to_download : m->file_bytes;
+            todo += " (" + m->name + " needs " + download_size((need + 99999999) / 100000000 * 100000000) + ")";
+        }
+        out += "\n" + wrap(todo + ", then start again.");
+        if (!s.next.empty()) {
+            out += "\nOr type:  " + plain(s.next);
+        }
+        return out;
+    }
+    if (!s.next.empty()) {
+        out += "\nFaster on this PC:  " + plain(s.next);
+    }
+    return out;
+}
+
+std::string start_text(const setup & s) {
+    std::string speed = "There is no speed estimate for this setup.";
+    if (s.est_tok_s > 0) {
+        speed = speed_words(s) + (s.chats > 1 ? " for all " + std::to_string(s.chats) + " chats together" : "") + " (estimate).";
+        speed[0] = (char) std::toupper((unsigned char) speed[0]);
+    }
+    std::string out = "Starting " + setup_title(s) + ".";
+    for (const std::string & line : { speed + " " + download_text(s), remembers_text(s) }) {
+        out += line.empty() ? "" : "\n" + wrap(line);
+    }
+    return out;
+}
+
+std::string download_first_text(const setup & s) {
+    if (s.to_download <= 0) {
+        return "";
+    }
+    return wrap(model_name_of(s) + (partly_here(s) ?
+                " is not fully downloaded yet. The other " + left_size(s) + " are downloaded first, then the speed is measured." :
+                " is not downloaded yet. It is downloaded first (" + left_size(s) + "), then the speed is measured."));
+}
+
+std::string profile_note_text(const aidev_plan::profile_row & p) {
+    return wrap(p.name + ": " + profile_words(p, true) + ". For the model's own output use --profile exact.");
+}
+
+std::string chat_over_ram_text() {
+    return wrap("A chat of this length needs more memory than this PC has, so it may not start. A smaller --context will.");
+}
+
+std::string chat_nearly_full_text(int used, int limit) {
+    return "This chat is nearly full (" + number_text(used) + " of " + number_text(limit) +
+           " tokens). Start a new chat soon, or start aidevgen with a larger --context.";
+}
+
+std::string chat_full_text(int limit) {
+    return "This chat is full (" + number_text(limit) + " tokens). Start a new chat, or start aidevgen with a larger --context.";
+}
+
+bool shows_screen(const cli_request & req, bool console) {
+    // only when somebody is there to answer (a script or a test redirects stdin; --json is an app). a model named
+    // on the command line starts directly; --dothemath asks to see the list
+    return console && !req.json && !req.benchmark && (req.dothemath || req.choice.model.empty());
+}
+
+bool starts_at_end_of_input(bool math, const std::string & pending) {
+    // only the screen itself may start its recommendation: under the table, a list or a test result nothing does
+    return !math && pending.empty();
+}
+
+std::string step_down_text(const setup & failed, const setup & next) {
+    std::string s = model_name_of(failed) + " did not start on " + place_words(failed) + ". ";
+    if (next.model != failed.model) {
+        s += "Trying " + model_name_of(next) + " on " + place_words(next) + " now";
+    } else if (on_card(next) != on_card(failed)) {
+        s += "Trying " + place_words(next) + " now";
+    } else if (next.devices.size() < failed.devices.size()) {
+        s += "Trying again with only the main graphics card";
+    } else if (next.where != failed.where) {
+        s += "Trying again with a part of the model in the PC's memory";
+    } else if (next.card_cache_mib < failed.card_cache_mib) {
+        s += "Trying again with less on the graphics card";
+    } else {
+        s += "Trying again with less in memory";
+    }
+    if (next.profile != failed.profile) {
+        s += ", profile " + next.profile;
+    }
+    if (on_card(failed) && !on_card(next)) {
+        s += ", which is slower";
+    }
+    return wrap(s + ".");
+}
+
+std::string screen_text(const pc_facts & pc, const plan_result & plan) {
+    std::string out = facts_text(pc) + "\n\n";
+    if (plan.recommended < 0 || plan.recommended >= (int) plan.setups.size()) {
+        return out + NOTHING + "Let aidevgen pick again with M, W, P or C.\n\n" + KEYS;
+    }
+    const setup & s      = plan.setups[plan.recommended];
+    const auto *  m      = aidev_plan::find_model(s.model);
+    const auto    add    = [&out](const std::string & text) {
+        out += text.empty() ? "" : wrap(text, "   ", 3) + "\n";
+    };
+
+    out += s.ans == answer::cannot_run ? "This one cannot run yet:\n" : "Best for your PC:\n";
+    out += flow({ m != nullptr ? model_label(*m) : plain(s.model), quality_words(s), speed_words(s),
+                  on_card(s) ? "uses the graphics card" : "processor only" }, "   ", "     ", 3) + "\n";
+    if (s.ans != answer::full_speed) {
+        out += "   " + answer_line(s) + "\n"; // not wrapped, so that its column stays
+    }
+    add(changed_place_text(s));
+    if (s.chats > 1) {
+        add(std::to_string(s.chats) + " chats at the same time. The speed is for all of them together.");
+    }
+    add(download_text(s));
+    add(remembers_text(s));
+    out += "   Same as typing:  " + short_command(pc, s) + "\n";
+    return out + "\n" + KEYS;
+}
+
+std::vector<int> table_order(const plan_result & plan) {
+    const table_blocks t = blocks_of(plan);
+    std::vector<int>   order;
+    if (t.best >= 0) {
+        order.push_back(t.best);
+    }
+    order.insert(order.end(), t.others.begin(), t.others.end());
+    order.insert(order.end(), t.without_card.begin(), t.without_card.end());
+    return order;
+}
+
+std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, bool details) {
+    std::string out = facts_text(pc) + "\n";
+    if (plan.setups.empty()) {
+        return out + "\n" + NOTHING + "Start aidevgen with no options to let it pick.";
+    }
+    const setup & any = plan.setups.front(); // the chats and their length are the same in every setup
+    if (any.context != aidev_plan::DEFAULT_CONTEXT) {
+        out += wrap("Chat length: " + aidev_plan::context_text(any.context) + " (" + context_words(any.context) + ")" +
+                    (any.chats > 1 ? " for each of " + std::to_string(any.chats) + " chats" : "") + ". It takes about " +
+                    context_gb(any.context, any.chats) + " of memory" +
+                    (any.context > aidev_plan::DEFAULT_CONTEXT ? ", so less is left for speed." : ".")) + "\n";
+    }
+
+    const std::string indent(5, ' ');
+    // what stands under a row: that it is slower, and a place that had to change
+    const auto notes = [&](const setup & s) {
+        std::string t;
+        if (s.ans != answer::full_speed) {
+            t += indent + answer_line(s) + "\n";
+        }
+        if (s.changed_where) {
+            t += wrap(changed_place_text(s), indent, indent.size()) + "\n";
+        }
+        return t;
+    };
+    // --details: the technical reason, the memory numbers and the full command
+    const auto numbers = [&](const setup & s) {
+        std::string t;
+        if (!details) {
+            return t;
+        }
+        const auto gb = [](uint64_t bytes) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.1f GB", (double) bytes / (double) aidev_plan::GiB);
+            return std::string(buf);
+        };
+        const auto fact = [&](const char * name, const std::string & text) {
+            t += wrap(text, indent + pad(name, 10), indent.size() + 10) + "\n";
+        };
+        fact("Why:", (s.reason.empty() ? std::string("no reason given.") : plain(s.reason)) +
+                     (s.tested_kind ? "" : " This kind of setup was not tested by us."));
+        fact("Memory:", "full speed needs " + gb(s.ram_for_full_speed) +
+                        (s.card_for_full_speed > 0 ? ", and " + gb(s.card_for_full_speed) + " on the graphics card" : "") +
+                        ". In memory: " + (s.in_memory.empty() ? std::string("not known") : plain(s.in_memory)) + ".");
+        t += indent + pad("Command:", 10) + setup_command(s) + "\n"; // never wrapped: it is there to be copied
+        return t;
+    };
+
+    int        n    = 0;
+    const auto lead = [&n] {
+        const std::string number = std::to_string(++n);
+        return std::string(number.size() < 3 ? 3 - number.size() : 0, ' ') + number + "  ";
+    };
+    const auto rows = [&](const std::vector<int> & block) {
+        for (const int i : block) {
+            const setup &                   s = plan.setups[i];
+            const aidev_plan::model_row *   m = aidev_plan::find_model(s.model);
+            out += lead() + pad(m != nullptr ? model_label(*m) : plain(s.model), 28) +
+                   pad(m != nullptr ? aidev_plan::quality_word(*m) : "", 15) + pad(speed_cell(s), 21) +
+                   (on_card(s) ? "graphics card" : "processor only") + "\n" + notes(s) + numbers(s);
+        }
+    };
+
+    const table_blocks t = blocks_of(plan);
+    if (t.best >= 0) {
+        const setup &                 s = plan.setups[t.best];
+        const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+        out += s.ans == answer::cannot_run ? "\nTHIS ONE CANNOT RUN YET\n" : "\nBEST FOR YOUR PC\n";
+        out += flow({ quality_words(s) + " ", speed_words(s), on_card(s) ? "uses the graphics card" : "processor only" },
+                    lead() + pad(m != nullptr ? model_label(*m) : plain(s.model), 23), "    ", 28) + "\n";
+        out += notes(s);
+        if (s.ans != answer::cannot_run) {
+            out += indent + "To start it, type:  " + short_command(pc, s) + "\n";
+        }
+        out += numbers(s);
+    }
+    if (!t.others.empty()) {
+        out += "\nOTHER AI MODELS YOU CAN RUN      quality        speed on your PC     uses\n";
+        rows(t.others);
+    }
+    if (!t.without_card.empty()) {
+        // on a PC whose card is too small to help, the processor is not the slower one
+        out += t.best < 0 || on_card(plan.setups[t.best]) ? "\nWITHOUT THE GRAPHICS CARD (slower)\n" : "\nWITHOUT THE GRAPHICS CARD\n";
+        rows(t.without_card);
+    }
+
+    out += "\nSpeeds are estimates. A token is a piece of a word.";
+    if (any.chats > 1) {
+        out += "\nThe speed is for all " + std::to_string(any.chats) + " chats together.";
+    }
+    if (!ask) {
+        return out;
+    }
+    return out + "\n\nType a number and press Enter to start it.\n"
+                 "Type T and a number to measure the real speed first.        Q = quit";
+}
+
+std::string after_test_keys() {
+    return "S = start this setup   Enter = show the list again   Q = quit";
+}
+
+std::string after_test_pending(int index) {
+    return "T" + std::to_string(index + 1);
+}
+
+screen_reply screen_input(const std::string & line, const std::string & pending, bool math, const pc_facts & pc,
+                          const plan_result & plan, const user_choice & current) {
+    screen_reply r;
+    r.math   = math;
+    r.choice = current;
+
+    const std::string      in     = typed(line);
+    const std::string      menu   = typed(pending);
+    const int              setups = (int) plan.setups.size();
+    const std::vector<int> order  = table_order(plan); // the numbers that math_text() shows
+
+    if (in == "Q" || in == "QUIT") {
+        r.action = screen_action::quit;
+        return r;
+    }
+
+    // under the result of a speed test (pending "T<setup + 1>"): only the keys of that line. Enter starts
+    // nothing, as under the table
+    if (menu.size() > 1 && menu[0] == 'T') {
+        int n = 0;
+        if (in.empty() || in == "D") {
+            r.math = true;
+        } else if (in == "S" && parse_number(menu.substr(1), n) && n >= 1 && n <= setups) {
+            r.action = screen_action::start;
+            r.index  = n - 1;
+        } else {
+            r.pending = menu; // the result is still on the window: stay under it
+            r.text    = "Type S or Q, or just press Enter.";
+        }
+        return r;
+    }
+
+    // under an open list a number picks and another key letter does what it always does. anything else gives a
+    // hint and the list stays open, so what was typed for the list can never start or test a setup
+    if (is_list(menu) && !is_list(in) && in != "H" && in != "D") {
+        const int last = (int) list_rows(menu, pc).size();
+        int       n    = 0;
+        if ((in.empty() || parse_number(in, n)) && n <= last) {
+            take_pick(menu, n, pc, r.choice);
+        } else {
+            r.pending = menu;
+            r.text    = "Type a number from 0 to " + std::to_string(last) + " and press Enter.";
+        }
+        return r;
+    }
+
+    if (is_list(in)) {
+        r.pending = in;
+        r.text    = list_text(in, pc);
+        return r;
+    }
+    if (in == "H") {
+        r.text = help_text_v2();
+        return r;
+    }
+    if (in == "D") {
+        r.math = true;
+        return r;
+    }
+
+    // Enter on the screen starts; under the table it only goes back, so nothing starts by accident
+    int  index = -1;
+    bool test  = false;
+    if (in.empty()) {
+        if (math) {
+            r.math = false;
+            return r;
+        }
+        index = plan.recommended;
+        if (index < 0 || index >= setups) {
+            r.text = "There is nothing to start with these choices. M, W, P or C changes them.";
+            return r;
+        }
+    } else if (math) {
+        test = in[0] == 'T';
+        int n = 0;
+        if (parse_number(test ? in.substr(1) : in, n) && n >= 1 && n <= (int) order.size()) {
+            index = order[n - 1];
+        }
+        if (index < 0) {
+            r.text = "Type a number from the list, T and a number to measure its speed, or just press Enter to go back.";
+            return r;
+        }
+    } else {
+        r.text = "Type M, W, P, C, D, H or Q, or just press Enter to start. D shows the list with numbers.";
+        return r;
+    }
+
+    // a missing drive space is the one thing that cannot be started
+    if (plan.setups[index].ans == answer::cannot_run) {
+        r.text = answer_text(plan.setups[index]);
+        return r;
+    }
+    r.action = test ? screen_action::test : screen_action::start;
+    r.index  = index;
+    return r;
+}

@@ -9,8 +9,13 @@
 // Windows' own DLLs: started alone (e.g. from inside Explorer's zip view) it can still say what to do
 
 #include "launcher-core.h"
+#include "launcher-detect.h"
+#include "launcher-json.h"
+#include "launcher-options.h"
+#include "launcher-ui.h"
 #include "launcher-memory.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -69,9 +74,8 @@ static const char * ELLIPSIS = "...";
 static const char * EM_DASH  = "-";
 
 // only a hung driver should hit this: the first probe after unzipping took 26 s on an RTX 3060 PC
-// (about 1 GB of CUDA DLLs read and scanned once), later ones 0.4 s. this is the hard cap for a probe
+// (about 1 GB of CUDA DLLs read and scanned once), later ones 0.4 s. CARD_CHECK_LIMIT_MS (launcher-detect.h) is the hard cap for a probe
 // whose device list never looks finished (list_devices_complete); one that does is cut short, see below
-static const int GPU_PROBE_TIMEOUT_MS       = 180000;
 static const int PROBE_EXIT_WAIT_MS         = 5000;  // its output closed: the probe is exiting, let the exit code land
 static const int PROBE_KILL_WAIT_MS         = 10000; // after a kill; a child stuck in a driver may never die
 // N10: once list_devices_complete() says the device list looks finished, wait this much longer in case a
@@ -150,6 +154,9 @@ static std::mutex  g_log_mutex;
 static FILE *      g_log = nullptr;
 static std::string g_log_path;
 static bool        g_log_in_app_folder = true; // false: fell back to the temp folder
+// the CUDA devices that the card check found this build does not cover (older NVIDIA cards). the engine tests every
+// CUDA card at start, whatever -dev says, so starts on such a PC switch that test off (see start_engine)
+static std::vector<std::string> g_unusable_cuda;
 
 static FILE * open_for_write(const std::string & path) {
 #ifdef _WIN32
@@ -205,7 +212,17 @@ static bool       g_progress_open = false; // a progress line that later output 
 static size_t     g_progress_len  = 0;
 static bool       g_out_console   = false; // stdout is a console/terminal, so \r updates work
 
+// the options for apps, set once in main() before anything is printed
+static bool g_json       = false; // --json: stdout carries only the events of launcher-json.h
+static bool g_no_browser = false; // --no-browser
+static int  g_port       = 0;     // --port N; 0 = the first free one from 8080
+
+// every text for people goes out here and nowhere else, so this one line keeps --json clean. say() still
+// writes it to the log
 static void console_write(const std::string & s) {
+    if (g_json) {
+        return;
+    }
 #ifdef _WIN32
     if (g_out_console) {
         const std::wstring w = to_wide(s);
@@ -271,6 +288,9 @@ struct console_input_restorer {
 #endif
 
 static void set_console_title() {
+    if (g_json) {
+        return; // the window, if there is one, belongs to the app
+    }
     const std::string title = std::string("aidevgen ") + EM_DASH + " keep this window open while you chat";
 #ifdef _WIN32
     SetConsoleTitleW(to_wide(title).c_str());
@@ -293,6 +313,36 @@ static void say(const std::string & line) {
         console_write(line + "\n");
     }
     log_line("[aidevgen] " + line);
+}
+
+// --json: one event, one line, from any thread. nothing comes after the last one
+static std::timed_mutex g_json_mutex;
+static bool             g_json_over = false;
+
+static void json_line(const std::string & event, bool last = false) {
+    if (!g_json) {
+        return;
+    }
+    log_line("[aidevgen] event: " + event);
+    std::unique_lock<std::timed_mutex> lk(g_json_mutex, std::defer_lock);
+    if (!last) {
+        lk.lock();
+    } else if (!lk.try_lock_for(std::chrono::seconds(1))) {
+        return; // an app that no longer reads must not keep aidevgen from ending
+    }
+    if (g_json_over) {
+        return;
+    }
+    g_json_over = last;
+    const std::string line = event + "\n";
+    fwrite(line.data(), 1, line.size(), stdout);
+    fflush(stdout);
+}
+
+// an error: the sentence for people, or the "error" event with the same sentence for an app
+static void say_error(const std::string & code, const std::string & sentence) {
+    say(sentence);
+    json_line(json_error(code, sentence));
 }
 
 // download progress: one line rewritten in place on a console, a new line every 5% otherwise
@@ -341,6 +391,9 @@ static void say_progress(uint64_t done, uint64_t total, const std::string & text
 }
 
 static void wait_for_enter() {
+    if (g_json) {
+        return; // an app reads the exit code, nobody is there to press a key
+    }
 #ifdef _WIN32
     restore_console_input(); // QuickEdit back, so the message can be selected and copied with the mouse
 #endif
@@ -355,6 +408,20 @@ static void wait_for_enter() {
 #endif
     std::string ignored;
     std::getline(std::cin, ignored);
+}
+
+// what aidevgen ends with when it is stopped by hand (Ctrl+C, closing the window): 0, or the code of the error
+// that is on the window already
+static std::atomic<int> g_end_code{ (int) launcher_exit::fine };
+
+// the end of a run that failed: says why, and gives the exit code
+static int stop_with(launcher_exit code, const std::string & sentence, bool wait = true) {
+    g_end_code.store((int) code);
+    say_error(error_code_name(code), sentence);
+    if (wait) {
+        wait_for_enter();
+    }
+    return (int) code;
 }
 
 //
@@ -415,23 +482,12 @@ static bool data_file_exists(const std::string & path) {
 #endif
 }
 
-// Resolves plan.mtp_override_path to the companion head's local path when the user has already
-// placed it next to the launcher -- the same one-time manual step the model's own HF card
-// documents ("hf download <repo> <mtp-file> --local-dir ." into the same folder as aidevgen.exe).
-// Left empty, not an error, when the file isn't there yet: the launcher has no generic HTTP
-// client (every real download is delegated to the spawned llama-server's own -hf mechanism, see
-// CMakeLists.txt's "self-contained" design), and that mechanism is specifically unsafe to use for
-// this file (common/arg.cpp's mtp- sidecar auto-discovery loads it as a standalone draft model,
-// which segfaults -- fixed engine-side, but the launcher still shouldn't rely on triggering it).
-// build_args() only adds --mtp-override when this is non-empty, so a missing file just means no
-// speed-up this run, never a blocked startup.
-static void resolve_mtp_override(launch_plan & plan, const std::string & bindir) {
-    if (plan.low_ram) {
-        return; // build_args() drops --mtp-override for low_ram regardless; don't even look
-    }
-    const std::string file = mtp_companion_file(plan.model);
+// the local path of a model's helper file (the better guessing head, for --mtp-override) when it lies next to
+// the program, else "". a planned start then lets the engine fetch it (--mtp-override-hf, see setup_args());
+// a --force plan starts without it, as always
+static std::string local_helper_path(const std::string & file, const std::string & bindir) {
     if (file.empty()) {
-        return;
+        return "";
     }
     // the Q4_K head was renamed in its repo (2026-12-23); a copy saved under the old name still counts
     std::string old_name = file;
@@ -442,10 +498,17 @@ static void resolve_mtp_override(launch_plan & plan, const std::string & bindir)
     for (const std::string & name : { file, old_name }) {
         const std::string candidate = join_path(bindir, name);
         if (data_file_exists(candidate)) {
-            plan.mtp_override_path = candidate;
-            return;
+            return candidate;
         }
     }
+    return "";
+}
+
+static void resolve_mtp_override(launch_plan & plan, const std::string & bindir) {
+    if (plan.low_ram) {
+        return; // build_args() drops --mtp-override for low_ram regardless; don't even look
+    }
+    plan.mtp_override_path = local_helper_path(mtp_companion_file(plan.model), bindir);
 }
 
 static void set_env(const std::string & name, const std::string & value) {
@@ -454,6 +517,38 @@ static void set_env(const std::string & name, const std::string & value) {
 #else
     setenv(name.c_str(), value.c_str(), 1);
 #endif
+}
+
+static void unset_env(const std::string & name) {
+#ifdef _WIN32
+    SetEnvironmentVariableW(to_wide(name).c_str(), nullptr);
+#else
+    unsetenv(name.c_str());
+#endif
+}
+
+// set at all, also to nothing
+static bool has_env(const std::string & name) {
+#ifdef _WIN32
+    return GetEnvironmentVariableW(to_wide(name).c_str(), nullptr, 0) != 0;
+#else
+    return std::getenv(name.c_str()) != nullptr;
+#endif
+}
+
+// the child gets this process's environment, so what one start sets must not reach the next one (a speed test,
+// then another setup): every variable gets back the value it had before the first start
+static std::vector<std::pair<std::string, std::string>> g_env_before;
+
+static void restore_env() {
+    for (const auto & kv : g_env_before) {
+        if (!kv.second.empty()) {
+            set_env(kv.first, kv.second);
+        } else {
+            unset_env(kv.first);
+        }
+    }
+    g_env_before.clear();
 }
 
 //
@@ -467,6 +562,22 @@ static int count_bits(uint64_t v) {
         ++n;
     }
     return n;
+}
+#endif
+
+// headers only the hardware detection needs
+#ifdef _WIN32
+#    include <setupapi.h> // types only: the library is loaded at run time (nvidia_card_present)
+#else
+#    include <dirent.h>
+#    include <sys/statvfs.h>
+
+// a small system file as text; "" if it can't be opened
+static std::string read_text_file(const std::string & path) {
+    std::ifstream     f(path);
+    std::stringstream text;
+    text << f.rdbuf();
+    return text.str();
 }
 #endif
 
@@ -533,46 +644,61 @@ static void detect_ram_and_cores(hw_info & hw) {
         detect_perf_cores(perf_records, hw.perf_cores, hw.perf_core_mask);
     }
 #else
-    struct sysinfo si = {};
-    if (sysinfo(&si) == 0) {
-        hw.ram_bytes = (uint64_t) si.totalram * si.mem_unit;
+    // MemTotal from /proc/meminfo; sysinfo() if that can't be read
+    if (!meminfo_bytes(read_text_file("/proc/meminfo"), "MemTotal", hw.ram_bytes)) {
+        struct sysinfo si = {};
+        if (sysinfo(&si) == 0) {
+            hw.ram_bytes = (uint64_t) si.totalram * si.mem_unit;
+        }
     }
     const long online = sysconf(_SC_NPROCESSORS_ONLN);
     if (online > 0) {
         hw.logical_cores = (int) online;
     }
     // unique (physical id, core id) pairs: right for hybrid CPUs and multi-socket machines
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    std::stringstream text;
-    text << cpuinfo.rdbuf();
-    hw.physical_cores = physical_cores_from_cpuinfo(text.str(), hw.logical_cores);
-    hw.smt            = hw.physical_cores > 0 && hw.logical_cores > hw.physical_cores;
+    hw.physical_cores = physical_cores_from_cpuinfo(read_text_file("/proc/cpuinfo"), hw.logical_cores);
 
-    // hybrid P-cores: /sys/devices/system/cpu/cpu<n>/cpu_capacity (higher = faster), grouped into
-    // physical cores by topology/core_id + topology/physical_package_id (group_linux_cpus(), pure and
-    // unit-tested) so an HT P-core's two threads count as one core, not two. any of the three files
-    // missing for any online CPU -> unknown (perf_cores 0, perf_core_mask ""), rather than guessed from
-    // a partial read
-    if (hw.logical_cores > 0) {
-        std::vector<linux_cpu_info> cpus;
-        bool                        complete = true;
+    // the online cpus' topology from /sys. their numbers can have gaps (cpus switched off)
+    std::vector<int> ids;
+    if (!parse_cpu_list(read_text_file("/sys/devices/system/cpu/online"), ids)) {
         for (int cpu = 0; cpu < hw.logical_cores; ++cpu) {
-            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
-            std::ifstream     cap(base + "/cpu_capacity");
-            std::ifstream     core_id(base + "/topology/core_id");
-            std::ifstream     package_id(base + "/topology/physical_package_id");
-            linux_cpu_info    info;
-            info.cpu = cpu;
-            if (!(cap >> info.capacity) || !(core_id >> info.core_id) || !(package_id >> info.package_id)) {
-                complete = false;
-                break;
-            }
-            cpus.push_back(info);
+            ids.push_back(cpu);
         }
-        if (complete) {
+    }
+    std::vector<linux_cpu_info> cpus;
+    bool                        has_topology = !ids.empty();
+    bool                        has_capacity = true;
+    for (int cpu : ids) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        std::ifstream     cap(base + "/cpu_capacity");
+        std::ifstream     core_id(base + "/topology/core_id");
+        std::ifstream     package_id(base + "/topology/physical_package_id");
+        linux_cpu_info    info;
+        info.cpu = cpu;
+        if (!(core_id >> info.core_id) || !(package_id >> info.package_id)) {
+            has_topology = false;
+            break;
+        }
+        if (!(cap >> info.capacity)) {
+            info.capacity = 0;
+            has_capacity  = false;
+        }
+        cpus.push_back(info);
+    }
+    if (has_topology) {
+        // /proc/cpuinfo of ARM PCs names no cores
+        if (hw.physical_cores == 0) {
+            hw.physical_cores = (int) group_linux_cpus(cpus).size();
+        }
+        // fast and small cores: Intel x86 PCs have no cpu_capacity (or one that also ranks the fast cores
+        // among themselves), they list the two kinds instead. neither there: unknown, not guessed
+        const bool listed = apply_intel_hybrid(cpus, read_text_file("/sys/devices/cpu_core/cpus"),
+                                               read_text_file("/sys/devices/cpu_atom/cpus"));
+        if (listed || has_capacity) {
             detect_perf_cores(group_linux_cpus(cpus), hw.perf_cores, hw.perf_core_mask);
         }
     }
+    hw.smt = hw.physical_cores > 0 && hw.logical_cores > hw.physical_cores;
 #endif
 }
 
@@ -991,6 +1117,75 @@ static void feed_lines(std::string & pending, const std::string & chunk, const s
 // hangs costs only the GPU rows of the table
 //
 
+// 1: an NVIDIA graphics card is in the PC (with or without a working driver), 0: none, -1: cannot tell.
+// asked of the system itself: it also knows the card when the engine cannot use it at all
+#ifdef _WIN32
+static int nvidia_card_present() {
+    // SetupAPI is loaded here, so no build setting has to name it
+    const HMODULE lib = LoadLibraryExW(L"setupapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (lib == nullptr) {
+        return -1;
+    }
+    const auto proc = [lib](const char * name) { return reinterpret_cast<void *>(GetProcAddress(lib, name)); };
+    const auto get_devices  = reinterpret_cast<decltype(&SetupDiGetClassDevsW)>(proc("SetupDiGetClassDevsW"));
+    const auto next_device  = reinterpret_cast<decltype(&SetupDiEnumDeviceInfo)>(proc("SetupDiEnumDeviceInfo"));
+    const auto get_property = reinterpret_cast<decltype(&SetupDiGetDeviceRegistryPropertyW)>(
+        proc("SetupDiGetDeviceRegistryPropertyW"));
+    const auto free_list = reinterpret_cast<decltype(&SetupDiDestroyDeviceInfoList)>(proc("SetupDiDestroyDeviceInfoList"));
+
+    int found = -1;
+    if (get_devices != nullptr && next_device != nullptr && get_property != nullptr && free_list != nullptr) {
+        const HDEVINFO list = get_devices(nullptr, L"PCI", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (list != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA device = {};
+            device.cbSize          = sizeof(device);
+            for (DWORD i = 0; next_device(list, i, &device); ++i) {
+                found = found < 0 ? 0 : found;
+                wchar_t ids[2048] = {}; // several strings, each ending in a zero, the last one in two
+                if (!get_property(list, &device, SPDRP_HARDWAREID, nullptr, reinterpret_cast<BYTE *>(ids),
+                                  sizeof(ids) - 2 * sizeof(wchar_t), nullptr)) {
+                    continue;
+                }
+                bool nvidia  = false;
+                bool display = false; // class 03: NVIDIA's sound and USB parts are other classes
+                for (const wchar_t * id = ids; *id != 0; id += wcslen(id) + 1) {
+                    nvidia  = nvidia || wcsstr(id, L"VEN_10DE") != nullptr;
+                    display = display || wcsstr(id, L"&CC_03") != nullptr;
+                }
+                if (nvidia && display) {
+                    found = 1;
+                }
+            }
+            free_list(list);
+        }
+    }
+    FreeLibrary(lib);
+    return found;
+}
+#else
+static int nvidia_card_present() {
+    DIR * d = opendir("/sys/bus/pci/devices");
+    if (d == nullptr) {
+        return -1;
+    }
+    int found = -1;
+    while (const dirent * e = readdir(d)) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        found                  = found < 0 ? 0 : found;
+        const std::string dir = std::string("/sys/bus/pci/devices/") + e->d_name;
+        // class 0x03....: a display controller
+        if (read_sysfs_line(dir + "/vendor") == "0x10de" && read_sysfs_line(dir + "/class").rfind("0x03", 0) == 0) {
+            found = 1;
+        }
+    }
+    closedir(d);
+    // Linux under Windows (WSL) reaches the card through /dev/dxg and does not list it: cannot tell there
+    return found == 0 && access("/dev/dxg", F_OK) == 0 ? -1 : found;
+}
+#endif
+
 // the probe's output, shared with its reader thread; the reader is detached (and outlives this call)
 // if the child can't be reaped, so this does not live on probe_gpus' stack
 struct probe_output {
@@ -1002,13 +1197,26 @@ struct probe_output {
     std::chrono::steady_clock::time_point last_data = std::chrono::steady_clock::now(); // last new byte
 };
 
-static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const std::string & bindir) {
-    std::vector<hw_info::gpu> gpus;
+// one run of `llama-server --list-devices`. engine_test: the engine's own test of the cards is left as it is (on,
+// unless the person switched it off); false: it is switched off for this run, so that every card is listed
+static probe_run run_card_list(const std::string & server, const std::string & bindir, bool engine_test) {
+    probe_run run;
     child_process probe;
     std::string err;
-    if (!spawn_child({ server, "--list-devices" }, bindir, probe, err)) {
+    const auto added = env_to_set(engine_test ? std::vector<std::pair<std::string, std::string>>() :
+                                  std::vector<std::pair<std::string, std::string>>{ { CARD_TEST_SWITCH, "0" } }, has_env);
+    for (const auto & kv : added) {
+        set_env(kv.first, kv.second);
+        log_line("[aidevgen] GPU probe again with " + kv.first + "=" + kv.second);
+    }
+    const bool spawned = spawn_child({ server, "--list-devices" }, bindir, probe, err);
+    for (const auto & kv : added) {
+        unset_env(kv.first);
+    }
+    if (!spawned) {
         log_line("[aidevgen] GPU probe could not start: " + err);
-        return gpus;
+        run.exit_code = 1;
+        return run;
     }
 
     auto out = std::make_shared<probe_output>();
@@ -1041,8 +1249,8 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
     // llama-server prints the list and exits (its stdout is a pipe, so the list normally arrives just
     // before EOF): wait for its output to close, at most the probe timeout. N10: a driver can instead hang
     // while the probe is exiting, with the device list already fully printed - once list_devices_complete()
-    // says so, stop waiting for EOF after a short idle grace and use that list; the 180 s hard cap stays for
-    // a probe whose list never looks finished (nothing printed, or a crash mid-line)
+    // says so, stop waiting for EOF after a short idle grace and use that list; the hard cap
+    // (CARD_CHECK_LIMIT_MS) is for a probe whose list never looks finished (nothing printed, or a crash mid-line)
     bool       eof             = false;
     bool       complete_enough = false;
     bool       said_still_checking = false;
@@ -1060,7 +1268,7 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
                 complete_enough = true;
                 break;
             }
-            if (elapsed >= std::chrono::milliseconds(GPU_PROBE_TIMEOUT_MS)) {
+            if (elapsed >= std::chrono::milliseconds(CARD_CHECK_LIMIT_MS)) {
                 break; // hard cap: the list never looked finished
             }
             if (!said_still_checking && elapsed >= std::chrono::milliseconds(GPU_STILL_CHECKING_MS)) {
@@ -1105,24 +1313,314 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
     for (const auto & l : lines) {
         log_line("[gpu-probe] " + l);
     }
-    gpus = parse_list_devices(lines);
-    for (const auto & name : integrated_devices(lines)) {
-        log_line("[aidevgen] ignoring integrated graphics " + name + " (it shares the system RAM)");
-    }
-    log_line("[aidevgen] GPU probe exit code " + std::to_string(code) + ", " + std::to_string(gpus.size()) +
-             " usable graphics card(s)");
+    log_line("[aidevgen] GPU probe exit code " + std::to_string(code));
     if (complete_enough) {
-        log_line("[aidevgen] GPU probe: device list complete (" + std::to_string(gpus.size()) +
-                 " devices) but the probe did not exit; stopped it after " +
+        log_line("[aidevgen] GPU probe: device list complete but the probe did not exit; stopped it after " +
                  std::to_string(GPU_LIST_COMPLETE_GRACE_MS / 1000) + " s");
     }
     if (timed_out) {
         // a driver that hangs is not trusted, even for the devices it listed before hanging
-        log_line("[aidevgen] GPU probe did not finish within " + std::to_string(GPU_PROBE_TIMEOUT_MS / 1000) +
+        log_line("[aidevgen] GPU probe did not finish within " + std::to_string(CARD_CHECK_LIMIT_MS / 1000) +
                  " s (a graphics driver is not answering); ignoring all graphics cards and using the CPU rows");
-        gpus.clear();
     }
-    return gpus;
+    run.lines     = lines;
+    run.timed_out = timed_out;
+    // a list that was complete when the probe was stopped is a good answer, whatever code the stop left
+    run.exit_code = complete_enough ? 0 : code;
+    return run;
+}
+
+// `result`, when given, gets the check's own answer (state, message): "no card" and "could not check" differ
+static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const std::string & bindir,
+                                            card_probe * result = nullptr) {
+    // what an earlier start of a child added must not pass for a value the person set
+    restore_env();
+    probe_context context;
+    context.nvidia_card = nvidia_card_present();
+#ifdef _WIN32
+    context.cuda_part = data_file_exists(path_join(bindir, "ggml-cuda.dll"));
+#else
+    context.cuda_part = data_file_exists(path_join(bindir, "libggml-cuda.so"));
+#endif
+    std::vector<std::string> lines; // of the last run
+    const card_probe checked = check_cards([&](bool engine_test) {
+        probe_run run = run_card_list(server, bindir, engine_test);
+        lines = run.lines;
+        return run;
+    }, has_env(CARD_TEST_SWITCH), context);
+    for (const auto & name : integrated_devices(lines)) {
+        log_line("[aidevgen] ignoring integrated graphics " + name + " (it shares the system RAM)");
+    }
+    log_line("[aidevgen] GPU probe: " + std::to_string(checked.gpus.size()) + " usable graphics card(s)");
+    for (const auto & device : checked.unusable_devices) {
+        log_line("[aidevgen] the engine was not built for the card of " + device);
+    }
+    log_line("[aidevgen] NVIDIA card in the system: " + std::to_string(context.nvidia_card) + ", CUDA part: " +
+             (context.cuda_part ? "yes" : "no") + (checked.message.empty() ? "" : ", " + checked.message));
+    if (result != nullptr) {
+        *result = checked;
+    }
+    return checked.gpus;
+}
+
+static uint64_t free_ram_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength       = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullAvailPhys : 0;
+#else
+    uint64_t bytes = 0;
+    return meminfo_bytes(read_text_file("/proc/meminfo"), "MemAvailable", bytes) ? bytes : 0;
+#endif
+}
+
+// the folders inside `dir` (Linux: every entry; a file among them just holds no model)
+static std::vector<std::string> subfolders(const std::string & dir) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    WIN32_FIND_DATAW entry = {};
+    const HANDLE     find  = FindFirstFileW(to_wide(dir + "\\*").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    do {
+        const std::string name = to_utf8(entry.cFileName);
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && name != "." && name != "..") {
+            out.push_back(path_join(dir, name));
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+#else
+    if (DIR * d = opendir(dir.c_str())) {
+        while (const dirent * e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name != "." && name != "..") {
+                out.push_back(path_join(dir, name));
+            }
+        }
+        closedir(d);
+    }
+#endif
+    return out;
+}
+
+// a file's size, a link followed to its file (the download folder can hold links); 0 when it is not there
+static uint64_t file_size_of(const std::string & path) {
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(to_wide(path).c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    LARGE_INTEGER size = {};
+    const bool    ok   = GetFileSizeEx(h, &size) != 0;
+    CloseHandle(h);
+    return ok ? (uint64_t) size.QuadPart : 0;
+#else
+    struct stat st = {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? (uint64_t) st.st_size : 0;
+#endif
+}
+
+// the files directly inside `dir` with their sizes; a link's size is that of its file
+static std::vector<cache_file> files_in(const std::string & dir) {
+    std::vector<cache_file> out;
+#ifdef _WIN32
+    WIN32_FIND_DATAW entry = {};
+    const HANDLE     find  = FindFirstFileW(to_wide(dir + "\\*").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            cache_file f;
+            f.name = to_utf8(entry.cFileName);
+            f.link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            f.size = file_size_of(path_join(dir, f.name));
+            out.push_back(f);
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+#else
+    if (DIR * d = opendir(dir.c_str())) {
+        while (const dirent * e = readdir(d)) {
+            const std::string path = path_join(dir, e->d_name);
+            struct stat       st   = {};
+            if (::lstat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+                continue;
+            }
+            cache_file f;
+            f.name = e->d_name;
+            f.link = S_ISLNK(st.st_mode);
+            f.size = file_size_of(path);
+            out.push_back(f);
+        }
+        closedir(d);
+    }
+#endif
+    return out;
+}
+
+// free bytes of the drive `folder` is (or will be) on; 0 = cannot be read
+static uint64_t drive_free_bytes(std::string folder) {
+#ifdef _WIN32
+    // the download folder is made at the first download: ask the nearest folder that is there
+    while (!folder.empty()) {
+        const DWORD attr = GetFileAttributesW(to_wide(folder).c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            break;
+        }
+        const size_t slash = folder.find_last_of("\\/");
+        folder.resize(slash == std::string::npos ? 0 : slash);
+        if (folder.size() == 2 && folder[1] == ':') {
+            folder += "\\"; // the drive itself
+            break;
+        }
+    }
+    ULARGE_INTEGER free_to_us = {};
+    if (folder.empty() || !GetDiskFreeSpaceExW(to_wide(folder).c_str(), &free_to_us, nullptr, nullptr)) {
+        return 0;
+    }
+    return free_to_us.QuadPart;
+#else
+    const std::string dir = nearest_existing_dir(folder);
+    struct statvfs    st  = {};
+    if (dir.empty() || statvfs(dir.c_str(), &st) != 0) {
+        return 0;
+    }
+    return (uint64_t) st.f_bavail * st.f_frsize;
+#endif
+}
+
+// MiB per second over pieces spread through a file; 0 when a read fails. read_at reads one piece
+static double time_reads(uint64_t file_size, const std::function<bool(uint64_t)> & read_at) {
+    const auto offsets = read_test_offsets(file_size, READ_TEST_PIECE_BYTES, READ_TEST_PIECES);
+    if (offsets.size() < 2 || !read_at(offsets[0])) { // the first read is not timed: it wakes a sleeping drive
+        return 0;
+    }
+    const auto start   = std::chrono::steady_clock::now();
+    uint64_t   bytes   = 0;
+    double     seconds = 0;
+    for (size_t i = 1; i < offsets.size() && seconds * 1000 < READ_TEST_LIMIT_MS; ++i) {
+        if (!read_at(offsets[i])) {
+            return 0;
+        }
+        bytes += READ_TEST_PIECE_BYTES;
+        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    return seconds > 0 ? (double) bytes / (1024.0 * 1024.0) / seconds : 0;
+}
+
+// how fast the drive gives a model file, read past the system's file cache; only reads. 0 = not measured
+static double drive_read_speed(const std::string & path) {
+    if (path.empty()) {
+        return 0;
+    }
+    const size_t piece = (size_t) READ_TEST_PIECE_BYTES;
+    double       speed = 0;
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(to_wide(path).c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_NO_BUFFERING, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    // unbuffered reads need an aligned buffer: VirtualAlloc gives whole pages
+    void *        buf  = VirtualAlloc(nullptr, piece, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    LARGE_INTEGER size = {};
+    if (buf != nullptr && GetFileSizeEx(h, &size)) {
+        speed = time_reads((uint64_t) size.QuadPart, [&](uint64_t offset) {
+            OVERLAPPED at = {};
+            at.Offset     = (DWORD) offset;
+            at.OffsetHigh = (DWORD) (offset >> 32);
+            DWORD got     = 0;
+            return ReadFile(h, buf, (DWORD) piece, &got, &at) && got == piece;
+        });
+    }
+    if (buf != nullptr) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+    }
+    CloseHandle(h);
+#else
+    const int fd = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    void *      buf = nullptr;
+    struct stat st  = {};
+    if (posix_memalign(&buf, 4096, piece) == 0 && fstat(fd, &st) == 0) {
+        speed = time_reads((uint64_t) st.st_size, [&](uint64_t offset) {
+            return pread(fd, buf, piece, (off_t) offset) == (ssize_t) piece;
+        });
+    }
+    std::free(buf);
+    close(fd);
+#endif
+    return speed;
+}
+
+// what the download folder holds: the models that are complete, how much of the others is there already, and
+// the free room on its drive
+static downloads_found look_at_downloads(aidev_plan::pc_facts & facts) {
+    const auto env = [](const char * name) { return get_env(name); };
+#ifdef _WIN32
+    const bool windows = true;
+#else
+    const bool windows = false;
+#endif
+    const std::string     cache = model_cache_dir(env, windows);
+    const downloads_found found = find_downloads(cache, aidev_plan::models(), subfolders, file_size_of);
+    facts.downloads_known = !cache.empty();
+    facts.downloaded      = found.ids;
+    facts.part_bytes.clear();
+    for (const auto & row : aidev_plan::models()) {
+        if (std::find(found.ids.begin(), found.ids.end(), row.id) != found.ids.end()) {
+            continue;
+        }
+        const uint64_t there = bytes_present(cache, row, subfolders, files_in);
+        if (there > 0) {
+            facts.part_bytes.emplace_back(row.id, there);
+        }
+    }
+    facts.drive_free = drive_free_bytes(cache);
+    return found;
+}
+
+// v1.2.4: every fact the plan needs, in one call; main() calls only this for the hardware. fills `hw` the
+// way the old code did (RAM, cores, model disk, cards) and returns the plan's facts.
+// skip_cards: a CPU-only start was asked for, so the graphics card check is not run (probe_state not_run).
+[[maybe_unused]] static aidev_plan::pc_facts detect_pc_facts(hw_info & hw, const std::string & server,
+                                                              const std::string & bindir, bool skip_cards) {
+    const auto env = [](const char * name) { return get_env(name); };
+#ifdef _WIN32
+    const bool windows = true;
+#else
+    const bool windows = false;
+#endif
+    detect_ram_and_cores(hw);
+    hw.model_disk = detect_model_disk(locate_model_drive(env));
+    card_probe probe; // state not_run
+    if (!skip_cards) {
+        hw.gpus = probe_gpus(server, bindir, &probe);
+    }
+
+    aidev_plan::pc_facts  facts = make_pc_facts(hw, probe, free_ram_bytes(), 0, 0, windows);
+    const downloads_found found = look_at_downloads(facts);
+    facts.drive_read_mib_s      = drive_read_speed(found.test_file);
+    g_unusable_cuda             = unusable_cuda_devices(facts.cards);
+
+    std::string downloaded;
+    for (const auto & id : found.ids) {
+        downloaded += " " + id;
+    }
+    for (const auto & part : facts.part_bytes) {
+        downloaded += ", " + part.first + " " + std::to_string(part.second) + " bytes so far";
+    }
+    log_line("[aidevgen] facts: RAM free " + std::to_string(facts.ram_free) + ", cores " + std::to_string(facts.cores) +
+             ", drive free " + std::to_string(facts.drive_free) + ", drive read " +
+             std::to_string((long long) facts.drive_read_mib_s) + " MiB/s, downloaded:" +
+             (downloaded.empty() ? std::string(" none") : downloaded));
+    return facts;
 }
 
 //
@@ -1213,6 +1711,11 @@ static bool port_is_free(int port) {
 #ifdef _WIN32
     BOOL exclusive = TRUE;
     setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&exclusive), sizeof(exclusive));
+#else
+    // Linux keeps a port for a minute after its last connection closed. llama-server binds it all the same, so
+    // with --port a second try, or an app that starts aidevgen again at once, must not read as "taken"
+    const int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
     const sockaddr_in addr = loopback(port);
     const bool bound = bind(s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0;
@@ -1263,13 +1766,14 @@ static void follow_download_progress(int port, shared_notices & notices, const s
         }
     };
     auto on_event = [&](const std::string & line) {
-        uint64_t done  = 0;
-        uint64_t total = 0;
-        if (parse_download_progress(line, done, total)) {
+        uint64_t done   = 0;
+        uint64_t total  = 0;
+        bool     helper = false;
+        if (parse_download_progress(line, done, total, &helper)) {
             std::string text;
             {
                 std::lock_guard<std::mutex> lk(notices.mutex);
-                text = notices.state.progress(done, total);
+                text = notices.state.progress(done, total, helper);
             }
             say_progress(done, total, text);
         } else if (sse_download_over(line)) {
@@ -1326,6 +1830,10 @@ static void follow_download_progress(int port, shared_notices & notices, const s
 //
 
 static bool open_browser(const std::string & url) {
+    if (g_no_browser || g_json) {
+        log_line("[aidevgen] started for an app, not opening " + url);
+        return true;
+    }
     // test hook: automated runs set AIDEVGEN_NO_BROWSER=1 so no browser window appears
     const std::string no_browser = get_env("AIDEVGEN_NO_BROWSER");
     if (!no_browser.empty() && no_browser != "0") {
@@ -1364,14 +1872,21 @@ static bool open_browser(const std::string & url) {
 //
 
 #ifdef _WIN32
+static std::atomic<bool> g_stop_asked{ false };
+
 static BOOL WINAPI on_console_event(DWORD event) {
     (void) event;
+    g_stop_asked.store(true); // first: the server's end below must not read as a start that failed
     void * server = g_server.load();
     if (server != nullptr) {
         TerminateProcess(static_cast<HANDLE>(server), 1);
     }
     restore_console_input();
-    return FALSE; // the default handler then ends the launcher; the job object takes anything left
+    const int code = g_end_code.load();
+    json_line(json_stopped(code), true);
+    // Windows' own handler would end the launcher the same way, but with a code of its own (0xC000013A). the
+    // job object takes anything left
+    ExitProcess((UINT) code);
 }
 #else
 static void on_signal(int sig) {
@@ -1408,7 +1923,7 @@ static void install_stop_handlers() {
 
 static bool interrupted() {
 #ifdef _WIN32
-    return false; // Ctrl+C ends the launcher from the handler itself
+    return g_stop_asked.load(); // the handler is about to end the launcher itself
 #else
     return g_interrupted != 0;
 #endif
@@ -1551,18 +2066,17 @@ static bool chat_answers(int port) {
     return parse_http_status(head) == 200;
 }
 
-// a second double-click: open the running copy's chat again if it answers, else say to use that window
+// a second double-click: open the running copy's chat again if it answers, else say to use that window. an app
+// that asked for no browser did not get the start it wanted, so for it this is an error
 static int second_copy() {
     const int port = parse_port_file(read_small_file(instance_file("port")));
-    if (port > 0 && chat_answers(port)) {
+    if (!g_json && !g_no_browser && port > 0 && chat_answers(port)) {
         say(already_running_opening_text());
         open_browser("http://127.0.0.1:" + std::to_string(port));
         std::this_thread::sleep_for(std::chrono::milliseconds(SECOND_COPY_WAIT_MS));
-        return 0;
+        return (int) launcher_exit::fine;
     }
-    say(already_running_message());
-    wait_for_enter();
-    return 0;
+    return stop_with(launcher_exit::other, already_running_message());
 }
 
 // build identity: the sha256 of the bytes that actually run, so evidence ties to the shipped files
@@ -1741,13 +2255,64 @@ static void handle_memory_hint(const hw_info & hw) {
     if (!advice.empty() && fingerprint_changed(read_hwcache(), now)) {
         say(advice);
     }
-    write_hwcache(now); // rewritten after every start, whether or not the advice was shown this time
+    if (!g_json) { // an app shows no advice: it stays for the first start that a person sees
+        write_hwcache(now); // rewritten after every such start, whether or not the advice was shown this time
+    }
 }
 
 struct run_result {
     int  exit_status = 0;     // the launcher's own exit status once finished
-    bool gpu_retry   = false; // a GPU plan died before it listened, for a GPU reason: the caller may retry on CPU
+    bool try_lower   = false; // it died before it listened, for a reason a lower setup can survive
 };
+
+// one start of llama-server, ready to run: made from a setup of the plan or from an old --force plan
+struct engine_start {
+    launch_plan summary; // model, backend, threads ...: what the notices, the log and the speed report name
+    std::string command; // the aidevgen command that starts this setup, for the speed report; "" for --force
+    std::function<std::vector<std::string>(int port)> args; // llama-server's argv, once the port is known
+    std::vector<std::pair<std::string, std::string>>  env;
+    std::vector<std::string>                          devices; // the "-dev" values it computes on
+    aidev_plan::setup named; // its model, place, profile, chat length and chats. a --force plan fills only these
+    std::string       force; // the name of the --force plan; "" for a setup of the plan
+};
+
+static engine_start start_of_plan(const launch_plan & plan, const std::string & force, const std::string & bindir) {
+    engine_start e;
+    // as build_args() starts it: the card plans keep the experts in RAM and a cache of them on the card, the CUDA
+    // one is always exact. setup's own defaults are the one chat of 8192 tokens
+    e.named.model   = model_row_of(plan.model)->id;
+    e.named.where   = plan.backend == "CPU" ? aidev_plan::place::cpu : aidev_plan::place::hybrid;
+    e.named.profile = plan.exact_mode || plan.backend == "CUDA" ? "exact" : "balanced";
+    e.force         = force;
+    e.summary = plan;
+    e.args    = [plan, bindir](int port) { return build_args(plan, port, bindir); };
+    e.env     = build_env(plan);
+    e.devices = { plan.device };
+    return e;
+}
+
+static engine_start start_of_setup(const aidev_plan::setup & s, const std::string & bindir) {
+    const aidev_plan::model_row row = *aidev_plan::find_model(s.model); // a setup's names come from the tables
+    engine_start  e;
+    launch_plan & p    = e.summary;
+    p.model            = model_kind_of(row.id);
+    p.backend          = s.backend;
+    p.device           = s.devices.empty() ? "none" : s.devices.front();
+    p.threads          = s.threads;
+    p.threads_batch    = s.threads_batch;
+    p.cpu_mask_batch   = s.cpu_mask_batch;
+    p.moe_cache_mib    = s.card_cache_mib;
+    p.low_ram          = s.model_mapped;
+    p.prompt_cache_mib = s.prompt_cache_mib;
+    p.reason           = s.reason;
+    e.command          = setup_command(s);
+    const std::string helper = s.use_helper ? local_helper_path(row.helper_file, bindir) : "";
+    e.args = [s, row, bindir, helper](int port) { return setup_args(s, row, port, bindir, helper); };
+    e.env     = setup_env(s);
+    e.devices = s.devices;
+    e.named   = s;
+    return e;
+}
 
 static bool is_windows() {
 #ifdef _WIN32
@@ -1762,12 +2327,27 @@ static bool is_windows() {
 // setup a chat runs with: the same environment, the same arguments, the same Ctrl+C handle, and on
 // Windows the same power-throttling opt-out (with its log line). On failure, logs the reason and
 // returns false; the caller shows its own message.
-static bool start_engine(const launch_plan & plan, int port, const std::string & bindir, child_process & srv) {
-    for (const auto & kv : build_env(plan)) {
+static bool start_engine(const engine_start & start, int port, const std::string & bindir, child_process & srv) {
+    restore_env();
+    // the engine's own card test stops a start when ANY CUDA card in the PC is older than the build covers, also
+    // with "-dev none" and also when the setup uses a newer card beside it. card_test_may_be_off() says when that
+    // test is switched off. a value set by hand wins, for this and every other variable. not tried on a real old card
+    std::vector<std::pair<std::string, std::string>> env = start.env;
+    const bool has_switch = std::any_of(env.begin(), env.end(), [](const std::pair<std::string, std::string> & kv) { return kv.first == CARD_TEST_SWITCH; });
+    if (!has_switch && card_test_may_be_off(start.summary.backend, start.devices, g_unusable_cuda)) {
+        env.emplace_back(CARD_TEST_SWITCH, "0");
+    }
+    for (const auto & kv : env) {
+        if (has_env(kv.first)) {
+            log_line("[aidevgen] env " + kv.first + " stays as set by hand");
+        }
+    }
+    for (const auto & kv : env_to_set(env, has_env)) {
+        g_env_before.emplace_back(kv.first, get_env(kv.first));
         set_env(kv.first, kv.second);
         log_line("[aidevgen] env " + kv.first + "=" + kv.second);
     }
-    const std::vector<std::string> args = build_args(plan, port, bindir);
+    const std::vector<std::string> args = start.args(port);
     log_line("[aidevgen] command line: " + win_cmdline(args));
 
     std::string err;
@@ -1793,33 +2373,35 @@ static bool start_engine(const launch_plan & plan, int port, const std::string &
     return true;
 }
 
-static run_result run_server(const launch_plan & plan, const std::string & bindir, bool allow_gpu_retry) {
+// no port for the chat: the one given with --port is taken, or all of 8080 to 8089 are
+static int no_port(bool wait) {
+    return g_port > 0 ? stop_with(launcher_exit::port_taken, port_taken_message(g_port), wait) :
+                        stop_with(launcher_exit::other, port_busy_message(), wait);
+}
+
+// can_try_lower: the caller has a lower setup to try, so a failure of this one before it listens is not the end
+static run_result run_server(const engine_start & start, const std::string & bindir, bool can_try_lower) {
     const std::string server = path_join(bindir, server_exe_name());
     if (!file_exists(server)) {
         log_line("[aidevgen] not found: " + server); // the full path only in the log
-        say(missing_server_message(is_windows()));
-        wait_for_enter();
-        return { 1, false };
+        return { stop_with(launcher_exit::other, missing_server_message(is_windows())), false };
     }
 
-    const int port = pick_port(port_is_free);
+    const int port = pick_port(port_is_free, g_port);
     if (port < 0) {
-        say(port_busy_message());
-        wait_for_enter();
-        return { 1, false };
+        return { no_port(true), false };
     }
     const std::string url = "http://127.0.0.1:" + std::to_string(port);
+    json_line(json_starting(start.named.model, port));
 
     child_process srv;
-    if (!start_engine(plan, port, bindir, srv)) {
-        say(start_failed_message());
-        wait_for_enter();
-        return { 1, false };
+    if (!start_engine(start, port, bindir, srv)) {
+        return { stop_with(launcher_exit::did_not_start, start_failed_message()), false };
     }
     write_port_file(port); // a second copy opens this chat instead of starting another server
 
     shared_notices notices;
-    notices.state.model = plan.model; // the 15 s notice names this model's download size
+    notices.state.model = start.summary.model; // the 15 s notice names this model's download size
     std::atomic<bool> stop_progress{ false };
     std::thread progress([port, &notices, &stop_progress]() { follow_download_progress(port, notices, stop_progress); });
 
@@ -1827,8 +2409,25 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
     std::vector<std::string> errors;
     std::string last_notice;
     auto        last_notice_at = std::chrono::steady_clock::time_point();
+    const int       chat_limit = (start.named.context + 255) / 256 * 256; // the engine rounds a chat up to 256 tokens
+    chat_fill_watch chats_full;
     auto on_line = [&](const std::string & line) {
         log_line(line);
+        int       slot = 0;
+        bool      cut  = false;
+        const int used = chat_tokens_in_line(line, &slot, &cut);
+        if (used >= 0) {
+            const bool first = chats_full.nearly_full(slot, used, chat_limit); // also remembers that this chat was told
+            if (cut) {
+                // the reply ended early because the chat has no room left: said now, not at the next message
+                last_notice    = chat_full_text(chat_limit);
+                last_notice_at = std::chrono::steady_clock::now();
+                say_error("chat_full", last_notice); // not the end: the server goes on
+            } else if (first) {
+                say(chat_nearly_full_text(used, chat_limit));
+                json_line(json_chat_nearly_full(used, chat_limit));
+            }
+        }
         switch (classify_line(line)) {
             case line_class::loading: {
                 // the model is cached or downloaded: from here the 15 s notice never prints
@@ -1850,7 +2449,9 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
                         notices.state.listening();
                     }
                     stop_progress.store(true);
-                    say(std::string("Opening the chat in your browser") + ELLIPSIS + " If it doesn't open, go to " + url);
+                    say(g_no_browser ? "The chat is ready at " + url :
+                                       std::string("Opening the chat in your browser") + ELLIPSIS + " If it doesn't open, go to " + url);
+                    json_line(json_ready(start.named, port));
                     if (!open_browser(url)) {
                         log_line("[aidevgen] could not open the browser");
                     }
@@ -1860,6 +2461,7 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
                 const std::string speed = speed_text(line); // empty for tiny replies and inf/nan
                 if (!speed.empty()) {
                     say(speed);
+                    json_line(json_speed(reply_speed(line)));
                 }
                 break;
             }
@@ -1874,11 +2476,11 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
                 if (errors.size() > (size_t) MAX_KEPT_ERRORS) {
                     errors.erase(errors.begin());
                 }
-                const std::string notice = runtime_notice(line);
+                const std::string notice = runtime_notice(line, chat_limit);
                 const auto        now    = std::chrono::steady_clock::now();
                 if (!notice.empty() &&
                     (notice != last_notice || now - last_notice_at >= std::chrono::milliseconds(NOTICE_REPEAT_MS))) {
-                    say(notice);
+                    say_error("chat_full", notice); // not the end: the server goes on with the other chats
                     last_notice    = notice;
                     last_notice_at = now;
                 }
@@ -1916,22 +2518,26 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
     log_line(std::string("[aidevgen] llama-server exited with code ") + code_str);
 
     if (interrupted()) {
-        return { 130, false };
+        return { (int) launcher_exit::fine, false };
     }
-    // a GPU plan that died before the chat was up, for a reason the processor doesn't share: retry once
-    if (allow_gpu_retry && plan.model == model_kind::cherry && !opened && should_retry_on_cpu(code, errors)) {
-        log_line("[aidevgen] the " + plan.backend + " attempt failed before listening; retrying on the processor");
-        return { 1, true };
+    // it died before the chat was up, for a reason a lower setup doesn't share (memory, a card error, a crash)
+    if (can_try_lower && !opened && should_retry_on_cpu(code, errors)) {
+        log_line("[aidevgen] this setup (" + start.summary.backend + ") failed before listening; trying a lower one");
+        return { (int) launcher_exit::did_not_start, true };
     }
+    std::string sentence = "The AI engine has stopped.";
     if (code != 0) {
         // the drive of llama-server's model cache, for the "drive is full" sentence (never a path)
         const model_drive drive = locate_model_drive([](const char * name) { return get_env(name); });
-        say(exit_message(code, errors, g_log_in_app_folder, drive));
-    } else {
-        say("The AI engine has stopped.");
+        sentence = exit_message(code, errors, g_log_in_app_folder, drive);
     }
+    const launcher_exit end = exit_of_engine(code, errors, opened, g_port > 0);
+    if (end != launcher_exit::fine) {
+        return { stop_with(end, sentence), false };
+    }
+    say(sentence);
     wait_for_enter();
-    return { code == 0 ? 0 : 1, false };
+    return { (int) end, false };
 }
 
 //
@@ -1942,36 +2548,12 @@ static run_result run_server(const launch_plan & plan, const std::string & bindi
 static const int BENCHMARK_REQUEST_TIMEOUT_MS = 180000; // per request (brief), warm-up included
 static const int BENCHMARK_RECV_SLICE_MS      = 2000;   // one recv()/SO_RCVTIMEO slice while it waits
 
-// minimal JSON string escaping: the fixed prompts below need none of this, but a future one might
-static std::string json_escape(const std::string & s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out += (char) c;
-                }
-        }
-    }
-    return out;
-}
-
 // one POST /v1/chat/completions; true and the reply's tokens/second (from the response's
 // "timings.predicted_per_second") on a 200 response that carries one; false (speed_out untouched) on
 // any connection failure, non-200 status, or the 180 s deadline
 static bool benchmark_one_request(int port, const std::string & prompt, int max_tokens, double & speed_out) {
-    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + json_escape(prompt) +
-                              "\"}],\"max_tokens\":" + std::to_string(max_tokens) +
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":" + json_string(prompt) +
+                              "}],\"max_tokens\":" + std::to_string(max_tokens) +
                               ",\"temperature\":0,\"stream\":false}";
     const std::string request = "POST /v1/chat/completions HTTP/1.1\r\n"
                                  "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
@@ -2030,35 +2612,63 @@ static bool benchmark_one_request(int port, const std::string & prompt, int max_
 
 // runs the plan's own llama-server, same as run_server() but unattended: no browser, no "press Enter"
 // wait, and it stops the server itself once the benchmark is done
-static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std::string & bindir) {
+static int run_benchmark(const engine_start & start, const hw_info & hw, const std::string & bindir) {
     const std::string server = path_join(bindir, server_exe_name());
     if (!file_exists(server)) {
         log_line("[aidevgen] not found: " + server); // the full path only in the log
-        say(missing_server_message(is_windows()));
-        return 1;
+        return stop_with(launcher_exit::other, missing_server_message(is_windows()), false);
     }
-    const int port = pick_port(port_is_free);
+    const int port = pick_port(port_is_free, g_port);
     if (port < 0) {
-        say(port_busy_message());
-        return 1;
+        return no_port(false);
     }
+    json_line(json_starting(start.named.model, port));
 
     // the same start as the chat run, power-throttling opt-out included
     child_process srv;
-    if (!start_engine(plan, port, bindir, srv)) {
-        say(start_failed_message());
-        return 1;
+    if (!start_engine(start, port, bindir, srv)) {
+        return stop_with(launcher_exit::did_not_start, start_failed_message(), false);
     }
 
+    // a model that is not on the drive yet is downloaded here: the same progress and notices as a normal start
+    shared_notices notices;
+    notices.state.model = start.summary.model;
+    std::atomic<bool> stop_progress{ false };
     std::atomic<bool> listening{ false };
     std::atomic<bool> child_done{ false };
+    std::vector<std::string> errors; // why it did not start; the reader's until it is joined
     std::thread       reader([&]() {
         std::string pending;
         std::string chunk;
         auto        on_line = [&](const std::string & line) {
             log_line(line);
-            if (classify_line(line) == line_class::listening) {
+            const line_class kind = classify_line(line);
+            if (kind == line_class::loading) {
+                std::string text;
+                {
+                    std::lock_guard<std::mutex> lk(notices.mutex);
+                    text = notices.state.loading_line();
+                }
+                if (!text.empty()) {
+                    say(text);
+                }
+            } else if (kind == line_class::listening) {
+                {
+                    std::lock_guard<std::mutex> lk(notices.mutex);
+                    notices.state.listening();
+                }
+                stop_progress.store(true);
+                if (!listening.load()) {
+                    json_line(json_ready(start.named, port));
+                }
                 listening.store(true);
+            } else if (kind == line_class::tokens_per_second && reply_speed(line) > 0) {
+                json_line(json_speed(reply_speed(line)));
+            } else if (kind == line_class::error && !listening.load()) {
+                errors.push_back(line);
+                if (errors.size() > (size_t) MAX_KEPT_ERRORS) {
+                    errors.erase(errors.begin());
+                }
             }
         };
         while (read_child(srv, chunk)) {
@@ -2071,9 +2681,12 @@ static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std
     });
 
     say(std::string("Starting the AI engine for the benchmark") + ELLIPSIS);
+    std::thread progress([port, &notices, &stop_progress]() { follow_download_progress(port, notices, stop_progress); });
     while (!listening.load() && !child_done.load() && !interrupted()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+    stop_progress.store(true);
+    progress.join();
 
     std::vector<double> tok_s;
     if (listening.load()) {
@@ -2112,11 +2725,14 @@ static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std
 #endif
     close_child(srv);
     remove_port_file();
+    if (interrupted()) {
+        return (int) launcher_exit::fine; // stopped by hand: there is nothing to report
+    }
 
     // The same RAM-speed summary the normal start logs
     // (handle_memory_hint() above); benchmark_report_text() prints "unknown" if this ever comes back ""
     const memory_info  bench_mem = parse_smbios_memory(read_raw_smbios());
-    const std::string  report    = benchmark_report_text(hw, plan, tok_s, memory_summary(bench_mem));
+    const std::string  report    = benchmark_report_text(hw, start.summary, tok_s, memory_summary(bench_mem), start.command);
     const size_t      sep    = g_log_path.find_last_of("\\/");
     const std::string log_dir = sep == std::string::npos ? std::string(".") : g_log_path.substr(0, sep);
     const std::string report_path = path_join(log_dir, "aidevgen-benchmark.txt");
@@ -2126,96 +2742,299 @@ static int run_benchmark(const launch_plan & plan, const hw_info & hw, const std
         wrote = fwrite(report.data(), 1, report.size(), f) == report.size();
         fclose(f);
     }
+    const double      median = benchmark_median(tok_s);
+    const std::string result = benchmark_speed_text(tok_s, start.named.chats);
+    launcher_exit     end    = launcher_exit::fine;
+    if (median < 0) {
+        // `code` is the server's own only when it ended by itself, so before it listened
+        end = listening.load() ? launcher_exit::other : exit_of_engine(code, errors, false, g_port > 0);
+        say_error(error_code_name(end), result);
+    } else {
+        say(result);
+        aidev_plan::setup measured = start.named;
+        measured.to_download = 0; // it just ran, so it is on the drive now
+        json_line(json_benchmark(median, start.force.empty() ? json_setup(measured) : json_force_setup(measured, start.force)));
+    }
     if (wrote) {
-        say("Benchmark report written to " + report_path);
+        // the full path only in the log: it can contain the user's name
+        log_line("[aidevgen] benchmark report: " + report_path);
+        say(std::string("The speed report is in aidevgen-benchmark.txt in ") +
+            (g_log_in_app_folder ? "the aidevgen folder." : "your temp folder."));
     } else {
         log_line("[aidevgen] could not write the benchmark report: " + report_path);
-        say("Could not write the benchmark report.");
+        end = end == launcher_exit::fine ? launcher_exit::other : end;
+        say_error(error_code_name(launcher_exit::other), "Could not write the benchmark report.");
     }
-
-    bool any_failed = tok_s.empty();
-    for (double v : tok_s) {
-        any_failed = any_failed || v < 0;
+    if (median >= 0 && std::any_of(tok_s.begin(), tok_s.end(), [](double v) { return v < 0; })) {
+        end = launcher_exit::other;
+        say_error(error_code_name(end), "Some of the test questions got no answer, so this speed is less certain.");
     }
-    return (wrote && !any_failed) ? 0 : 1;
+    return (int) end;
 }
 
-int main(int argc, char ** argv) {
-    bool                     help       = false;
-    bool                     benchmark  = false;
-    bool                     exact      = false;
-    bool                     bad_option = false; // an unknown option, or a file dropped on aidevgen
-    std::string              force;
-    std::string              threads_opt;        // --threads value, as given; "" = not given
-    bool                     threads_given = false;
-    std::vector<std::string> args;               // as given, for a re-launch inside a terminal
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        args.push_back(a);
-        if (a == "--help" || a == "-h" || a == "/?") {
-            help = true;
-        } else if (a == "--redetect") {
-            // no saved choice this round: every start detects again
-        } else if (a == "--benchmark") {
-            benchmark = true;
-        } else if (a == "--exact") {
-            exact = true;
-        } else if (a == "--force" && i + 1 < argc) {
-            force = argv[++i];
-            args.push_back(force);
-        } else if (a.rfind("--force=", 0) == 0) {
-            force = a.substr(8);
-        } else if (a == "--threads" && i + 1 < argc) {
-            threads_opt   = argv[++i];
-            threads_given = true;
-            args.push_back(threads_opt);
-        } else if (a.rfind("--threads=", 0) == 0) {
-            threads_opt   = a.substr(10);
-            threads_given = true;
-        } else {
-            bad_option = true;
+// tells an app that the model is downloaded first; people read it in the texts of the start. bytes_left as
+// setup::to_download: 0 = it is there, -1 = not known
+static void say_download(const std::string & model, int64_t bytes_left) {
+    if (bytes_left > 0) {
+        json_line(json_download(model, bytes_left));
+    }
+}
+
+// the old way, kept as it was: one fixed setup, no plan, no questions, no other setup when it fails
+static int run_forced(const cli_request & req, const aidev_plan::pc_facts & facts, const hw_info & hw,
+                      const std::string & bindir) {
+    // a fixed setup picks its card from the list: without the CUDA cards that the card check marked as unusable
+    hw_info can  = hw;
+    can.gpus     = usable_gpus(hw.gpus, facts.cards);
+    launch_plan plan = force_plan(req.force, can);
+    plan.exact_mode  = req.exact;
+    if (!req.threads.empty()) {
+        std::string error; // parse_cli() already checked the value; this can't fail
+        apply_threads_override(plan, req.threads, error);
+    }
+    resolve_mtp_override(plan, bindir);
+    // the one summary line; loading takes a while even when the model is already downloaded
+    say(summary_line(can, plan) + (plan.model != model_kind::none ? std::string(". Starting, please wait") + ELLIPSIS : std::string()));
+    if (plan.model != model_kind::none && !plan.exact_mode && plan.backend != "CUDA") {
+        say("Fast mode (balanced): small quality cost. For identical output use --exact.");
+    }
+    log_plan("plan", plan);
+    if (plan.model == model_kind::none) {
+        return stop_with(launcher_exit::other, plan.reason);
+    }
+    const engine_start start = start_of_plan(plan, req.force, bindir);
+    say_download(start.named.model, aidev_plan::download_left(facts, *model_row_of(plan.model)));
+    if (req.benchmark) {
+        // unattended: no browser, no "press Enter" wait
+        return run_benchmark(start, hw, bindir);
+    }
+    return run_server(start, bindir, false).exit_status;
+}
+
+// prints a text of launcher-ui.cpp: one or more lines, "" = nothing to say
+static void say_text(std::string text) {
+    while (!text.empty() && text.back() == '\n') {
+        text.pop_back();
+    }
+    if (!text.empty()) {
+        say(text);
+    }
+}
+
+static void log_setup(const char * what, const aidev_plan::setup & s) {
+    log_line(std::string("[aidevgen] ") + what + ": " + setup_command(s) + "; " + s.reason);
+}
+
+// says what is about to start, or to be tested (test); false when it can't (no room on the drive for the file)
+static bool announce_setup(const aidev_plan::setup & s, bool test) {
+    say_text(s.ans == aidev_plan::answer::cannot_run || test ? setup_title(s) : start_text(s));
+    const std::string answer = answer_text(s);
+    if (s.ans == aidev_plan::answer::cannot_run) {
+        say_text(answer);
+        json_line(json_error(error_code_name(launcher_exit::cannot_run), answer));
+        log_setup("setup", s);
+        return false;
+    }
+    // at full speed there is no answer to print, but a place other than the one that was asked for is never silent
+    say_text(answer.empty() && s.changed_where ? changed_place_text(s) : answer);
+    if (s.chat_over_ram) {
+        say_text(chat_over_ram_text());
+    }
+    log_setup("setup", s);
+    const aidev_plan::profile_row & p = *aidev_plan::find_profile(s.profile);
+    if (p.warn > 0) {
+        say_text(profile_note_text(p));
+    }
+    if (test) {
+        say_text(download_first_text(s));
+    }
+    return true;
+}
+
+static const int MAX_STEPS_DOWN = 3; // more tries only make a start that fails take longer (design 4.5)
+
+// starts the chosen setup; when it does not come up, the next lower steps of the ladder
+static int run_setup(aidev_plan::setup s, const aidev_plan::pc_facts & facts, int hand_threads, const hw_info & hw,
+                     const std::string & bindir) {
+    const aidev_plan::model_row &   row     = *aidev_plan::find_model(s.model);
+    const aidev_plan::profile_row & profile = *aidev_plan::find_profile(s.profile);
+    // loading takes a while even when the model is already downloaded
+    say(std::string("Starting, please wait") + ELLIPSIS);
+
+    std::vector<aidev_plan::setup> lower = aidev_plan::step_down(facts, row, profile, s);
+    if (lower.size() > (size_t) MAX_STEPS_DOWN) {
+        lower.resize(MAX_STEPS_DOWN);
+    }
+    for (size_t next = 0;; ++next) {
+        const engine_start start = start_of_setup(s, bindir);
+        // "Found: <card>, <RAM>, <cores> -> <model> on <backend>": the release tests look for this line
+        log_line("[aidevgen] " + summary_line(hw, start.summary));
+        const run_result result = run_server(start, bindir, next < lower.size());
+        if (!result.try_lower) {
+            return result.exit_status;
+        }
+        aidev_plan::setup step = lower[next];
+        aidev_plan::apply_rules(step, facts, row, profile, hand_threads);
+        say_text(step_down_text(s, step));
+        log_setup("lower setup", step);
+        if (g_json) {
+            // step_down() gives no speed, and the start that failed may have downloaded the model
+            aidev_plan::pc_facts now = facts;
+            look_at_downloads(now);
+            aidev_plan::setup shown = step;
+            shown.to_download = aidev_plan::download_left(now, row);
+            shown.est_tok_s   = aidev_plan::estimate_tok_s(shown, facts, row, profile);
+            json_line(json_retry(shown));
+        }
+        s = step;
+    }
+}
+
+// the plan's way: every setup this PC can run, the recommended one unless the user picks another
+static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_info & hw, const std::string & server,
+                       const std::string & bindir) {
+    aidev_plan::user_choice choice = req.choice;
+    aidev_plan::plan_result plan   = aidev_plan::make_plan(facts, choice);
+
+    // shows_screen(): a model named on the command line starts directly, and so does a start without a console
+    // and a start by an app
+    const bool ask = !g_json && shows_screen(req, stdin_is_console());
+    if (!ask && (plan.setups.empty() || !req.dothemath)) {
+        say_text(facts_text(facts)); // the screen and the list begin with these lines themselves
+    }
+    if (!ask && !plan.setups.empty() && req.dothemath) {
+        say_text(math_text(facts, plan, false, req.details));
+        json_line(json_choices(facts, plan, table_order(plan)), true); // the one answer of `--dothemath --json`: no "stopped" after it
+        return (int) launcher_exit::fine;
+    }
+
+    int         index = -1;
+    bool        math  = req.dothemath;
+    // the letter of the list (models, places, profiles, chat lengths) that is open, or the keys under a speed test; "" = none
+    std::string pending;
+    while (ask) {
+        if (pending.empty()) { // under an open list only the next line is wanted
+            plan = aidev_plan::make_plan(facts, choice);
+            say_text(math ? math_text(facts, plan, true, req.details) : screen_text(facts, plan));
+        }
+        std::string line;
+        if (!std::getline(std::cin, line)) {
+            if (interrupted()) {
+                return (int) launcher_exit::fine; // Ctrl+C at the question must never start anything
+            }
+            if (!starts_at_end_of_input(math, pending)) {
+                return (int) launcher_exit::fine; // stdin closed under the table, a list or a test result: nothing starts
+            }
+            break; // stdin closed on the screen: the recommendation, the same as a plain Enter
+        }
+        screen_reply reply = screen_input(line, pending, math, facts, plan, choice);
+        if (reply.pending == "W" && facts.card_probe == aidev_plan::probe_state::not_run) {
+            // started with --where cpu, so the cards were never looked at; the list of places needs to know them
+            say(checking_text());
+            hw    = hw_info();
+            facts = detect_pc_facts(hw, server, bindir, false);
+            reply = screen_input(line, pending, math, facts, plan, choice);
+        }
+        choice  = reply.choice;
+        math    = reply.math;
+        pending = reply.pending;
+        say_text(reply.text);
+        if (reply.action == screen_action::quit) {
+            return (int) launcher_exit::fine;
+        }
+        const bool index_ok = reply.index >= 0 && reply.index < (int) plan.setups.size();
+        if (reply.action == screen_action::start && index_ok) {
+            index = reply.index;
+            break;
+        }
+        if (reply.action == screen_action::test && index_ok) {
+            const aidev_plan::setup & tested = plan.setups[(size_t) reply.index];
+            const bool shown = announce_setup(tested, true);
+            if (shown) {
+                run_benchmark(start_of_setup(tested, bindir), hw, bindir);
+                // the test may have downloaded the model: what S says next must not still announce the download
+                look_at_downloads(facts);
+                for (auto & s : plan.setups) {
+                    s.to_download = aidev_plan::download_left(facts, *aidev_plan::find_model(s.model));
+                }
+            }
+            if (interrupted()) {
+                return (int) launcher_exit::fine;
+            }
+            g_end_code.store((int) launcher_exit::fine); // a test that failed is not the end of this run
+            if (shown) {
+                // the measured speed stays in sight: one line of keys under it, not the whole table again
+                pending = after_test_pending(reply.index);
+                say(after_test_keys());
+            }
         }
     }
 
+    if (index < 0) {
+        index = plan.recommended;
+    }
+    if (index < 0 || index >= (int) plan.setups.size()) {
+        // the plan always has a setup for names that exist, and parse_cli() checked the names; only a safety net
+        return stop_with(launcher_exit::other,
+                         "aidevgen found nothing it can start with these options. Run aidevgen --help to see all options.");
+    }
+    const aidev_plan::setup & chosen = plan.setups[(size_t) index];
+    json_line(json_plan(facts, chosen));
+    if (!announce_setup(chosen, req.benchmark)) {
+        g_end_code.store((int) launcher_exit::cannot_run);
+        wait_for_enter();
+        return (int) launcher_exit::cannot_run;
+    }
+    say_download(chosen.model, chosen.to_download);
+    if (req.benchmark) {
+        // unattended: no browser, and no lower setup when it fails, so the report is about the setup it names
+        return run_benchmark(start_of_setup(chosen, bindir), hw, bindir);
+    }
+    return run_setup(chosen, facts, choice.threads, hw, bindir);
+}
+
+// `--help`, or the page for one option
+static int show_help(const cli_request & req) {
+    if (req.help_topic.empty()) {
+        console_write(help_text_v2());
+        return (int) launcher_exit::fine;
+    }
+    const std::string page = help_topic_text(req.help_topic);
+    if (page.empty()) {
+        console_write(no_help_page_text(closest_help_topic(req.help_topic)));
+        return (int) launcher_exit::bad_option;
+    }
+    console_write(page.back() == '\n' ? page : page + "\n");
+    return (int) launcher_exit::fine;
+}
+
+// everything between the options and the exit code (args: as given)
+static int run(const cli_request & req, const std::vector<std::string> & args) {
     std::string self_exe;
     std::string bindir;
     if (!locate_self(self_exe, bindir)) {
         fprintf(stderr, "aidevgen: cannot find its own folder\n");
-        return 1;
+        json_line(json_error(error_code_name(launcher_exit::other), "aidevgen cannot find its own folder."));
+        return (int) launcher_exit::other;
     }
 
 #ifndef _WIN32
-    // double-clicked in a file manager: no terminal to show anything in, so open one
-    if (!help && should_relaunch_in_terminal(isatty(STDIN_FILENO) != 0, isatty(STDOUT_FILENO) != 0,
-                                             [](const char * name) { return get_env(name); })) {
+    // double-clicked in a file manager: no terminal to show anything in, so open one. an app that starts aidevgen
+    // has no terminal either, but it wants no window
+    if (!req.help && !g_json && !g_no_browser &&
+        should_relaunch_in_terminal(isatty(STDIN_FILENO) != 0, isatty(STDOUT_FILENO) != 0,
+                                    [](const char * name) { return get_env(name); })) {
         return relaunch_in_terminal(self_exe, args, bindir);
     }
 #endif
 
     setup_console();
-    if (help) {
-        console_write(help_text());
-        return 0;
+    if (req.help) {
+        return show_help(req);
     }
     // explain and wait, so a window opened by dropping a file on aidevgen doesn't flash shut
-    if (bad_option) {
-        say(unknown_option_message());
-        wait_for_enter();
-        return 2;
-    }
-    if (!force.empty() && !is_force_name(force)) {
-        say(force_plan(force, hw_info()).reason);
-        wait_for_enter();
-        return 2;
-    }
-    if (threads_given) {
-        launch_plan dummy;
-        std::string error;
-        if (!apply_threads_override(dummy, threads_opt, error)) {
-            say(error);
-            wait_for_enter();
-            return 2;
-        }
+    if (req.bad) {
+        return stop_with(launcher_exit::bad_option, req.message);
     }
 
 #ifdef _WIN32
@@ -2241,11 +3060,8 @@ int main(int argc, char ** argv) {
     log_line("[aidevgen] folder: " + bindir);
     {
         std::string options_text;
-        if (!force.empty()) {
-            options_text += "--force " + force;
-        }
-        if (threads_given) {
-            options_text += std::string(options_text.empty() ? "" : " ") + "--threads " + threads_opt;
+        for (const auto & a : args) {
+            options_text += (options_text.empty() ? "" : " ") + a;
         }
         log_line("[aidevgen] options: " + (options_text.empty() ? std::string("(none)") : options_text));
     }
@@ -2261,95 +3077,42 @@ int main(int argc, char ** argv) {
     // extracts only the exe to a temp folder
     if (!file_exists(server)) {
         log_line("[aidevgen] not found: " + server); // the full path only in the log
-        say(missing_server_message(is_windows()));
-        wait_for_enter();
-        return 1;
+        return stop_with(launcher_exit::other, missing_server_message(is_windows()));
+    }
+    // said before the hardware check, which can take a while. --dothemath may never start anything
+    if (g_port > 0 && !req.dothemath && !port_is_free(g_port)) {
+        return no_port(true);
     }
 
-    hw_info hw;
-    detect_ram_and_cores(hw);
-    hw.model_disk = detect_model_disk(locate_model_drive([](const char * name) { return get_env(name); }));
-    // a forced CPU plan needs no GPU; skipping the probe also keeps GPU-less test machines quick
-    if (force.empty() || force.rfind("cpu-", 0) != 0) {
+    // a start on the processor needs no card check; skipping it also keeps GPU-less test machines quick
+    const bool forced     = !req.force.empty();
+    const bool skip_cards = forced ? req.force.rfind("cpu-", 0) == 0 : req.choice.where == aidev_plan::place::cpu;
+    if (!skip_cards) {
         say(checking_text()); // the first probe after unzipping took 26 s on the test PC
-        hw.gpus = probe_gpus(server, bindir);
     }
+    hw_info hw;
+    const aidev_plan::pc_facts facts = detect_pc_facts(hw, server, bindir, skip_cards);
     log_hardware(hw);
     handle_memory_hint(hw); // RAM-speed hint: logged always, shown in the window once per hardware change
     if (interrupted()) {
-        return 130;
+        return (int) launcher_exit::fine;
     }
+    return forced ? run_forced(req, facts, hw, bindir) : run_planned(req, facts, hw, server, bindir);
+}
 
-    // user decision 2026-12-21: no silent auto-pick when a console is there to ask. Bypass (behaves
-    // exactly as before this change) for: --force (a specific plan was already requested), --benchmark
-    // (unattended by its own contract), or stdin not a console (Juicer, the release gate's automated
-    // launcher tests, or any other scripted caller) -- never breaks an existing non-interactive caller.
-    launch_plan plan;
-    const launch_plan recommended_plan = choose(hw);
-    if (!force.empty() || benchmark || !stdin_is_console() || recommended_plan.model == model_kind::none) {
-        // the last condition: no model fits this PC at all (cpu_rows()'s own refusal branch) -- there is
-        // nothing to meaningfully choose between, so show the same plain refusal the bypass path would,
-        // not a menu whose "[recommended]" marker would default to Mango with nothing to back it.
-        plan = force.empty() ? recommended_plan : force_plan(force, hw);
-    } else {
-        const auto           models          = all_models();
-        int                  recommended_1based = 1;
-        for (size_t i = 0; i < models.size(); ++i) {
-            if (models[i] == recommended_plan.model) {
-                recommended_1based = (int) i + 1;
-                break;
-            }
-        }
-        say(model_menu_text(hw, recommended_plan.model));
-        int chosen_1based = recommended_1based;
-        for (;;) {
-            std::string line;
-            if (!std::getline(std::cin, line)) {
-                break; // stdin closed mid-prompt: fall back to the recommendation, same as a plain Enter
-            }
-            if (parse_menu_choice(line, (int) models.size(), recommended_1based, chosen_1based)) {
-                break;
-            }
-            say("Please type a number from 1 to " + std::to_string(models.size()) + ", or just press Enter.");
-        }
-        plan = plan_for_model(models[chosen_1based - 1], hw);
+int main(int argc, char ** argv) {
+    std::vector<std::string> args; // as given, also for a re-launch inside a terminal
+    for (int i = 1; i < argc; ++i) {
+        args.push_back(argv[i]);
     }
-    plan.exact_mode = exact;
-    if (threads_given) {
-        std::string error; // already validated above; this can't fail
-        apply_threads_override(plan, threads_opt, error);
-    }
-    resolve_mtp_override(plan, bindir);
-    // the one summary line; loading takes a while even when the model is already downloaded
-    say(summary_line(hw, plan) + (plan.model != model_kind::none ? std::string(". Starting, please wait") + ELLIPSIS : std::string()));
-    if (plan.model != model_kind::none && !plan.exact_mode && plan.backend != "CUDA") {
-        say("Fast mode (balanced): small quality cost. For identical output use --exact.");
-    }
-    log_plan("plan", plan);
-    if (plan.model == model_kind::none) {
-        say(plan.reason);
-        wait_for_enter();
-        return 1;
-    }
+    const cli_request req = parse_cli(args);
+    // help is always text for people. a wrong option may have kept parse_cli() from getting to --json: the app
+    // still has to be able to read what is wrong
+    g_json       = !req.help && (req.json || (req.bad && std::find(args.begin(), args.end(), "--json") != args.end()));
+    g_no_browser = req.no_browser;
+    g_port       = req.port;
 
-    if (benchmark) {
-        // unattended: no browser, no "press Enter" wait, no switching to the processor on a GPU failure
-        return run_benchmark(plan, hw, bindir);
-    }
-
-    // a forced plan is a test of exactly that plan: no switching
-    run_result result = run_server(plan, bindir, force.empty());
-    if (result.gpu_retry) {
-        launch_plan cpu = cpu_fallback_plan(hw);
-        resolve_mtp_override(cpu, bindir);
-        say(gpu_fallback_text(cpu.model));
-        log_plan("retry plan", cpu);
-        if (cpu.model == model_kind::none) {
-            say(cpu.reason);
-            wait_for_enter();
-            return 1;
-        }
-        result = run_server(cpu, bindir, false); // once: no further switching
-    }
-    return result.exit_status;
+    const int code = run(req, args);
+    json_line(json_stopped(code), true);
+    return code;
 }

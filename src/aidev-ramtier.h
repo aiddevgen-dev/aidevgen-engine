@@ -31,6 +31,25 @@
 //                               ledger-driven next-layer prefetch (C2). Off (default): C1's
 //                               residency/eviction still runs, just without the extra prefetch.
 //
+// v1.2.4 (SSD side), all off by default and only read when AIDEV_RAM_TIER is active:
+//   AIDEV_RAM_TIER_IDS=1        keeps each layer's expert ids until harvest() has read them. Without it the
+//                               graph allocator gives their memory to later nodes of the same graph, and
+//                               harvest() reads whatever those nodes wrote: the tier then counts, keeps and
+//                               evicts the wrong experts, and the read-ahead asks for addresses that do not
+//                               exist (PrefetchVirtualMemory: error 87). Also keeps the ids per context, so
+//                               the drafting context's graph does not replace the main one's, and does not
+//                               mark an expert resident whose request was refused.
+//   AIDEV_EXPERT_PREFETCH_REUSE=1  the read-ahead of AIDEV_EXPERT_PREFETCH=1 (needed) also when a kept graph
+//                               is used again, not only when one is built. Turns AIDEV_RAM_TIER_IDS on.
+//   AIDEV_EXPERT_PREFETCH_LIST=1  one request per layer, at most 24 pieces per call to the system: after the
+//                               layer's router, for exactly the chosen experts that are not in RAM (layers
+//                               whose experts the CPU computes, no MoE cache). Works without
+//                               AIDEV_EXPERT_PREFETCH; with it, the guessed experts of a layer also go out
+//                               as one request. Turns AIDEV_RAM_TIER_IDS on.
+//   AIDEV_EXPERT_PREFETCH_STATS=1  logs the read-ahead counters ("read-ahead totals", see log_stats() in
+//                               aidev-ramtier.cpp) after steps 1, 2, 4, ... 256, then every 256 steps, and when
+//                               a model is freed. Changes nothing else. On whenever one of the three above is.
+//
 // Policy: colibri's demand-frequency score (qcp_score/qcp_admit, aidev-ramtier-policy.h) decides
 // which (layer, expert) to keep resident under the budget. Prediction: colibri's expert ledger
 // (aidev-ramtier-ledger.h, EL_REPEAT source only in this first version -- see that file's header
@@ -39,6 +58,8 @@
 #include <cstddef>
 #include <cstdint>
 
+struct ggml_cgraph;
+struct ggml_context;
 struct ggml_tensor;
 
 namespace aidev_ramtier {
@@ -249,17 +270,31 @@ void register_layer(int il, int64_t n_expert, int n_expert_used_max, int n_layer
 // build plus the compute of earlier layers.
 void note_layer_build(int il, ggml_tensor * selected_experts, int n_expert_used);
 
+// llama-graph.cpp build_moe_ffn, the tensor to hand to note_layer_build(): selected_experts itself, or with
+// AIDEV_RAM_TIER_IDS a copy of it that stays valid until the graph is done. With AIDEV_EXPERT_PREFETCH_LIST and
+// experts_on_cpu it also adds the node that asks for the layer's missing experts. Both nodes only read.
+ggml_tensor * keep_ids(ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * selected_experts,
+                       ggml_tensor * down_exps, bool experts_on_cpu);
+
+// Graph nodes keep_ids() adds per layer (0 with the switches off), for llama_context::graph_max_nodes().
+int extra_nodes_per_layer();
+
 // llama-context.cpp process_ubatch: clears the per-build capture list. Call only on the branch
 // that actually calls model.build_graph(...); never on the graph-reuse branch (the previous
-// build's registrations are still valid there -- same tensors, same pointers).
-void begin_build();
+// build's registrations are still valid there -- same tensors, same pointers). ctx: the llama_context,
+// only used with AIDEV_RAM_TIER_IDS (one capture list per context). end_build(): the build is over.
+void begin_build(const void * ctx);
+void end_build();
+
+// llama-context.cpp process_ubatch, the graph-reuse branch, before the graph runs: AIDEV_EXPERT_PREFETCH_REUSE.
+void note_reuse(const void * ctx);
 
 // llama-context.cpp process_ubatch: call once, right after graph_compute() returns
 // GGML_STATUS_SUCCESS for this ubatch, so every tensor captured by note_layer_build() this build
 // has final host-visible data. Reads back each layer's resolved expert ids, updates the LFRU
 // policy's heat and the ledger's prediction precision, and evicts cold experts (VirtualUnlock /
 // MADV_DONTNEED) to stay within budget. No-op when disabled.
-void harvest();
+void harvest(const void * ctx);
 
 // llama-moe-cache.cpp impl::copy, before ggml_backend_tensor_set_async reads an expert's bytes
 // from host memory for upload to the GPU cache: best-effort page-in of [ptr, ptr+len). No-op
@@ -288,12 +323,17 @@ void release_model(const void * model);
 //   register_layer_for_testing(...)    = register_layer(...)
 //   release_model_for_testing(model)   = release_model(model)
 //   prefetch_done_for_testing(il, e)   = what a prefetch worker does after reading (il, e)
-//   harvest_for_testing()              = harvest()
+//   harvest_for_testing()              = harvest(nullptr)
+//   keep_ids_for_testing(...)          = keep_ids(...) with AIDEV_EXPERT_PREFETCH_LIST=1
+//   read_ahead_counts_for_testing(...) = the router requests, calls and refused calls so far
 void register_layer_for_testing(int il, int64_t n_expert, int n_expert_used_max, int n_layer_total,
                                 ggml_tensor * up_exps, ggml_tensor * gate_exps,
                                 ggml_tensor * down_exps, ggml_tensor * gate_up_exps);
 void release_model_for_testing(const void * model);
 void prefetch_done_for_testing(int il, int e);
 void harvest_for_testing();
+ggml_tensor * keep_ids_for_testing(ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * selected_experts,
+                                   ggml_tensor * down_exps);
+void read_ahead_counts_for_testing(uint64_t * requests, uint64_t * calls, uint64_t * refused);
 
 } // namespace aidev_ramtier

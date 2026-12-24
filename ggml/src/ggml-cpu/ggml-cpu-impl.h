@@ -541,7 +541,13 @@ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
 // the internal ops of the CPU backend (see ggml_custom_4d)
-bool ggml_cpu_internal_op_supported(const char * id);
+bool   ggml_cpu_internal_op_supported(const struct ggml_tensor * node);
+size_t ggml_cpu_internal_op_work_size(const struct ggml_tensor * node, int n_tasks);
+
+// s[c][i] = the dot product of row r0 + i of w and y[c], for the rows [r0, r1), with the kernels of ggml_mul_mat
+// y holds nc rows in the vec_dot_type of w
+struct ggml_compute_params;
+void ggml_cpu_dot_rows(const struct ggml_compute_params * params, const struct ggml_tensor * w, int64_t r0, int64_t r1, const void * const * y, float * const * s, int nc);
 
 #ifdef __cplusplus
 }

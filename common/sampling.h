@@ -103,6 +103,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// how many of the best scores are enough to sample the same token as with all of them, 0 when all are needed
+// see llama_set_output_top_k
+uint32_t common_sampler_n_top(const struct common_sampler * gsmpl);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

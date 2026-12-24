@@ -1,5 +1,7 @@
 #include "ops.h"
 
+#include "ggml-head-screen.h"
+
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
@@ -8953,6 +8955,10 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    // AIDEV_PARTIAL_SORT=1: sort only the columns that ggml_argsort_top_k reads
+    static const bool partial = [] { const char * e = getenv("AIDEV_PARTIAL_SORT"); return e && atoi(e) != 0; }();
+    const int64_t n_top = partial && order == GGML_SORT_ORDER_DESC ? ggml_get_op_params_i32(dst, 1) : 0;
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
@@ -8960,6 +8966,22 @@ static void ggml_compute_forward_argsort_f32(
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
+        }
+
+        if (n_top > 0 && n_top < ne0) {
+            std::partial_sort(dst_data, dst_data + n_top + 1, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
+
+            // equal values can come out in another order than from the full sort, and the order changes the rounding of later sums
+            bool tie = false;
+            for (int64_t j = 0; j < n_top; j++) {
+                tie |= !(src_data[dst_data[j]] > src_data[dst_data[j + 1]]);
+            }
+            if (!tie) {
+                continue;
+            }
+            for (int64_t j = 0; j < ne0; j++) {
+                dst_data[j] = j;
+            }
         }
 
         switch (order) {
@@ -13366,6 +13388,429 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// the k best rows of w for each column of x, without storing the scores of the other rows
+// w: [n, n_rows] with a Q8_K vec_dot_type, x: F32 [n, n_cols], ids: I64 [n_rows] listed instead of the row numbers, or null
+// screen: the 1-bit copy of w (see ggml-head-screen.h) or null. With it only the rows that can be among the best are read from w
+// dst: F32 [2*k, n_cols] the scores from the best to the worst, then the row of each score. equal scores are in row order
+struct head_top_item {
+    float   s;
+    int32_t r;
+};
+
+static bool head_top_better(const head_top_item & a, const head_top_item & b) {
+    return a.s > b.s || (a.s == b.s && a.r < b.r);
+}
+
+// the best k items seen so far: their number in items[0].r, then a heap with the worst on top
+struct head_top_list {
+    head_top_item * items;
+    int64_t         k;
+
+    static size_t size_of(int64_t k) { return GGML_PAD((k + 1)*sizeof(head_top_item), CACHE_LINE_SIZE); }
+
+    int32_t & size() const { return items[0].r; }
+
+    // a lower score is not kept
+    float limit() const { return size() == k ? items[1].s : -INFINITY; }
+
+    void push(float s, int64_t r) const {
+        const head_top_item item = { s, (int32_t) r };
+        head_top_item * heap = items + 1;
+        if (size() < k) {
+            if (s == s) { // not NaN
+                heap[size()++] = item;
+                std::push_heap(heap, heap + size(), head_top_better);
+            }
+        } else if (head_top_better(item, heap[0])) {
+            std::pop_heap(heap, heap + size(), head_top_better);
+            heap[size() - 1] = item;
+            std::push_heap(heap, heap + size(), head_top_better);
+        }
+    }
+};
+
+struct head_top_work {
+    int64_t n;
+    int64_t n_cols;
+    int64_t k;
+    int64_t n_first  = 0; // screen: the rows with the highest limits, read first
+    int64_t n_blocks = 0; // screen
+
+    size_t size_x;          // a row of x in the vec_dot_type of w
+    size_t size_list;       // the best k items of one thread and column
+    size_t size_first  = 0; // the highest limits of one thread and column
+    size_t size_table  = 0; // the parts of a column of the screen
+    size_t size_limits = 0;
+    size_t size_maxima = 0;
+    size_t size_scores = 0;
+    size_t size;
+
+    char * base = nullptr;
+
+    head_top_work(const ggml_tensor * dst, int nth) {
+        const ggml_tensor * w = dst->src[0];
+        n      = w->ne[0];
+        n_cols = dst->src[1]->ne[1];
+        k      = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+
+        size_x    = GGML_PAD(ggml_row_size(ggml_get_type_traits_cpu(w->type)->vec_dot_type, n), CACHE_LINE_SIZE);
+        size_list = head_top_list::size_of(k);
+        if (dst->src[3]) {
+            n_first     = std::min<int64_t>(std::max<int64_t>(64, 2*k + 48), w->ne[1]);
+            n_blocks    = ggml_head_screen::n_blocks(w->ne[1]);
+            size_first  = head_top_list::size_of(n_first);
+            size_table  = GGML_PAD(4*n, CACHE_LINE_SIZE);
+            size_limits = GGML_PAD(n_blocks*ggml_head_screen::block_rows*sizeof(float), CACHE_LINE_SIZE);
+            size_maxima = GGML_PAD(n_blocks*sizeof(float), CACHE_LINE_SIZE);
+            size_scores = GGML_PAD(n_first*sizeof(head_top_item), CACHE_LINE_SIZE);
+        }
+        size = n_cols*(size_x + size_table + size_limits + size_maxima + size_scores) + nth*n_cols*(size_list + size_first) + CACHE_LINE_SIZE;
+    }
+
+    char * x_q(int64_t c) const { return base + c*size_x; }
+    char * col(int64_t c) const { return x_q(n_cols) + c*(size_table + size_limits + size_maxima + size_scores); }
+
+    uint8_t       * table (int64_t c) const { return (uint8_t       *)  col(c); }
+    float         * limits(int64_t c) const { return (float         *) (col(c) + size_table); }
+    float         * maxima(int64_t c) const { return (float         *) (col(c) + size_table + size_limits); }
+    head_top_item * scores(int64_t c) const { return (head_top_item *) (col(c) + size_table + size_limits + size_maxima); }
+
+    head_top_list list (int t, int64_t c) const { return { (head_top_item *) (col(n_cols) + (t*n_cols + c)*(size_list + size_first)), k }; }
+    head_top_list first(int t, int64_t c) const { return { (head_top_item *) (col(n_cols) + (t*n_cols + c)*(size_list + size_first) + size_list), n_first }; }
+};
+
+#if defined(__AVX2__)
+// how far the score of a row can be from its estimate, in error sizes
+// the limit is not a proof: 0 of 4080 best words and 0 of 40800 best-10 words were above it
+static constexpr float HEAD_SCREEN_Z = 4.0f;
+
+// limit of a row = base + factor*(scale*sum + offs) + error*len
+struct head_screen_col {
+    float base;
+    float scale;
+    float offs;
+    float len;
+};
+
+static head_screen_col head_screen_make_table(uint8_t * table, const float * x, int64_t n, const float * mean, const uint8_t * signs) {
+    std::vector<float> y(x, x + n);
+    double base = 0.0;
+    double sq   = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        base += (double) x[i]*mean[i];
+        sq   += (double) x[i]*x[i];
+    }
+    ggml_head_screen::rotate(y.data(), n, signs);
+
+    float most  = 0.0f;
+    float total = 0.0f;
+    for (int64_t g = 0; g < n/4; ++g) {
+        const float * v = y.data() + 4*g;
+        const float a = fabsf(v[0]) + fabsf(v[1]) + fabsf(v[2]) + fabsf(v[3]);
+        most   = std::max(most, a);
+        total += a;
+    }
+    // 7 bits, so that two of them fit in a byte
+    const float scale = most > 0.0f ? 2.0f*most/127.0f : 1.0f;
+    for (int64_t g = 0; g < n/4; ++g) {
+        const float * v = y.data() + 4*g;
+        const float a = fabsf(v[0]) + fabsf(v[1]) + fabsf(v[2]) + fabsf(v[3]);
+        for (int p = 0; p < 16; ++p) {
+            const float s = (p & 1 ? v[0] : -v[0]) + (p & 2 ? v[1] : -v[1]) + (p & 4 ? v[2] : -v[2]) + (p & 8 ? v[3] : -v[3]);
+            table[16*g + p] = (uint8_t) ((s + a)/scale + 0.5f);
+        }
+    }
+    // the rounding of the table is a part of the error
+    return { (float) base, scale, -total + HEAD_SCREEN_Z*scale*sqrtf(n/48.0f), HEAD_SCREEN_Z*(float) sqrt(sq) };
+}
+
+// the limits of the 32 rows of a block, returns the highest
+static float head_screen_limits(const uint8_t * block, const uint8_t * table, int64_t n, const head_screen_col & col, float * limits) {
+    const float   * factor = (const float *) block;
+    const float   * error  = factor + ggml_head_screen::block_rows;
+    const uint8_t * code   = block + ggml_head_screen::block_head;
+
+    const __m256i m4   = _mm256_set1_epi8(15);
+    const __m256i zero = _mm256_setzero_si256();
+
+    __m256i sum[4] = { zero, zero, zero, zero };
+    for (int64_t k0 = 0; k0 < n/8; k0 += 256) {
+        const int64_t k1 = std::min<int64_t>(k0 + 256, n/8);
+        // 256 bytes of at most 254 fit in 16 bits
+        __m256i even = zero;
+        __m256i odd  = zero;
+        for (int64_t k = k0; k < k1; ++k) {
+            const __m256i x  = _mm256_loadu_si256((const __m256i *) (code + 32*k));
+            const __m256i lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (table + 32*k)));
+            const __m256i hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (table + 32*k + 16)));
+            const __m256i y  = _mm256_add_epi8(
+                    _mm256_shuffle_epi8(lo, _mm256_and_si256(x, m4)),
+                    _mm256_shuffle_epi8(hi, _mm256_and_si256(_mm256_srli_epi16(x, 4), m4)));
+            even = _mm256_add_epi16(even, y);
+            odd  = _mm256_add_epi16(odd, _mm256_srli_epi16(y, 8));
+        }
+        even = _mm256_sub_epi16(even, _mm256_slli_epi16(odd, 8));
+        sum[0] = _mm256_add_epi32(sum[0], _mm256_unpacklo_epi16(even, zero));
+        sum[1] = _mm256_add_epi32(sum[1], _mm256_unpackhi_epi16(even, zero));
+        sum[2] = _mm256_add_epi32(sum[2], _mm256_unpacklo_epi16(odd,  zero));
+        sum[3] = _mm256_add_epi32(sum[3], _mm256_unpackhi_epi16(odd,  zero));
+    }
+
+    __m256 most = _mm256_set1_ps(-INFINITY);
+    for (int g = 0; g < 4; ++g) {
+        const __m256 est = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum[g]), _mm256_set1_ps(col.scale), _mm256_set1_ps(col.offs));
+        const __m256 lim = _mm256_fmadd_ps(est, _mm256_loadu_ps(factor + 8*g), _mm256_fmadd_ps(_mm256_loadu_ps(error + 8*g), _mm256_set1_ps(col.len), _mm256_set1_ps(col.base)));
+        _mm256_storeu_ps(limits + 8*g, lim);
+        most = _mm256_max_ps(lim, most);
+    }
+    const __m128 a = _mm_max_ps(_mm256_castps256_ps128(most), _mm256_extractf128_ps(most, 1));
+    const __m128 b = _mm_max_ps(a, _mm_movehl_ps(a, a));
+    return _mm_cvtss_f32(_mm_max_ss(b, _mm_shuffle_ps(b, b, 1)));
+}
+
+static void head_top_scan_screen(const ggml_compute_params * params, const ggml_tensor * dst, const head_top_work & work) {
+    const ggml_tensor * w   = dst->src[0];
+    const ggml_tensor * x   = dst->src[1];
+    const ggml_tensor * scr = dst->src[3];
+
+    constexpr int64_t n_chunk = 16;
+    constexpr int64_t br      = ggml_head_screen::block_rows;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n        = work.n;
+    const int64_t n_cols   = work.n_cols;
+    const int64_t n_first  = work.n_first;
+    const int64_t n_blocks = work.n_blocks;
+    const int64_t n_chunks = (n_blocks + n_chunk - 1)/n_chunk;
+
+    const uint8_t * blocks = (const uint8_t *) scr->data + 2*scr->nb[1];
+
+    // the limits of all rows. every thread needs the constants of all columns, the tables are shared
+    std::vector<head_screen_col> cols(n_cols);
+    for (int64_t c = ith; c < n_cols; c += nth) {
+        *(head_screen_col *) work.scores(c) = head_screen_make_table(work.table(c), (const float *) ((const char *) x->data + c*x->nb[1]), n,
+                (const float *) scr->data, (const uint8_t *) scr->data + scr->nb[1]);
+    }
+    ggml_barrier(params->threadpool);
+    for (int64_t c = 0; c < n_cols; ++c) {
+        cols[c] = *(const head_screen_col *) work.scores(c);
+        work.first(ith, c).size() = 0;
+    }
+
+    for (int64_t ic = ith; ic < n_chunks; ic = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t b1 = std::min((ic + 1)*n_chunk, n_blocks);
+        for (int64_t c = 0; c < n_cols; ++c) {
+            const head_top_list first = work.first(ith, c);
+            float * maxima = work.maxima(c);
+            for (int64_t b = ic*n_chunk; b < b1; ++b) {
+                float * limits = work.limits(c) + b*br;
+                maxima[b] = head_screen_limits(blocks + b*scr->nb[1], work.table(c), n, cols[c], limits);
+                if (maxima[b] >= first.limit()) {
+                    for (int64_t i = 0; i < br; ++i) {
+                        if (limits[i] >= first.limit() && limits[i] > -INFINITY) {
+                            first.push(limits[i], b*br + i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // the rows with the highest limits
+    std::vector<head_top_item> all;
+    for (int64_t c = ith; c < n_cols; c += nth) {
+        all.clear();
+        for (int t = 0; t < nth; ++t) {
+            const head_top_list first = work.first(t, c);
+            all.insert(all.end(), first.items + 1, first.items + 1 + first.size());
+        }
+        const int64_t m = std::min<int64_t>(n_first, all.size());
+        std::partial_sort(all.begin(), all.begin() + m, all.end(), head_top_better);
+        head_top_item * scores = work.scores(c);
+        for (int64_t i = 0; i < n_first; ++i) {
+            scores[i] = { -INFINITY, i < m ? all[i].r : -1 };
+            if (i < m) {
+                work.limits(c)[all[i].r] = -INFINITY; // done
+            }
+        }
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    auto score = [&](int64_t c, int64_t r) {
+        const void * y = work.x_q(c);
+        float        v = 0.0f;
+        float      * s = &v;
+        ggml_cpu_dot_rows(params, w, r, r + 1, &y, &s, 1);
+        work.list(ith, c).push(v, r);
+        return v;
+    };
+
+    for (int64_t i = ith; i < n_first*n_cols; i += nth) {
+        head_top_item & item = work.scores(i % n_cols)[i / n_cols];
+        if (item.r >= 0) {
+            item.s = score(i % n_cols, item.r);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // then every row whose limit reaches the k-th best of them
+    std::vector<float> least(n_cols);
+    for (int64_t c = 0; c < n_cols; ++c) {
+        all.assign(work.scores(c), work.scores(c) + n_first);
+        std::nth_element(all.begin(), all.begin() + (work.k - 1), all.end(), head_top_better);
+        least[c] = all[work.k - 1].s;
+    }
+    for (int64_t ic = ith; ic < n_chunks; ic = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t b1 = std::min((ic + 1)*n_chunk, n_blocks);
+        for (int64_t c = 0; c < n_cols; ++c) {
+            const float * maxima = work.maxima(c);
+            for (int64_t b = ic*n_chunk; b < b1; ++b) {
+                if (maxima[b] < least[c]) {
+                    continue;
+                }
+                const float * limits = work.limits(c) + b*br;
+                for (int64_t i = 0; i < br; ++i) {
+                    if (limits[i] >= least[c] && limits[i] > -INFINITY) {
+                        score(c, b*br + i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif
+
+static void head_top_scan(const ggml_compute_params * params, const ggml_tensor * dst, const head_top_work & work) {
+    const ggml_tensor * w = dst->src[0];
+
+    constexpr int64_t n_chunk = 64;
+    constexpr int64_t n_block = 16;
+    constexpr int     max_nc  = 4;
+
+    const int64_t n_rows   = w->ne[1];
+    const int64_t n_cols   = work.n_cols;
+    const int64_t n_chunks = (n_rows + n_chunk - 1)/n_chunk;
+
+    ggml_barrier(params->threadpool);
+
+    float buf[max_nc][n_block];
+
+    for (int64_t ic = params->ith; ic < n_chunks; ic = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t rc1 = std::min((ic + 1)*n_chunk, n_rows);
+        for (int64_t r0 = ic*n_chunk; r0 < rc1; r0 += n_block) {
+            const int nr = (int) std::min(n_block, rc1 - r0);
+            for (int64_t c0 = 0; c0 < n_cols; c0 += max_nc) {
+                const int nc = (int) std::min<int64_t>(max_nc, n_cols - c0);
+
+                const void * y[max_nc];
+                float      * s[max_nc];
+                for (int c = 0; c < nc; ++c) {
+                    y[c] = work.x_q(c0 + c);
+                    s[c] = buf[c];
+                }
+                ggml_cpu_dot_rows(params, w, r0, r0 + nr, y, s, nc);
+
+                for (int c = 0; c < nc; ++c) {
+                    const head_top_list list = work.list(params->ith, c0 + c);
+
+                    const float limit = list.limit();
+                    int any = 0;
+                    for (int i = 0; i < nr; ++i) {
+                        any |= buf[c][i] >= limit;
+                    }
+                    for (int i = 0; any && i < nr; ++i) {
+                        list.push(buf[c][i], r0 + i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void ggml_compute_forward_head_top(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * w   = dst->src[0];
+    const ggml_tensor * x   = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    const ggml_tensor * scr = dst->src[3];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    head_top_work work(dst, nth);
+    GGML_ASSERT(params->wsize >= work.size);
+    work.base = (char *) GGML_PAD((uintptr_t) params->wdata, CACHE_LINE_SIZE);
+
+    const int64_t k      = work.k;
+    const int64_t n      = work.n;
+    const int64_t n_rows = w->ne[1];
+    const int64_t n_cols = work.n_cols;
+
+    const ggml_type vdt = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
+
+    GGML_ASSERT(vdt == GGML_TYPE_Q8_K);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] == n);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == 2*k && dst->ne[1] == n_cols);
+    GGML_ASSERT(k > 0 && k <= n_rows && n_rows <= (1 << 24)); // a row number is exact in F32
+    GGML_ASSERT(ids == nullptr || (ids->type == GGML_TYPE_I64 && ids->ne[0] == n_rows));
+    GGML_ASSERT(scr == nullptr || (scr->ne[0] == ggml_head_screen::block_size(n) && scr->ne[1] == 2 + ggml_head_screen::n_blocks(n_rows)));
+
+    // the blocks of each column are split between the threads
+    {
+        ggml_from_float_t const from_float = ggml_get_type_traits_cpu(vdt)->from_float;
+        const int64_t bs = ggml_blck_size(vdt);
+        const int64_t b0 = (ith*(n/bs))/nth;
+        const int64_t b1 = ((ith + 1)*(n/bs))/nth;
+        for (int64_t c = 0; c < n_cols && b1 > b0; ++c) {
+            from_float((const float *) ((const char *) x->data + c*x->nb[1]) + b0*bs, work.x_q(c) + b0*ggml_type_size(vdt), (b1 - b0)*bs);
+        }
+    }
+
+    for (int64_t c = 0; c < n_cols; ++c) {
+        work.list(ith, c).size() = 0;
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+
+#if defined(__AVX2__)
+    if (scr) {
+        head_top_scan_screen(params, dst, work);
+    } else
+#endif
+    {
+        head_top_scan(params, dst, work);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    std::vector<head_top_item> all;
+    for (int64_t c = ith; c < n_cols; c += nth) {
+        all.clear();
+        for (int t = 0; t < nth; ++t) {
+            const head_top_list list = work.list(t, c);
+            all.insert(all.end(), list.items + 1, list.items + 1 + list.size());
+        }
+        const int64_t n_out = std::min<int64_t>(k, all.size());
+        std::partial_sort(all.begin(), all.begin() + n_out, all.end(), head_top_better);
+
+        float * out = (float *) ((char *) dst->data + c*dst->nb[1]);
+        for (int64_t i = 0; i < k; ++i) {
+            const int32_t r = i < n_out ? all[i].r : 0;
+            out[i]     = i < n_out ? all[i].s : -INFINITY;
+            out[k + i] = (float) (ids ? ((const int64_t *) ids->data)[r] : r);
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -13374,6 +13819,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_head_top",   ggml_compute_forward_head_top       },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -13385,8 +13831,28 @@ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
     return nullptr;
 }
 
-bool ggml_cpu_internal_op_supported(const char * id) {
+bool ggml_cpu_internal_op_supported(const ggml_tensor * node) {
+    const char * id = ggml_internal_op_id(node);
+    if (id == nullptr) {
+        return true; // a user callback
+    }
+    if (strcmp(id, "ggml_internal_head_top") == 0 && ggml_get_type_traits_cpu(node->src[0]->type)->vec_dot_type != GGML_TYPE_Q8_K) {
+        return false;
+    }
+#if !defined(__AVX2__)
+    if (strcmp(id, "ggml_internal_head_top") == 0 && node->src[3] != nullptr) {
+        return false; // no kernel for the 1-bit copy
+    }
+#endif
     return ggml_internal_op_find(id) != nullptr;
+}
+
+size_t ggml_cpu_internal_op_work_size(const ggml_tensor * node, int n_tasks) {
+    const char * id = ggml_internal_op_id(node);
+    if (id != nullptr && strcmp(id, "ggml_internal_head_top") == 0) {
+        return head_top_work(node, n_tasks).size;
+    }
+    return 0;
 }
 
 // ggml_compute_forward_custom

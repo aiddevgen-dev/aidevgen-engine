@@ -38,6 +38,7 @@ struct llama_cparams {
     bool embeddings_input_dev;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    uint32_t output_top_k = 0;    // keep only the best scores of each output, see llama_set_output_top_k
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;

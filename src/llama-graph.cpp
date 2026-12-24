@@ -1649,6 +1649,9 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_top         = nullptr;
+    t_top_inp     = nullptr;
+    t_top_w       = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1697,6 +1700,12 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    if (t_top != nullptr) {
+        ggml_set_output(t_top);
+    }
+    if (t_top_inp != nullptr) {
+        ggml_set_output(t_top_inp);
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1979,8 +1988,62 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+bool llm_graph_context::build_output_top(
+          ggml_tensor * w,
+          ggml_tensor * ids,
+          ggml_tensor * cur) const {
+    const int64_t k = cparams.output_top_k;
+    if (k == 0 || cur->ne[1] == 0 || k > w->ne[1]) {
+        return false;
+    }
+    // the op reads plain rows in host memory
+    if (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer) || cur->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!loras->empty() || get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr || build_hadamard_input(w, cur) != cur) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev_cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev_cpu == nullptr) {
+        return false;
+    }
+
+    auto build = [&](ggml_tensor * scr) {
+        ggml_tensor * args[] = { w, cur, ids, scr };
+        ggml_tensor * top = ggml_custom_4d(ctx0, GGML_TYPE_F32, 2*k, cur->ne[1], 1, 1, args, 4,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_head_top"));
+        const int32_t param = (int32_t) k;
+        memcpy(&top->op_params[GGML_INTERNAL_OP_PARAMS], &param, sizeof(param));
+        return ggml_backend_dev_supports_op(dev_cpu, top) ? top : nullptr;
+    };
+
+    // the more scores are needed, the more rows of the head are read next to its 1-bit copy
+    ggml_tensor * scr = w == model.output ? model.output_scr : w == model.output_dft ? model.output_dft_scr : nullptr;
+    ggml_tensor * top = scr && k <= 64 ? build(scr) : nullptr;
+    if (top == nullptr) {
+        top = build(nullptr);
+    }
+    if (top == nullptr) {
+        return false;
+    }
+
+    cb(top, "result_output_top", -1);
+    res->t_top = top;
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        res->t_top_inp = cur;
+        res->t_top_w   = w;
+    }
+    ggml_build_forward_expand(gf, top);
+    return true;
+}
+
 ggml_tensor * llm_graph_context::build_output_draft(
           ggml_tensor * cur) const {
+    if (build_output_top(model.output_dft ? model.output_dft : model.output, model.output_dft ? model.output_dft_ids : nullptr, cur)) {
+        return nullptr;
+    }
+
     if (model.output_dft == nullptr) {
         return build_lora_mm(model.output, cur);
     }
@@ -2700,7 +2763,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // when AIDEV_RAM_TIER is unset: byte-for-byte unchanged behaviour.
     aidev_ramtier::register_layer(il, n_expert, (int) hparams.n_expert_used_max(), (int) hparams.n_layer_all,
                                    up_exps, gate_exps, down_exps, gate_up_exps);
-    aidev_ramtier::note_layer_build(il, selected_experts, (int) n_expert_used);
+    // keep_ids() returns selected_experts itself unless a v1.2.4 read-ahead switch is on
+    aidev_ramtier::note_layer_build(il, aidev_ramtier::keep_ids(ctx0, gf, il, selected_experts, down_exps, moe_cache == nullptr),
+                                    (int) n_expert_used);
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
@@ -5181,12 +5246,15 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (samplers.empty() || !res->t_logits) {
+    // the scores that the chains read: every token, or the best tokens with their ids as candidates
+    ggml_tensor * t_scores = res->t_top ? res->t_top : res->t_logits;
+
+    if (samplers.empty() || !t_scores) {
         return;
     }
 
     std::array<ggml_tensor *, 2> outs;
-    outs[0] = res->t_logits;
+    outs[0] = t_scores;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
     res->add_input(std::move(inp_sampling));
@@ -5205,10 +5273,8 @@ void llm_graph_context::build_sampling() const {
     res->t_candidates.resize(n_rows, nullptr);
 
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
-    GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
-
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    ggml_tensor * logits_t = ggml_pad(ctx0, t_scores, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
@@ -5229,14 +5295,23 @@ void llm_graph_context::build_sampling() const {
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
 
-            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+            const int64_t n_scores = res->t_top ? logits_t->ne[0]/2 : logits_t->ne[0];
+
+            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, n_scores, row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
+
+            ggml_tensor * candidates_seq = nullptr;
+            if (res->t_top) {
+                candidates_seq = ggml_cast(ctx0,
+                        ggml_view_1d(ctx0, logits_t, n_scores, row * logits_t->nb[1] + n_scores * logits_t->nb[0]), GGML_TYPE_I32);
+                ggml_format_name(candidates_seq, "candidates_seq_%d_%u", seq_id, i);
+            }
 
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ candidates_seq,
             };
 
             assert(sampler->iface->backend_apply);

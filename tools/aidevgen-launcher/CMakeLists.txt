@@ -8,6 +8,17 @@ add_executable(${TARGET}
     launcher-core.h
     launcher-memory.cpp
     launcher-memory.h
+    launcher-detect.cpp
+    launcher-detect.h
+    launcher-options.cpp
+    launcher-options.h
+    launcher-ui.cpp
+    launcher-ui.h
+    # the plan (v1.2.4): pure C++, compiled in directly, no engine library is linked
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-tables.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-place.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-rules.cpp
 )
 set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME aidevgen)
 
@@ -27,6 +38,7 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "G
     target_link_options(${TARGET} PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 
+target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
 if(LLAMA_TOOLS_INSTALL)

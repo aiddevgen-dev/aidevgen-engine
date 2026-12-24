@@ -52,6 +52,7 @@
 #include "aidev-ramtier.h"
 #include "aidev-ramtier-ledger.h"
 #include "aidev-ramtier-policy.h"
+#include "aidev-ramtier-request.h"
 #include "aidev-ramtier-residency.h"
 
 #include "llama-impl.h"
@@ -71,6 +72,7 @@
 #include <queue>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -106,6 +108,11 @@ struct env_config {
     mode_t mode = mode_t::off;
     double fixed_gib = 0.0;
     bool   prefetch = false;
+    // v1.2.4 (SSD side), see aidev-ramtier.h
+    bool   keep_ids = false;
+    bool   reuse    = false;
+    bool   list     = false;
+    bool   stats    = false;
 };
 
 const env_config & get_env_config() {
@@ -127,6 +134,14 @@ const env_config & get_env_config() {
         if (c.mode != mode_t::off) {
             const char * p = getenv("AIDEV_EXPERT_PREFETCH");
             c.prefetch = p != nullptr && atoi(p) != 0;
+            auto on = [](const char * name) {
+                const char * v = getenv(name);
+                return v != nullptr && atoi(v) != 0;
+            };
+            c.reuse    = c.prefetch && on("AIDEV_EXPERT_PREFETCH_REUSE");
+            c.list     = on("AIDEV_EXPERT_PREFETCH_LIST");
+            c.keep_ids = c.reuse || c.list || on("AIDEV_RAM_TIER_IDS"); // the other two need valid ids
+            c.stats    = c.keep_ids || on("AIDEV_EXPERT_PREFETCH_STATS");
         }
         return c;
     }();
@@ -329,11 +344,71 @@ size_t compute_budget_bytes() {
 // page-range primitives
 // ---------------------------------------------------------------------------------------------
 
+// v1.2.4: read-ahead counters, only logged with AIDEV_EXPERT_PREFETCH_STATS=1 or one of the switches that
+// turn it on. A request is one layer asking for its missing experts (by a guess when the graph
+// is built, by a guess when a kept graph is used again, or by the router's own choice); a call is one call
+// to the system; pieces and bytes are those of the calls the system took.
+enum ask_source { ASK_BUILD, ASK_REUSE, ASK_ROUTER, ASK_COUNT };
+
+struct read_ahead_stats {
+    std::atomic<uint64_t> steps{0}, reused{0}, ids{0}, bad_ids{0}, requests[ASK_COUNT]{}, calls{0}, refused{0}, not_asked{0},
+            pieces{0}, bytes{0}, us{0};
+    std::atomic<int> first_error{0};
+};
+read_ahead_stats g_stats;
+
+void log_stats() {
+    const read_ahead_stats & s = g_stats;
+    LLAMA_LOG_WARN("aidev_ramtier: read-ahead totals: steps=%llu reused=%llu ids=%llu bad_ids=%llu requests_build=%llu requests_reuse=%llu "
+            "requests_router=%llu calls=%llu refused=%llu first_error=%d not_asked=%llu pieces=%llu bytes=%llu call_ms=%.1f\n",
+            (unsigned long long) s.steps, (unsigned long long) s.reused, (unsigned long long) s.ids, (unsigned long long) s.bad_ids,
+            (unsigned long long) s.requests[ASK_BUILD], (unsigned long long) s.requests[ASK_REUSE],
+            (unsigned long long) s.requests[ASK_ROUTER], (unsigned long long) s.calls, (unsigned long long) s.refused,
+            s.first_error.load(), (unsigned long long) s.not_asked, (unsigned long long) s.pieces, (unsigned long long) s.bytes,
+            (double) s.us / 1000.0);
+}
+
+// One call to the system. False if it was refused or not asked.
+bool prefetch_ranges(const llama_memory_ranges & ranges, bool counted) {
+    const int64_t t0  = ggml_time_us();
+    const int     err = llama_prefetch(ranges, counted);
+    g_stats.us += (uint64_t) (ggml_time_us() - t0);
+    if (err < 0) {
+        ++g_stats.not_asked;
+        return false;
+    }
+    ++g_stats.calls;
+    if (err > 0) {
+        ++g_stats.refused;
+        int none = 0;
+        g_stats.first_error.compare_exchange_strong(none, err);
+        return false;
+    }
+    g_stats.pieces += ranges.size();
+    for (const auto & r : ranges) {
+        g_stats.bytes += r.size;
+    }
+    return true;
+}
+
 void prefetch_range(const void * ptr, size_t len) {
     if (!ptr || !len) {
         return;
     }
-    llama_prefetch({ { ptr, len } });
+    prefetch_ranges({ { ptr, len } }, /*counted=*/false);
+}
+
+size_t os_page_size() {
+#if defined(_WIN32)
+    static const size_t page = [] {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        return (size_t) info.dwPageSize;
+    }();
+#else
+    static const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+#endif
+    return page;
 }
 
 // release_range() itself is defined further down (after the lock_ops test seam / working-set
@@ -561,6 +636,7 @@ std::vector<std::pair<const void *, size_t>> g_floor_ranges;
 struct expert_range {
     void * base = nullptr;
     size_t stride = 0; // bytes per expert (tensor->nb[2])
+    int64_t n = 0;     // experts in this tensor (tensor->ne[2])
 };
 
 struct layer_experts {
@@ -633,26 +709,60 @@ public:
     }
 
     void note_layer_build(int il, ggml_tensor * selected_experts, int n_expert_used) {
+        const bool per_ctx = get_env_config().keep_ids;
+        if (per_ctx && build_ctx() == nullptr) {
+            return; // a graph that is only measured (llama_context::graph_reserve), it never runs
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            captured_.push_back({ il, selected_experts, n_expert_used });
+            (per_ctx ? ctx_captured_[build_ctx()] : captured_).push_back({ il, selected_experts, n_expert_used });
         }
         if (prefetch_enabled()) {
-            plan_and_prefetch(il);
+            plan_and_prefetch(il, ASK_BUILD);
         }
     }
 
-    void begin_build() {
+    void begin_build(const void * ctx) {
         std::lock_guard<std::mutex> lk(mu_);
         captured_.clear();
+        if (get_env_config().keep_ids) {
+            build_ctx() = ctx;
+            ctx_captured_[ctx].clear();
+        }
     }
 
-    void harvest() {
+    void end_build() {
+        build_ctx() = nullptr;
+    }
+
+    // A kept graph is about to run again: read ahead for its layers, as note_layer_build() does for a new one.
+    void note_reuse(const void * ctx) {
+        ++g_stats.reused;
+        if (!get_env_config().reuse) {
+            return;
+        }
+        std::vector<captured_layer> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batch = ctx_captured_[ctx];
+        }
+        for (const auto & c : batch) {
+            plan_and_prefetch(c.il, ASK_REUSE);
+        }
+    }
+
+    void harvest(const void * ctx) {
+        if (get_env_config().stats) {
+            const uint64_t n = ++g_stats.steps;
+            if ((n & (n - 1)) == 0 || n % 256 == 0) {
+                log_stats(); // a server is often stopped without a clean exit, so not only at the end
+            }
+        }
         std::vector<captured_layer> batch;
         bool have_prefetch_locks = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            batch = captured_;
+            batch = get_env_config().keep_ids ? ctx_captured_[ctx] : captured_;
             have_prefetch_locks = tracker_.has_pending_locks();
         }
         if (batch.empty() && !have_prefetch_locks) {
@@ -685,6 +795,11 @@ public:
                 const int64_t n_tokens = c.selected_experts->ne[1];
                 for (int64_t t = 0; t < n_tokens; ++t) {
                     read_row(c.selected_experts, t, k, ids);
+                    if (get_env_config().stats) {
+                        g_stats.ids += (uint64_t) k;
+                        g_stats.bad_ids += (uint64_t) std::count_if(ids, ids + k,
+                                [this](int e) { return e < 0 || (int64_t) e >= n_expert_; });
+                    }
                     const std::vector<int> promoted = tracker_.touch(c.il, ids, k);
                     for (int e : promoted) {
                         to_lock.emplace_back(c.il, layers_[c.il], e);
@@ -757,6 +872,9 @@ public:
     // model's mmap), then restore the baseline only if this model owns the growth.
     void release_model(const void * model) {
         stop_pool();
+        if (get_env_config().stats && g_stats.steps > 0) {
+            log_stats();
+        }
         restore_ws_baseline_if_owner(model);
     }
 
@@ -768,11 +886,63 @@ public:
         tracker_.mark_prefetched(il, e);
     }
 
+    // Layer il's router has named its experts and the expert matmuls have not started: ask for those that are
+    // not in RAM. Runs in a compute thread. `down` is the graph's own tensor: if the tracked layer is another
+    // model's (two models loaded), nothing is asked for.
+    void request_routed(int il, const ggml_tensor * ids, const ggml_tensor * down) {
+        std::vector<int>          experts = distinct_experts((const int32_t *) ids->data, (size_t) ggml_nelements(ids), down->ne[2]);
+        std::vector<piece_source> sources;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (il < 0 || (size_t) il >= layers_.size() || !layers_[il].registered || layers_[il].down.base != down->data) {
+                return;
+            }
+            experts.erase(std::remove_if(experts.begin(), experts.end(), [&](int e) { return tracker_.is_hot(il, e); }),
+                    experts.end());
+            sources = layer_sources(layers_[il]);
+        }
+        ask(sources, experts, MAX_REQUEST_PIECES, ASK_ROUTER);
+    }
+
 private:
     struct job {
         int il;
-        int e;
+        std::vector<int> e; // one expert, or with AIDEV_EXPERT_PREFETCH_LIST all of the layer's
+        ask_source from;
     };
+
+    // The context whose graph this thread is building, only used with AIDEV_RAM_TIER_IDS.
+    static const void * & build_ctx() {
+        static thread_local const void * ctx = nullptr;
+        return ctx;
+    }
+
+    static std::vector<piece_source> layer_sources(const layer_experts & l) {
+        std::vector<piece_source> out;
+        for (const expert_range & r : { l.gate_up, l.gate, l.up, l.down }) {
+            out.push_back({ (uintptr_t) r.base, r.stride, r.n });
+        }
+        return out;
+    }
+
+    // One layer's request, in calls of at most max_pieces pieces. True if the system took all of them.
+    static bool ask(const std::vector<piece_source> & sources, const std::vector<int> & experts, size_t max_pieces, ask_source from) {
+        const std::vector<piece_request> calls = group_requests(sources, experts, os_page_size(), max_pieces);
+        if (calls.empty()) {
+            return false;
+        }
+        ++g_stats.requests[from];
+        bool ok = true;
+        for (const piece_request & c : calls) {
+            llama_memory_ranges ranges;
+            ranges.reserve(c.size());
+            for (const piece_range & p : c) {
+                ranges.push_back({ (const void *) p.addr, p.size });
+            }
+            ok = prefetch_ranges(ranges, /*counted=*/true) && ok;
+        }
+        return ok;
+    }
 
     ram_tier() = default;
     ~ram_tier() {
@@ -789,9 +959,18 @@ private:
 
     static expert_range tensor_range(ggml_tensor * t) {
         expert_range r;
+#if !defined(_WIN32)
+        // v1.2.4: release_range()'s MADV_DONTNEED keeps the bytes of a file mapping, but zeroes allocated memory.
+        // Weights are in a plain CPU buffer when --mtp-override moved them out of the mapping (see
+        // llama_model::move_out_of_mappings()): leave those alone, a null range is skipped everywhere.
+        if (t && t->buffer && ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cpu_buffer_type()) {
+            return r;
+        }
+#endif
         if (t) {
             r.base   = t->data;
             r.stride = (size_t) t->nb[2];
+            r.n      = t->ne[2];
         }
         return r;
     }
@@ -939,7 +1118,7 @@ private:
     // why EL_ROUTER is not fed here yet). Runs at graph-BUILD time, before the expert matmuls
     // for any layer are even built, so the background reads below overlap the rest of graph
     // build plus the compute of earlier layers.
-    void plan_and_prefetch(int il) {
+    void plan_and_prefetch(int il, ask_source from) {
         int out[EL_CAND];
         int n = 0;
         {
@@ -950,17 +1129,21 @@ private:
             n = tracker_.plan_prefetch(il, out, EL_CAND);
         }
         if (n > 0) {
-            enqueue_prefetch(il, out, n);
+            enqueue_prefetch(il, out, n, from);
         }
     }
 
-    void enqueue_prefetch(int il, const int * eids, int n) {
+    void enqueue_prefetch(int il, const int * eids, int n, ask_source from) {
         std::lock_guard<std::mutex> lk(pool_mu_);
         if (pool_.empty() || stop_pool_) {
             return;
         }
-        for (int i = 0; i < n; ++i) {
-            queue_.push({ il, eids[i] });
+        if (get_env_config().list) {
+            queue_.push({ il, std::vector<int>(eids, eids + n), from });
+        } else {
+            for (int i = 0; i < n; ++i) {
+                queue_.push({ il, { eids[i] }, from });
+            }
         }
         pool_cv_.notify_one();
     }
@@ -979,7 +1162,7 @@ private:
 
     void worker_loop() {
         for (;;) {
-            job j{ -1, -1 };
+            job j{ -1, {}, ASK_BUILD };
             {
                 std::unique_lock<std::mutex> lk(pool_mu_);
                 pool_cv_.wait(lk, [this] { return stop_pool_ || !queue_.empty(); });
@@ -989,9 +1172,28 @@ private:
                 if (queue_.empty()) {
                     continue;
                 }
-                j = queue_.front();
+                j = std::move(queue_.front());
                 queue_.pop();
             }
+            if (get_env_config().keep_ids) {
+                std::vector<piece_source> sources;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (j.il < 0 || (size_t) j.il >= layers_.size()) {
+                        continue;
+                    }
+                    sources = layer_sources(layers_[j.il]);
+                }
+                // an expert whose request was refused is not in RAM, so it is not marked
+                if (ask(sources, j.e, get_env_config().list ? MAX_REQUEST_PIECES : 1, j.from)) {
+                    for (int e : j.e) {
+                        on_prefetch_done(j.il, e);
+                    }
+                }
+                continue;
+            }
+            const int e = j.e[0];
+            ++g_stats.requests[j.from];
             expert_range up, gate, down, gate_up;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -1001,11 +1203,11 @@ private:
                 const layer_experts & l = layers_[j.il];
                 up = l.up; gate = l.gate; down = l.down; gate_up = l.gate_up;
             }
-            prefetch_range(expert_ptr(up, j.e), up.stride);
-            prefetch_range(expert_ptr(gate, j.e), gate.stride);
-            prefetch_range(expert_ptr(down, j.e), down.stride);
-            prefetch_range(expert_ptr(gate_up, j.e), gate_up.stride);
-            on_prefetch_done(j.il, j.e);
+            prefetch_range(expert_ptr(up, e), up.stride);
+            prefetch_range(expert_ptr(gate, e), gate.stride);
+            prefetch_range(expert_ptr(down, e), down.stride);
+            prefetch_range(expert_ptr(gate_up, e), gate_up.stride);
+            on_prefetch_done(j.il, e);
         }
     }
 
@@ -1015,6 +1217,7 @@ private:
     std::vector<layer_experts> layers_;
     residency_tracker tracker_;
     std::vector<captured_layer> captured_;
+    std::unordered_map<const void *, std::vector<captured_layer>> ctx_captured_; // instead of captured_ with AIDEV_RAM_TIER_IDS
 
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
@@ -1022,6 +1225,30 @@ private:
     std::queue<job> queue_;
     bool stop_pool_ = true;
 };
+
+// The graph node of AIDEV_EXPERT_PREFETCH_LIST: src[0] = the layer's router ids, src[1] = its down_exps,
+// userdata = the layer. Reads the ids, writes nothing that is used.
+void request_routed_op(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
+    if (ith == 0) {
+        *(int32_t *) dst->data = 0;
+        ram_tier::instance().request_routed((int) (intptr_t) userdata, dst->src[0], dst->src[1]);
+    }
+}
+
+ggml_tensor * add_id_nodes(ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * selected_experts, ggml_tensor * down_exps,
+        bool list) {
+    ggml_tensor * ids = ggml_cont(ctx, selected_experts);
+    ggml_format_name(ids, "ffn_moe_topk_kept-%d", il);
+    ggml_set_output(ids); // the allocator never gives this memory to a later node
+    ggml_build_forward_expand(gf, ids);
+    if (list && down_exps && down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
+        ggml_tensor * args[] = { ids, down_exps };
+        ggml_tensor * req = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 2, request_routed_op, 1, (void *) (intptr_t) il);
+        ggml_format_name(req, "ffn_moe_read_ahead-%d", il);
+        ggml_build_forward_expand(gf, req);
+    }
+    return ids;
+}
 
 } // namespace
 
@@ -1035,6 +1262,18 @@ bool prefetch_enabled() {
 
 bool force_mmap() {
     return enabled();
+}
+
+int extra_nodes_per_layer() {
+    return (get_env_config().keep_ids ? 1 : 0) + (get_env_config().list ? 1 : 0);
+}
+
+ggml_tensor * keep_ids(ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * selected_experts, ggml_tensor * down_exps,
+        bool experts_on_cpu) {
+    if (!get_env_config().keep_ids) {
+        return selected_experts;
+    }
+    return add_id_nodes(ctx, gf, il, selected_experts, down_exps, get_env_config().list && experts_on_cpu);
 }
 
 void begin_model_floor() {
@@ -1295,18 +1534,32 @@ void note_layer_build(int il, ggml_tensor * selected_experts, int n_expert_used)
     ram_tier::instance().note_layer_build(il, selected_experts, n_expert_used);
 }
 
-void begin_build() {
+void begin_build(const void * ctx) {
     if (!enabled()) {
         return;
     }
-    ram_tier::instance().begin_build();
+    ram_tier::instance().begin_build(ctx);
 }
 
-void harvest() {
+void end_build() {
+    if (!get_env_config().keep_ids) {
+        return;
+    }
+    ram_tier::instance().end_build();
+}
+
+void note_reuse(const void * ctx) {
+    if (!get_env_config().stats) {
+        return;
+    }
+    ram_tier::instance().note_reuse(ctx);
+}
+
+void harvest(const void * ctx) {
     if (!enabled()) {
         return;
     }
-    ram_tier::instance().harvest();
+    ram_tier::instance().harvest(ctx);
 }
 
 void ensure_resident(const void * ptr, size_t len) {
@@ -1346,7 +1599,18 @@ void prefetch_done_for_testing(int il, int e) {
 }
 
 void harvest_for_testing() {
-    ram_tier::instance().harvest();
+    ram_tier::instance().harvest(nullptr);
+}
+
+ggml_tensor * keep_ids_for_testing(ggml_context * ctx, ggml_cgraph * gf, int il, ggml_tensor * selected_experts,
+                                   ggml_tensor * down_exps) {
+    return add_id_nodes(ctx, gf, il, selected_experts, down_exps, /*list=*/true);
+}
+
+void read_ahead_counts_for_testing(uint64_t * requests, uint64_t * calls, uint64_t * refused) {
+    *requests = g_stats.requests[ASK_ROUTER];
+    *calls    = g_stats.calls;
+    *refused  = g_stats.refused;
 }
 
 } // namespace aidev_ramtier

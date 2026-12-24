@@ -1462,6 +1462,26 @@ static void ggml_compute_forward_mul_mat_one_chunk_rk(
 }
 #endif
 
+void ggml_cpu_dot_rows(const struct ggml_compute_params * params, const struct ggml_tensor * w, int64_t r0, int64_t r1, const void * const * y, float * const * s, int nc) {
+    const char * w0 = (const char *) w->data + r0*w->nb[1];
+#if defined(GGML_CPU_AIDEV_RANGEKERN)
+    ggml_rangekern_t const rk = ggml_aidev_rangekern_get(params, w->type);
+    if (rk) {
+        for (int c = 0; c < nc; c += GGML_CPU_AIDEV_RANGEKERN_MAX_NC) {
+            rk((int) w->ne[0], w0, w->nb[1], (int) (r1 - r0), y + c, s + c, MIN(nc - c, GGML_CPU_AIDEV_RANGEKERN_MAX_NC));
+        }
+        return;
+    }
+#endif
+    GGML_UNUSED(params);
+    ggml_vec_dot_t const vec_dot = type_traits_cpu[w->type].vec_dot;
+    for (int c = 0; c < nc; ++c) {
+        for (int64_t r = r0; r < r1; ++r) {
+            vec_dot((int) w->ne[0], &s[c][r - r0], 0, w0 + (r - r0)*w->nb[1], 0, y[c], 0, 1);
+        }
+    }
+}
+
 // converts n BF16 values (whole blocks of vec_dot_type) to vec_dot_type: widened directly to F32, otherwise via F32 in chunks
 static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64_t n, enum ggml_type vec_dot_type) {
     if (vec_dot_type == GGML_TYPE_F32) {
@@ -4180,6 +4200,10 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_TOP_K:
                     {
                         cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
+                    } break;
+                case GGML_OP_CUSTOM:
+                    {
+                        cur += ggml_cpu_internal_op_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT:
                     {

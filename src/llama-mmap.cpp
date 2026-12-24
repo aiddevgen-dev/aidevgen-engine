@@ -1156,10 +1156,10 @@ size_t llama_process_working_set_cap_bytes() {
 #endif
 }
 
-void llama_prefetch(llama_memory_ranges mr) {
+int llama_prefetch(llama_memory_ranges mr, bool counted) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
-        return;
+        return 0;
     }
 
 #if defined(_WIN32)
@@ -1181,7 +1181,11 @@ void llama_prefetch(llama_memory_ranges mr) {
     // mode is still discoverable. When there is no such cap (the normal, uncapped case this engine
     // mostly runs in), llama_process_working_set_cap_bytes() returns 0 and this is a no-op: every
     // call behaves exactly as before this fix.
-    const size_t ws_cap = llama_process_working_set_cap_bytes();
+    //
+    // v1.2.4: a stand-alone test (a mapped file, a hard 64 MB cap, the process at that cap) had 0 of 625 calls refused, so the
+    // cap is not the cause. The refused calls had addresses made from expert ids that were no longer valid (see
+    // aidev_ramtier::keep_ids()). Callers that count their refusals are therefore not stopped here.
+    const size_t ws_cap = counted ? 0 : llama_process_working_set_cap_bytes();
     if (ws_cap != 0) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
@@ -1191,13 +1195,13 @@ void llama_prefetch(llama_memory_ranges mr) {
                     "occurrences of this message are suppressed)\n",
                     (double) ws_cap / (1024.0 * 1024.0));
         }
-        return;
+        return -1;
     }
 
     using prefetch_virtual_memory_t = BOOL (WINAPI *)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
     static const auto pPrefetchVirtualMemory = (prefetch_virtual_memory_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
     if (!pPrefetchVirtualMemory) {
-        return;
+        return -1;
     }
 
     static const long page_size = [] {
@@ -1209,7 +1213,7 @@ void llama_prefetch(llama_memory_ranges mr) {
     static const long page_size = sysconf(_SC_PAGESIZE);
 #endif
     if (page_size <= 0) {
-        return;
+        return -1;
     }
 
     const size_t page = (size_t) page_size;
@@ -1247,19 +1251,29 @@ void llama_prefetch(llama_memory_ranges mr) {
         entries.push_back({ const_cast<PVOID>(range.addr), (SIZE_T) range.size });
     }
     if (!entries.empty() && !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-        LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
-                llama_format_win_err(GetLastError()).c_str());
+        const DWORD err = GetLastError();
+        if (!counted) {
+            LLAMA_LOG_WARN("llama_prefetch: PrefetchVirtualMemory failed: %s\n",
+                    llama_format_win_err(err).c_str());
+        }
+        return (int) err;
     }
 #else
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+            const int err = errno;
+            if (!counted) {
+                LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(err));
+            }
+            return err;
         }
     }
 #endif
+    return 0;
 #else
     GGML_UNUSED(mr);
+    GGML_UNUSED(counted);
+    return -1;
 #endif
 }

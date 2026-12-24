@@ -21,9 +21,12 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-head-screen.h"
 
 #include <algorithm>
 #include <cassert>
+#include <thread>
+#include <atomic>
 #include <cctype>
 #include <cfloat>
 #include <cinttypes>
@@ -3252,11 +3255,195 @@ ggml_tensor * llama_model::get_tensor_mut(const char * name) {
     return const_cast<ggml_tensor *>(get_tensor(name));
 }
 
+int32_t llama_model::move_out_of_mappings(const std::vector<ggml_tensor *> & tensors) {
+    std::vector<ggml_tensor *> mapped;
+    for (ggml_tensor * t : tensors) {
+        // the data of a device tensor is not a host address
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+            continue;
+        }
+        // the loader makes no views (see llama_model_loader::create_tensor), a view would keep the address of its source
+        GGML_ASSERT(t->view_src == nullptr);
+        for (const auto & mapping : pimpl->mappings) {
+            const uint8_t * addr = (const uint8_t *) mapping->addr();
+            const uint8_t * data = (const uint8_t *) t->data;
+            if (data >= addr && data < addr + mapping->size()) {
+                mapped.push_back(t);
+                break;
+            }
+        }
+    }
+    if (mapped.empty()) {
+        return 0;
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ mapped.size()*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    if (!ctx) {
+        return -1;
+    }
+    std::vector<ggml_tensor *> moved;
+    for (const ggml_tensor * t : mapped) {
+        moved.push_back(ggml_dup_tensor(ctx.get(), t));
+        ggml_set_name(moved.back(), t->name);
+        GGML_ASSERT(ggml_nbytes(moved.back()) == ggml_nbytes(t));
+    }
+
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()) };
+    if (!buf) {
+        return -1;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK) {
+        // as in load_tensors(): with mlock, all weights in host memory are locked
+        pimpl->mlock_bufs.emplace_back(new llama_mlock);
+        pimpl->mlock_bufs.back()->init   (ggml_backend_buffer_get_base(buf.get()));
+        pimpl->mlock_bufs.back()->grow_to(ggml_backend_buffer_get_size(buf.get()));
+    }
+
+    LLAMA_LOG_INFO("%s: moved %zu tensor(s) from the mapped model file to a %.2f MiB CPU buffer\n", __func__,
+            mapped.size(), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+
+    // last, when nothing can fail any more. the graphs and the per-tensor tables refer to the ggml_tensor, so only
+    // its address changes
+    for (size_t i = 0; i < mapped.size(); ++i) {
+        mapped[i]->buffer = moved[i]->buffer;
+        mapped[i]->data   = moved[i]->data;
+    }
+
+    return (int32_t) mapped.size();
+}
+
+// fills the 1-bit copy of the head w, the result does not depend on the number of threads
+static void llama_output_screen_fill(ggml_tensor * scr, const ggml_tensor * w) {
+    const int64_t n        = w->ne[0];
+    const int64_t n_rows   = w->ne[1];
+    const int64_t br       = ggml_head_screen::block_rows;
+    const int64_t n_blocks = ggml_head_screen::n_blocks(n_rows);
+
+    const ggml_to_float_t to_float = ggml_get_type_traits(w->type)->to_float;
+    auto read = [&](float * x, int64_t r0, int64_t nr) {
+        for (int64_t r = 0; r < nr; ++r) {
+            const char * row = (const char *) w->data + (r0 + r)*w->nb[1];
+            if (w->type == GGML_TYPE_F32) {
+                memcpy(x + r*n, row, n*sizeof(float));
+            } else {
+                to_float(row, x + r*n, n);
+            }
+        }
+    };
+
+    const int n_threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+    auto parallel = [&](int64_t n_parts, const std::function<void(int64_t)> & fn) {
+        std::atomic<int64_t> next { 0 };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < n_threads; ++t) {
+            threads.emplace_back([&]() {
+                for (int64_t i = next++; i < n_parts; i = next++) {
+                    fn(i);
+                }
+            });
+        }
+        for (auto & t : threads) {
+            t.join();
+        }
+    };
+
+    float   * mean   = (float *) scr->data;
+    uint8_t * signs  = (uint8_t *) scr->data + scr->nb[1];
+    uint8_t * blocks = signs + scr->nb[1];
+    memset(scr->data, 0, 2*scr->nb[1]);
+    ggml_head_screen::make_signs(signs, n);
+
+    constexpr int64_t n_parts = 64;
+    std::vector<std::vector<double>> sums(n_parts, std::vector<double>(n, 0.0));
+    parallel(n_parts, [&](int64_t p) {
+        std::vector<float> x(br*n);
+        const int64_t r1 = (p + 1)*n_rows/n_parts;
+        for (int64_t r = p*n_rows/n_parts; r < r1; r += br) {
+            const int64_t nr = std::min(br, r1 - r);
+            read(x.data(), r, nr);
+            for (int64_t i = 0; i < nr*n; ++i) {
+                sums[p][i % n] += x[i];
+            }
+        }
+    });
+    for (int64_t i = 0; i < n; ++i) {
+        double sum = 0.0;
+        for (const auto & s : sums) {
+            sum += s[i];
+        }
+        mean[i] = (float) (sum/n_rows);
+    }
+
+    parallel(n_blocks, [&](int64_t b) {
+        std::vector<float> x(br*n);
+        const int64_t nr = std::min(br, n_rows - b*br);
+        read(x.data(), b*br, nr);
+        ggml_head_screen::encode_block(blocks + b*scr->nb[1], x.data(), n, nr, mean, signs);
+    });
+}
+
+int32_t llama_model::build_output_screen() {
+    const int64_t t_start_us = ggml_time_us();
+
+    size_t size = 0;
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor *  w   = i == 0 ? output : output_dft;
+              ggml_tensor *& scr = i == 0 ? output_scr : output_dft_scr;
+        if (w == nullptr || scr != nullptr) {
+            continue;
+        }
+        const bool readable = w->type == GGML_TYPE_F32 || ggml_get_type_traits(w->type)->to_float != nullptr;
+        if (w->buffer == nullptr || params.no_alloc || !ggml_backend_buffer_is_host(w->buffer) || !readable ||
+                ggml_n_dims(w) != 2 || !ggml_is_contiguous(w) || !ggml_head_screen::supports(w->ne[0])) {
+            LLAMA_LOG_WARN("%s: no 1-bit copy for %s\n", __func__, w->name);
+            return -1;
+        }
+
+        ggml_init_params ip = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, ggml_head_screen::block_size(w->ne[0]), 2 + ggml_head_screen::n_blocks(w->ne[1]));
+        ggml_set_name(cur, i == 0 ? "output.screen" : "output_dft.screen");
+
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()) };
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: unable to allocate the 1-bit copy of %s\n", __func__, w->name);
+            return -1;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        llama_output_screen_fill(cur, w);
+        size += ggml_nbytes(cur);
+
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(std::move(buf));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+        scr = cur;
+    }
+    if (size > 0) {
+        LLAMA_LOG_INFO("%s: 1-bit copy of the output head: %.1f MiB, made in %.2f s\n", __func__, size/1024.0/1024.0, (ggml_time_us() - t_start_us)*1e-6);
+    }
+    return 0;
+}
+
 int32_t llama_model::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
     if (ids == nullptr || n_ids <= 0) {
         // the rows stay allocated until the model is freed
         output_dft     = nullptr;
         output_dft_ids = nullptr;
+        output_dft_scr = nullptr;
         draft_vocab.clear();
         return 0;
     }
@@ -3388,6 +3575,7 @@ int32_t llama_model::set_draft_vocab(const llama_token * ids, int32_t n_ids) {
 
     output_dft     = w;
     output_dft_ids = idx;
+    output_dft_scr = nullptr;
     draft_vocab    = std::move(sel);
 
     LLAMA_LOG_INFO("%s: MTP draft head restricted to %" PRId64 " of %" PRId64 " tokens: %.2f MiB of %s rows in %s (full head %.2f MiB)\n",
@@ -4333,6 +4521,15 @@ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
 int32_t llama_model_set_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n_ids) {
     try {
         return model->set_draft_vocab(ids, n_ids);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -1;
+    }
+}
+
+int32_t llama_model_build_output_screen(struct llama_model * model) {
+    try {
+        return model->build_output_screen();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
         return -1;

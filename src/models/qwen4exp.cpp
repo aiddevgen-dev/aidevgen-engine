@@ -749,11 +749,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     model.output_dft->ne[1]);
         }
         cur = build_output_draft(cur);
+    } else if (build_output_top(model.output, nullptr, cur)) {
+        cur = nullptr;
     } else {
         cur = build_lora_mm(model.output, cur);
     }
-    cb(cur, "result_output", -1);
+    if (cur != nullptr) {
+        cb(cur, "result_output", -1);
+    }
     res->t_logits = cur;
+}
+
+// the parts that save CPU work are of no use for a layer on a GPU
+static bool aidev_layer_on_cpu(const llama_model & model, int il) {
+    ggml_backend_dev_t dev = model.dev_layer(il);
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+// AIDEV_DRAFT_STORE_ONLY=1: a draft pass without outputs only fills the caches of the MTP block, so its graph ends after the cache writes
+static bool aidev_draft_store_only() {
+    static const bool v = [] { const char * e = getenv("AIDEV_DRAFT_STORE_ONLY"); return e && atoi(e) != 0; }();
+    return v;
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -805,8 +821,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
+    // h_nextn and the embeddings are only read for tokens with an output
+    const bool store_only = aidev_draft_store_only() && aidev_layer_on_cpu(model, il) && n_outputs == 0 && !cparams.embeddings &&
+        (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+        inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -824,7 +845,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, store_only);
+    if (store_only) {
+        static std::atomic<bool> said { false };
+        if (!said.exchange(true)) {
+            LLAMA_LOG_WARN("aidev: draft passes without outputs only store keys and values (AIDEV_DRAFT_STORE_ONLY)\n");
+        }
+        return;
+    }
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -848,7 +876,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     // the full head, or only the rows of the draft vocabulary (llama_model_set_draft_vocab)
     cur = build_output_draft(cur);
-    cb(cur, "result_output", -1);
+    if (cur != nullptr) {
+        cb(cur, "result_output", -1);
+    }
     res->t_logits = cur;
 }
 
@@ -1074,7 +1104,18 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+
+    // the selection of every visible block, shared by the QSA layers, see aidev_qsa_share_all
+    ggml_tensor * sel_all      = nullptr;
+    ggml_tensor * sel_rows_all = nullptr;
 };
+
+// AIDEV_QSA_SHARE_ALL=1: while every block fits in the top blocks, the scores cannot change the selection
+// the QSA layers then share one selection made from the visibility mask
+static bool aidev_qsa_share_all() {
+    static const bool v = [] { const char * e = getenv("AIDEV_QSA_SHARE_ALL"); return e && atoi(e) != 0; }();
+    return v;
+}
 
 // aidevgenengine (piece qsahoist): read once and cached. 0/unset (default) =
 // today's code path, byte-for-byte unchanged (build_qsa_sel calls ggml_fill() fresh every QSA layer
@@ -1246,7 +1287,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         ggml_tensor **                          sel_rows,
-        int                                     il) {
+        int                                     il,
+        bool                                    store_only) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1312,6 +1354,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (store_only) {
+        return nullptr;
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1367,23 +1412,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
     const int64_t n_pool  = pooled->ne[2];
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
-    q = build_rope(q, inp_pos, il);
-    cb(q, "indexer_q", il);
+    const bool share_all = aidev_qsa_share_all() && aidev_layer_on_cpu(model, il) && n_top_pool == n_pool && (inp_kpool->n_group > 0 || cparams.fused_top_k_mask);
+    if (share_all && inp_kpool->sel_all != nullptr) {
+        if (sel_rows != nullptr) {
+            *sel_rows = inp_kpool->sel_rows_all;
+        }
+        return inp_kpool->sel_all;
+    }
 
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    // aidevgenengine (AIDEV_QSAHOIST): reuse the once-per-ubatch constant build_inp_kpool() built
-    // (same shape/value) when hoisted; nullptr (flag off) falls back to the original per-layer fill
-    ggml_tensor * weights = inp_kpool->idx_weights ? inp_kpool->idx_weights
-        : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = nullptr; // [n_pool, n_tokens]
+    if (share_all) {
+        score = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
+    } else {
+        ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+        q = build_rope(q, inp_pos, il);
+        cb(q, "indexer_q", il);
+
+        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+        // which is the lightning indexer with every head weight set to that scale
+        // aidevgenengine (AIDEV_QSAHOIST): reuse the once-per-ubatch constant build_inp_kpool() built
+        // (same shape/value) when hoisted; nullptr (flag off) falls back to the original per-layer fill
+        ggml_tensor * weights = inp_kpool->idx_weights ? inp_kpool->idx_weights
+            : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
+    }
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
@@ -1411,6 +1469,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
 
+        if (share_all) {
+            inp_kpool->sel_all      = sel;
+            inp_kpool->sel_rows_all = *sel_rows;
+        }
         return sel;
     }
 
@@ -1425,6 +1487,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
+        if (share_all) {
+            inp_kpool->sel_all = sel;
+        }
         return sel;
     }
 
@@ -1573,7 +1638,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        bool                      store_only) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1583,7 +1649,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = nullptr;
     if (qsa) {
-        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il, store_only) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
     }
 
     // Each query head packs the query and gate together.
@@ -1623,6 +1689,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
+
+    if (store_only) {
+        // the same writes as build_attn_qsa, without the attention that reads them
+        GGML_ASSERT(qsa && inp != nullptr && mctx_hyb != nullptr);
+        if (inp->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+        }
+        if (inp->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+        }
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 

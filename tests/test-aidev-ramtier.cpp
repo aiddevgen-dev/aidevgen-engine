@@ -9,14 +9,21 @@
 
 #include "../src/aidev-ramtier-ledger.h"
 #include "../src/aidev-ramtier-policy.h"
+#include "../src/aidev-ramtier-request.h"
 #include "../src/aidev-ramtier-residency.h"
 #include "../src/aidev-ramtier.h"
+#include "../src/llama-mmap.h"
 
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -870,6 +877,201 @@ static void test_harvest_locks_prefetched_experts(testing & t) {
     aidev_ramtier::set_lock_ops_for_testing(aidev_ramtier::lock_ops{});
 }
 
+// --- v1.2.4, SSD side: read-ahead requests -----------------------------------------------------
+
+static void test_distinct_experts_drops_bad_ids(testing & t) {
+    // 0x3f800000 is the float 1.0, what a later node of the graph may have written over an id
+    const int32_t ids[] = { 7, 3, 7, -1, 256, 0x3f800000, 0, 3 };
+    const std::vector<int> got = aidev_ramtier::distinct_experts(ids, 8, 256);
+    t.assert_true("different valid ids, ascending", got == std::vector<int>({ 0, 3, 7 }));
+    t.assert_true("no ids, no experts", aidev_ramtier::distinct_experts(ids, 0, 256).empty());
+}
+
+static void test_requests_hold_at_most_24_pieces(testing & t) {
+    const size_t page = 4096, stride = 430080;
+    const std::vector<aidev_ramtier::piece_source> three = {
+        { 0x10000000, stride, 256 }, {}, { 0x20000000, stride, 256 }, { 0x30000000, stride, 256 } }; // {} = a tensor this layout does not have
+    auto first_n = [](int n) { std::vector<int> e; for (int i = 0; i < n; ++i) { e.push_back(i * 3); } return e; };
+
+    t.assert_true("nothing missing, no request", aidev_ramtier::group_requests(three, {}, page).empty());
+
+    const auto one = aidev_ramtier::group_requests(three, first_n(8), page);
+    t.assert_equal("8 experts in 3 tensors are 1 request", (size_t) 1, one.size());
+    t.assert_equal("... of 24 pieces", (size_t) 24, one[0].size());
+
+    const auto two = aidev_ramtier::group_requests(three, first_n(9), page);
+    t.assert_equal("the 9th expert starts a second request", (size_t) 2, two.size());
+    t.assert_equal("... with its 3 pieces", (size_t) 3, two[1].size());
+
+    size_t pieces = 0, biggest = 0;
+    for (const auto & r : aidev_ramtier::group_requests(three, first_n(85), page)) {
+        pieces += r.size();
+        biggest = std::max(biggest, r.size());
+    }
+    t.assert_equal("85 experts: every piece is asked for once", (size_t) 85 * 3, pieces);
+    t.assert_equal("... never more than 24 in one request", (size_t) 24, biggest);
+
+    t.assert_true("an expert the tensors do not have gives no request",
+                  aidev_ramtier::group_requests(three, { -1, 256, 0x3f800000 }, page).empty());
+}
+
+static void test_request_ranges_aligned_and_inside_mapping(testing & t) {
+    const size_t page = 4096, stride = 5000; // neither the tensor nor its experts start on a page
+    const uintptr_t map = 0x7f0000000000ull;
+    const size_t map_size = 13 * 4096 + 100; // the file ends inside its last page
+    const int64_t n = 8;
+    const uintptr_t base = map + map_size - (size_t) n * stride; // the tensor is the last thing in the file
+    const uintptr_t map_end = map + (map_size + page - 1) / page * page;
+
+    bool aligned = true, inside = true, covers = true;
+    int e = 0;
+    for (const auto & r : aidev_ramtier::group_requests({ { base, stride, n } }, { 0, 1, 2, 3, 4, 5, 6, 7 }, page)) {
+        for (const auto & p : r) {
+            aligned = aligned && p.addr % page == 0 && p.size % page == 0 && p.size > 0;
+            inside  = inside && p.addr >= map && p.addr + p.size <= map_end;
+            covers  = covers && p.addr <= base + (size_t) e * stride && p.addr + p.size >= base + (size_t) (e + 1) * stride;
+            ++e;
+        }
+    }
+    t.assert_equal("one range per expert", (int) n, e);
+    t.assert_true("ranges start and end on a page", aligned);
+    t.assert_true("ranges stay inside the mapping", inside);
+    t.assert_true("ranges cover the whole expert", covers);
+}
+
+// The cause of the refused read-ahead calls, and its repair, on a real graph over a real file mapping: the ids
+// tensor of a layer is given to later nodes, the copy keep_ids() makes is not, and the request for the layer's
+// missing experts goes to the system without a refusal and without changing a result.
+static void test_kept_ids_survive_the_graph(testing & t) {
+    const int64_t n_expert = 64, n_used = 8, n_tok = 2, n_embd = 32, n_ff = 32;
+    const size_t tensor_bytes = (size_t) (n_embd * n_ff * n_expert) * sizeof(float);
+
+    FILE * fp = std::tmpfile();
+    t.assert_true("temp file", fp != nullptr);
+    if (!fp) {
+        return;
+    }
+    std::vector<float> weights(tensor_bytes / sizeof(float) * 3);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = (float) (i % 251) * 0.01f - 1.0f;
+    }
+    fwrite(weights.data(), sizeof(float), weights.size(), fp);
+    fflush(fp);
+
+    ggml_backend_load_all();
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    t.assert_true("CPU backend", backend != nullptr);
+    if (!backend) {
+        fclose(fp);
+        return;
+    }
+    {
+        llama_file file(fp);
+        llama_mmap map(&file, /*prefetch=*/0);
+        ggml_backend_buffer_t wbuf = ggml_backend_cpu_buffer_from_ptr(map.addr(), map.size());
+
+        ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, /*no_alloc=*/true };
+        std::vector<float> result[2];
+        std::vector<int32_t> expect;
+        for (int with = 0; with < 2; ++with) { // without and with the two nodes
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * w[3];
+            for (int i = 0; i < 3; ++i) {
+                w[i] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_ff, n_expert);
+                ggml_backend_tensor_alloc(wbuf, w[i], (char *) map.addr() + (size_t) i * tensor_bytes);
+            }
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_tok);
+            ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tok);
+            ggml_set_input(logits);
+            ggml_set_input(x);
+            ggml_tensor * sel  = ggml_argsort_top_k(ctx, ggml_soft_max(ctx, logits), (int) n_used);
+            ggml_build_forward_expand(gf, sel);
+            ggml_tensor * kept = sel;
+            if (with) {
+                aidev_ramtier::register_layer_for_testing(0, n_expert, (int) n_used, 1, w[0], w[1], w[2], nullptr);
+                kept = aidev_ramtier::keep_ids_for_testing(ctx, gf, 0, sel, w[2]);
+            }
+            ggml_tensor * out = nullptr;
+            for (int i = 0; i < 3; ++i) {
+                ggml_tensor * y = ggml_mul_mat_id(ctx, w[i], x, sel);
+                out = out ? ggml_add(ctx, out, y) : y;
+            }
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+            // later nodes, all alive until the end: they get the memory of what is no longer needed
+            for (int i = 0; i < 12; ++i) {
+                ggml_tensor * late = ggml_scale(ctx, logits, 0.5f + (float) i);
+                ggml_set_output(late);
+                ggml_build_forward_expand(gf, late);
+            }
+
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            t.assert_true("graph allocates", ggml_gallocr_alloc_graph(galloc, gf));
+            std::vector<float> lv((size_t) (n_expert * n_tok)), xv((size_t) (n_embd * n_tok));
+            expect.clear();
+            for (int64_t tok = 0; tok < n_tok; ++tok) {
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    lv[(size_t) (tok * n_expert + e)] = (float) ((e * 37 + tok * 11) % n_expert); // a different value for each expert
+                }
+                for (int64_t r = 0; r < n_used; ++r) {
+                    for (int64_t e = 0; e < n_expert; ++e) {
+                        if (lv[(size_t) (tok * n_expert + e)] == (float) (n_expert - 1 - r)) {
+                            expect.push_back((int32_t) e);
+                        }
+                    }
+                }
+            }
+            for (size_t i = 0; i < xv.size(); ++i) {
+                xv[i] = (float) (i % 7) - 3.0f;
+            }
+            ggml_backend_tensor_set(logits, lv.data(), 0, ggml_nbytes(logits));
+            ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+
+            uint64_t req0, calls0, refused0, req1, calls1, refused1;
+            aidev_ramtier::read_ahead_counts_for_testing(&req0, &calls0, &refused0);
+            t.assert_true("graph runs", ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            aidev_ramtier::read_ahead_counts_for_testing(&req1, &calls1, &refused1);
+
+            std::vector<int32_t> raw;
+            for (int64_t tok = 0; tok < n_tok; ++tok) {
+                const int32_t * row = (const int32_t *) ((const char *) sel->data + (size_t) tok * sel->nb[1]);
+                raw.insert(raw.end(), row, row + n_used);
+            }
+            result[with].resize((size_t) ggml_nelements(out));
+            ggml_backend_tensor_get(out, result[with].data(), 0, ggml_nbytes(out));
+
+            if (!with) {
+                t.assert_true("without the copy, a later node has overwritten the ids", raw != expect);
+            } else {
+                const int32_t * k = (const int32_t *) kept->data;
+                t.assert_true("the kept copy still holds the router's ids", std::vector<int32_t>(k, k + n_used * n_tok) == expect);
+                const size_t n_distinct = aidev_ramtier::distinct_experts(expect.data(), expect.size(), n_expert).size();
+                t.assert_equal("one request for the layer", (uint64_t) 1, req1 - req0);
+                t.assert_equal("... in calls of at most 24 pieces", (uint64_t) ((n_distinct * 3 + 23) / 24), calls1 - calls0);
+                t.assert_equal("... none refused", (uint64_t) 0, refused1 - refused0);
+
+                for (int32_t e : expect) {
+                    aidev_ramtier::prefetch_done_for_testing(0, e); // all of them are in RAM now
+                }
+                ggml_backend_tensor_set(logits, lv.data(), 0, ggml_nbytes(logits));
+                ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+                ggml_backend_graph_compute(backend, gf);
+                aidev_ramtier::read_ahead_counts_for_testing(&req0, &calls0, &refused0);
+                t.assert_equal("nothing is asked for when all experts are in RAM", req1, req0);
+            }
+            ggml_gallocr_free(galloc);
+            ggml_free(ctx);
+        }
+        t.assert_true("same result with and without the nodes", result[0] == result[1]);
+        t.assert_true("the mapped bytes are those of the file", memcmp(map.addr(), weights.data(), 3 * tensor_bytes) == 0);
+        aidev_ramtier::release_model_for_testing(nullptr);
+        ggml_backend_buffer_free(wbuf);
+    }
+    ggml_backend_free(backend);
+    fclose(fp);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -916,6 +1118,11 @@ int main(int argc, char ** argv) {
     t.test("fit_probe_reset_keeps_floor_lock_growth", test_fit_probe_reset_keeps_floor_lock_growth);
     t.test("prefetched_experts_queue_for_lock", test_prefetched_experts_queue_for_lock);
     t.test("harvest_locks_prefetched_experts", test_harvest_locks_prefetched_experts);
+
+    t.test("distinct_experts_drops_bad_ids",      test_distinct_experts_drops_bad_ids);
+    t.test("requests_hold_at_most_24_pieces",     test_requests_hold_at_most_24_pieces);
+    t.test("request_ranges_aligned_and_inside_mapping", test_request_ranges_aligned_and_inside_mapping);
+    t.test("kept_ids_survive_the_graph",          test_kept_ids_survive_the_graph);
 
     return t.summary();
 }

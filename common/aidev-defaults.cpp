@@ -48,6 +48,17 @@ const char * const AIDEV_QWEN4EXP_BOOL_FLAGS[] = {
 constexpr size_t AIDEV_QWEN4EXP_BOOL_FLAGS_COUNT =
     sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS) / sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS[0]);
 
+// The CPU speed-up, only when the --dld-profile has it (params.dld_cpu_step): every profile but
+// exact. Off for exact and without --dld-profile, so that the reference runs the code it always ran.
+const char * const AIDEV_QWEN4EXP_CPU_STEP_FLAGS[] = {
+    "AIDEV_DRAFT_STORE_ONLY",
+    "AIDEV_SAMPLER_COPY_LAZY",
+    "AIDEV_PARTIAL_SORT",
+    "AIDEV_QSA_SHARE_ALL",
+    "AIDEV_HEAD_TOP",
+    "AIDEV_HEAD_SCREEN",
+};
+
 // Sets env var `name` to "1" unless the user already set it (to anything, including "0" --
 // explicit user intent always wins). Returns true if it actually set the var.
 bool set_env_if_unset(const char * name) {
@@ -112,6 +123,15 @@ void aidev_apply_qwen4exp_env_defaults(common_params & params, bool is_qwen4exp)
             ++n_set;
         } else {
             ++n_already_set;
+        }
+    }
+    if (params.dld_cpu_step) {
+        for (const char * name : AIDEV_QWEN4EXP_CPU_STEP_FLAGS) {
+            if (set_env_if_unset(name)) {
+                ++n_set;
+            } else {
+                ++n_already_set;
+            }
         }
     }
 

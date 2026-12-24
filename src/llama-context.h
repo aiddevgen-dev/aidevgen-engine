@@ -132,6 +132,9 @@ struct llama_context {
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
 
+    void set_output_top_k(uint32_t k);
+    float * get_logits_full_ith(int32_t i);
+
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
@@ -487,6 +490,18 @@ private:
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+
+    // the best scores of the outputs of the last decode, see set_output_top_k
+    struct {
+        uint32_t k_next = 0;             // asked for the next decodes
+        uint32_t k      = 0;             // 0: the last decode has the full scores
+        std::vector<float>       scores; // [k, n_outputs]
+        std::vector<llama_token> tokens; // [k, n_outputs]
+        std::vector<float>       buf;
+        std::vector<float>       inp;    // [n_embd, n_outputs] the input of the head w, empty for drafts
+        ggml_tensor *            w = nullptr;
+        std::vector<float>       full;   // all scores of one output, see get_logits_full_ith
+    } output_top;
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;

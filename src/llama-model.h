@@ -882,6 +882,10 @@ struct llama_model {
     struct ggml_tensor * output_dft_ids = nullptr; // I64 [n_dft], the token id of each row
     std::vector<llama_token> draft_vocab;          // the sorted ids of output_dft_ids, on the host
 
+    // the 1-bit copies of output and output_dft, see llama_model_build_output_screen
+    struct ggml_tensor * output_scr     = nullptr;
+    struct ggml_tensor * output_dft_scr = nullptr;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1089,8 +1093,15 @@ struct llama_model {
     // (e.g. aidev_apply_mtp_override), not a general-purpose mutable accessor
     struct ggml_tensor * get_tensor_mut(const char * name);
 
+    // a tensor whose data lies in a mapped model file cannot be written, the mapping is read-only: gives those of the
+    // tensors CPU memory of their own, which lives as long as the model, and leaves the others as they are. the old data
+    // is not copied: the caller has the new data at hand and writes it right away, so that nothing can fail in between.
+    // returns the number of moved tensors, -1 if the memory cannot be allocated (nothing is changed then)
+    int32_t move_out_of_mappings(const std::vector<ggml_tensor *> & tensors);
+
     // see llama_model_set_draft_vocab and llama_model_set_moe_experts_per_layer
     int32_t set_draft_vocab(const llama_token * ids, int32_t n_ids);
+    int32_t build_output_screen();
     int32_t set_moe_experts_per_layer(const char * spec);
 
     // the RoPE of a layer, used by both the model graph and the K-shift

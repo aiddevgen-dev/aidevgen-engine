@@ -628,6 +628,11 @@ extern "C" {
     // Returns 0 on success, a negative value on error (the model is left unchanged).
     LLAMA_API int32_t llama_model_set_draft_vocab(struct llama_model * model, const llama_token * ids, int32_t n_ids);
 
+    // Make a copy of the output head with 1 bit per weight, and one of the draft vocabulary when it is set.
+    // llama_set_output_top_k() then reads only the rows of the head that can have one of the best scores.
+    // Call it after llama_model_set_draft_vocab() and before the first decode. Returns 0 on success
+    LLAMA_API int32_t llama_model_build_output_screen(struct llama_model * model);
+
     // Override the number of routed experts per token of some layers, e.g. "33-39:6" or "0-3:6,40:4".
     // Layers that are not listed keep the GGUF value; the router weights of the kept experts are
     // renormalised as for the default top-k. Call before creating contexts. NULL or "" restores the GGUF values.
@@ -1244,6 +1249,18 @@ extern "C" {
     // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+
+    // Keep only the k best scores of each output of the next decodes (0 = all of them, the default)
+    // The scores then come from llama_get_sampled_logits_ith() and the tokens from llama_get_sampled_candidates_ith(), best first,
+    // and llama_get_logits_ith() has no full list. A decode for which this is not possible still gives the full list.
+    // The samplers must not need the other tokens, see common_sampler_n_top()
+    LLAMA_API void llama_set_output_top_k(struct llama_context * ctx, uint32_t k);
+
+    // All scores of the ith output of a decode that kept only the best ones, computed again from the input of the head
+    // For the case that none of the best tokens can be used, e.g. because a grammar rejects them
+    // Valid until the next call or decode. Returns NULL when the last decode has the full list, or on an error:
+    // llama_get_logits() then returns NULL too
+    LLAMA_API float * llama_get_logits_full_ith(struct llama_context * ctx, int32_t i);
 
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to

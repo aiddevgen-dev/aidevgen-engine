@@ -883,6 +883,18 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
         plan.model_files = get_split_files(all, primary);
     }
 
+    // aidevgen: not a sidecar kind, a tensor patch asked for by name. taken out of the list, so that whatever its name
+    // is, it is not found as a sidecar below: it cannot be loaded as a model
+    if (!opts.mtp_override_file.empty()) {
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (it->path == opts.mtp_override_file) {
+                plan.mtp_override = *it;
+                all.erase(it);
+                break;
+            }
+        }
+    }
+
     // a draft resolves at the tag, the mmproj pairs with the model
     for (const auto & s : sidecars) {
         if (!(opts.*s.opt)) {

@@ -16,6 +16,6 @@
 #define AIDEVGEN_VERSION_STR2(x) #x
 #define AIDEVGEN_VERSION_STR(x) AIDEVGEN_VERSION_STR2(x)
 // hotfix releases of the same number add a suffix here; set it back to "" for the next number
-#define AIDEVGEN_VERSION_SUFFIX "prod"
+#define AIDEVGEN_VERSION_SUFFIX ""
 #define AIDEVGEN_VERSION AIDEVGEN_VERSION_STR(AIDEVGEN_VERSION_RAW) AIDEVGEN_VERSION_SUFFIX
 #endif

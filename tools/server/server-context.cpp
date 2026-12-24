@@ -2143,6 +2143,15 @@ private:
             }
         }
 
+        // AIDEV_HEAD_SCREEN=1: with AIDEV_HEAD_TOP=1, a 1-bit copy of the head finds the rows that are read for the best scores
+        {
+            const char * e = getenv("AIDEV_HEAD_SCREEN");
+            const char * t = getenv("AIDEV_HEAD_TOP");
+            if (e && atoi(e) != 0 && t && atoi(t) != 0) {
+                llama_model_build_output_screen(model_tgt);
+            }
+        }
+
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
@@ -6097,6 +6106,25 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // AIDEV_HEAD_TOP=1: when every sampler works from the best scores, the head keeps no others
+        static const bool head_top = [] { const char * e = getenv("AIDEV_HEAD_TOP"); return e && atoi(e) != 0; }();
+        if (head_top && has_output) {
+            uint32_t n_keep = 0;
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                const uint32_t n = slot.smpl && slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION && !slot.task->params.sampling.backend_sampling
+                    ? common_sampler_n_top(slot.smpl.get()) : 0;
+                if (n == 0 || n > 256) {
+                    n_keep = 0;
+                    break;
+                }
+                n_keep = std::max(n_keep, n);
+            }
+            llama_set_output_top_k(ctx_tgt, n_keep);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -6368,7 +6396,14 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                // AIDEV_SAMPLER_COPY_LAZY=1: only a restored checkpoint reads the copy, so the other drafts do not make it
+                static const bool copy_lazy = [] { const char * e = getenv("AIDEV_SAMPLER_COPY_LAZY"); return e && atoi(e) != 0; }();
+                common_sampler_ptr smpl_save(use_ckpt_tgt || !copy_lazy ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -6394,11 +6429,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

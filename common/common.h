@@ -570,6 +570,8 @@ struct common_params {
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
     std::string mtp_override_path = ""; // companion GGUF whose block-N (MTP/nextn drafter-head) tensors overwrite the model's own after load // NOLINT
+    std::string mtp_override_hf   = ""; // the same, given as a file name in the -hf repository: becomes mtp_override_path once the file is in the cache // NOLINT
+    bool        mtp_override_optional = false; // mtp_override_path came from mtp_override_hf: when it cannot be applied, the start goes on without it
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
@@ -647,6 +649,7 @@ struct common_params {
     } moe_cache_fit_keep;
 
     std::string moe_experts_per_layer; // routed experts per token of some layers, e.g. "33-39:6" (empty: GGUF values)
+    bool        dld_cpu_step = false;  // CPU speed-up switches on by default (--dld-profile, all but exact)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

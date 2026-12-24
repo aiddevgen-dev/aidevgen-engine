@@ -1,0 +1,325 @@
+#pragma once
+
+// aidevgen v1.2.4: the one plan.
+//
+//   facts of the PC + model table + profile table + what the user fixed
+//       ->  one plan: every setup that can run here, best first, with where each part of the model goes, the
+//           engine settings, an expected speed and one of four answers.
+//
+// the launcher's screen, its options, --dothemath, --help and its messages are all views of this one result.
+//
+// pure C++17, standard library only: no llama/ggml/OS includes. the launcher links no engine library, so it
+// compiles these files directly (tools/aidevgen-launcher/CMakeLists.txt); the engine can use them later.
+//
+// the idea everything hangs on: the model file stays on the SSD and is never needed completely. each word
+// needs a small part of it (8 of 256 experts per layer with `exact`, fewer with the faster profiles), and
+// the speed depends on where that part is when it is needed: on the card, in RAM, or still on the SSD.
+// so memory size never decides WHETHER a model runs, only how fast. nothing in here refuses a model for
+// memory; the only refusal is a drive with no room for the file.
+//
+// who decides what:
+//   A. the user's choices change what you get: the model, the profile, where it runs (CPU, GPU, hybrid).
+//      what the user fixed stays fixed; what was left out is picked here.
+//   B. the engine's choices only change speed and memory, never a reply: placement, cache size, how many
+//      words are guessed ahead, threads, the lookup table on the SSD. they scale with the hardware.
+//
+// who writes what:
+//   aidev-plan-tables.cpp   the two tables (rows: aidev-models.inc, aidev-profiles.inc)
+//   aidev-plan-place.cpp    where the parts go (the ladder) and the four answers
+//   aidev-plan-rules.cpp    words per step, threads, recommended profile, expected speed, the list order
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace aidev_plan {
+
+constexpr uint64_t MiB = 1024ull * 1024;
+constexpr uint64_t GiB = 1024ull * 1024 * 1024;
+
+// the engine leaves its fast path above this many words in one step (src/llama-moe-cache.cpp, max_in_graph)
+constexpr int MAX_WORDS_PER_STEP = 8;
+// every layer has this many experts; a profile uses profile_row::experts of them for one word
+constexpr int EXPERTS_PER_LAYER = 256;
+// how much of ONE chat the model keeps in mind, in tokens (--context). 8192 is what every start had before the
+// option existed and the only length that was run by us; the model files allow MAX_CONTEXT (their
+// context_length). `k` in a size means 1024: 8k = 8192, 64k = 65536, 1m = 1048576
+constexpr int DEFAULT_CONTEXT = 8192;
+constexpr int MIN_CONTEXT     = 2048;
+constexpr int MAX_CONTEXT     = 1048576;
+
+//
+// facts of the PC (filled by the launcher's detection; nothing in the plan guesses a fact)
+//
+
+enum class drive_kind { unknown, ssd, hdd, removable };
+
+// the graphics card check is its own answer: "no card" and "could not check" are different facts
+enum class probe_state {
+    not_run,    // skipped on purpose (a CPU-only start was asked for)
+    ok,         // finished; cards holds what was found (possibly nothing usable)
+    failed,     // the check ended with an error (cards is empty); card_message says what to do if known
+    timed_out,  // the check hung and was stopped (cards is empty)
+};
+
+struct card_fact {
+    std::string backend;            // "CUDA" | "Vulkan"
+    std::string dev_name;           // the engine's "-dev" value, e.g. "CUDA0"
+    std::string description;        // e.g. "NVIDIA GeForce RTX 3060"
+    uint64_t    mem_total = 0;      // bytes
+    uint64_t    mem_free  = 0;      // bytes; 0 = unknown
+    std::string vendor;             // "nvidia" | "amd" | "intel" | "" (unknown)
+    int         nvidia_series = 0;  // 10, 16, 20, 30, 40, 50; 0 = not NVIDIA, or not recognised
+    bool        usable = true;      // false: this build cannot use the card (see why_not), it is only listed
+    std::string why_not;            // one plain sentence when usable is false
+};
+
+struct pc_facts {
+    uint64_t    ram_total = 0;         // bytes, as the system reports it
+    uint64_t    ram_free  = 0;         // bytes; 0 = unknown. shown and used for a warning, not for placement
+    int         cores     = 0;         // physical cores; 0 = unknown
+    int         logical   = 0;         // logical processors
+    int         perf_cores = 0;        // fast cores of a hybrid CPU; 0 = no split
+    std::string perf_core_mask;        // their mask for -Cb; "" = none
+
+    drive_kind  model_drive       = drive_kind::unknown; // the drive the models are saved on
+    double      drive_read_mib_s  = 0; // short read test; 0 = not measured
+    uint64_t    drive_free        = 0; // bytes; 0 = unknown
+    bool        downloads_known   = false;       // true when `downloaded` was really checked
+    std::vector<std::string> downloaded;         // ids of models whose file is already on the drive
+    // id and bytes already in the download folder (whole parts and partly downloaded ones) of a model that is
+    // not complete yet: the drive only needs room for the rest
+    std::vector<std::pair<std::string, uint64_t>> part_bytes;
+
+    probe_state            card_probe = probe_state::not_run;
+    std::string            card_message;         // e.g. "Update the graphics driver ..." ; "" = nothing to say
+    std::vector<card_fact> cards;                // every card found, integrated ones left out, best first
+
+    bool        windows = true;
+};
+
+//
+// the two tables
+//
+
+// one row per model. a sixth model = one new row in aidev-models.inc; every part of the program reads it.
+struct model_row {
+    std::string id;           // "mango": chosen with --model mango
+    std::string name;         // "Mango"
+    std::string hf_repo;      // "aidevgen/Mango-Qwen4-35B-A3B-GGUF"
+    std::string hf_file;      // first part of the model inside the repo (passed as --hf-file)
+    std::string helper_file;  // file in the same repo that makes guessing better (--mtp-override); "" = built in
+    uint64_t    file_bytes = 0;         // download size of all parts, decimal bytes
+    // part sizes in MiB, read from the file header by tools_publish/model_sizes.py (never typed by hand)
+    int         every_word_mib    = 0;  // used completely for every word
+    int         experts_mib       = 0;  // 40 layers x 256 experts
+    int         guess_experts_mib = 0;  // the guessing layer's experts
+    int         word_table_mib    = 0;  // single rows are read
+    int         lookup_table_mib  = 0;  // single rows are read; stays on the SSD with --lazy-mode on
+    std::string kind;         // "" | "1-bit" | "ternary" | "uncensored": one word for the screen
+    std::string kl_exact;     // quality with exact, as text ("0.099"): KL against the base model, lower = closer
+    std::string kl_balanced;  // quality with balanced
+    bool        auto_pick = true; // false: started only when asked for by name, never the automatic recommendation
+};
+
+// one row per DLD profile, same names and numbers as the engine's table (common/dld-profiles.cpp); a unit
+// test compares the two.
+struct profile_row {
+    std::string name;         // "exact", "exact_fast", "high", "balanced", "fast", "faster", "turbo", "turbo_plus"
+    int         experts  = 8; // experts per layer for one word
+    bool        cpu_step = false; // the CPU speed-up is on (off only for exact)
+    bool        offered  = true;  // false: works when typed, never shown or picked (extra_fast)
+    int         warn     = 0;     // 0 none, 1 small quality cost, 2 no passed quality check, 3 known broken
+    std::string shown_as;     // one line for the screen and the help
+};
+
+const std::vector<model_row> &   models();    // menu order
+const std::vector<profile_row> & profiles();  // quality order, exact first
+const model_row *   find_model(const std::string & id_or_name);  // case ignored; nullptr = unknown
+const profile_row * find_profile(const std::string & name);      // nullptr = unknown
+
+// MiB of experts that ONE word needs with this profile: experts_mib * experts / 256
+int experts_per_word_mib(const model_row & m, const profile_row & p);
+
+// RAM in GB as people know it: a PC that reports a little less than a size it is sold with reads as that size
+// (15.4 GiB = 16). every text a person sees uses this one rounding
+int ram_size_gb(uint64_t bytes);
+
+// the quality of a model in one plain word, from its kl_exact: "best" | "very good" | "good" | "lower".
+// a new model row gets its word by itself. the numbers are shown only in `aidevgen --help model`
+const char * quality_word(const model_row & m);
+
+// chat length (--context). context_text: 8192 -> "8k", 65536 -> "64k", 1048576 -> "1m", 10000 -> "10000".
+// parse_context: "64k", "64K", "1m", "65536" -> tokens; false when it is no size or outside
+// MIN_CONTEXT..MAX_CONTEXT. about_words: what a person can picture, 8192 -> 6100 (3 words for 4 tokens,
+// rounded to two digits).
+std::string context_text(int tokens);
+bool        parse_context(const std::string & text, int & tokens);
+int         about_words(int tokens);
+// MiB that ONE chat of this length takes where the model computes (the card for gpu and hybrid, RAM for cpu).
+// 220 MiB per 8192 tokens, measured once on the RTX 3060 and taken as growing in a straight line
+int         context_mib(int tokens);
+// that memory for `chats` chats as people read it: "1.9 GB". tenths rounded half up, the same on every system
+std::string context_gb_text(int tokens, int chats = 1);
+
+// share of all expert USES that is served when the most used `fraction` (0..1) of the experts is in a
+// faster place. a few experts do most of the work: measured on Durian, 75% of the experts cover 98% of the
+// uses. estimate: 1 - (1 - fraction)^2.82. both lanes use this one curve, so their numbers agree.
+double usage_share(double fraction);
+
+//
+// what the user fixed
+//
+
+enum class place { any, cpu, gpu, hybrid };
+// cpu     SSD -> RAM          the CPU computes
+// hybrid  SSD -> RAM -> card  the card computes, a cache of experts on the card, the rest in RAM
+// gpu     SSD -> card         everything the words need is on the card(s)
+const char * place_name(place w);    // "CPU" | "GPU" | "hybrid" | "" for any
+const char * place_option(place w);  // "--where cpu" | "--where gpu" | "--where hybrid" | ""
+const char * place_word(place w);    // "cpu" | "gpu" | "hybrid" | "": the value typed after --where
+// "--model mango": every command text that aidevgen prints uses this spelling
+std::string  model_option(const std::string & id);
+
+struct user_choice {
+    std::string model;               // model id; "" = aidevgen picks
+    place       where = place::any;  // any = aidevgen picks
+    std::string profile;             // profile name; "" = aidevgen picks
+    int         chats   = 0;         // chats at the same time; 0 = 1
+    int         threads = 0;         // reply threads by hand; 0 = aidevgen picks. a hand value always wins
+    int         context = 0;         // tokens of one chat (--context); 0 = DEFAULT_CONTEXT. what the user fixed
+                                     // stays fixed: the plan makes room for it and says what it costs
+};
+
+//
+// one setup = one way to run one model on this PC
+//
+
+// what it says when a choice is big for the PC. memory never gives cannot_run.
+enum class answer {
+    full_speed,  // everything a word needs is on the card or in RAM
+    slower,      // some experts are read from the SSD while replying
+    very_slow,   // not even the every-word part and the work space fit in card + RAM: allowed, never recommended
+    cannot_run,  // no room on the drive for the file (and it is not downloaded yet): the only refusal
+};
+
+struct setup {
+    // identity: the user's three choices, all filled in
+    std::string model;                // model_row::id
+    place       where = place::cpu;   // never any. when --where gpu was asked and the model does not fit on the
+                                      // card(s) completely, this is hybrid and `changed_where` says so
+    std::string profile;              // profile_row::name
+    int         chats = 1;
+    int         context = DEFAULT_CONTEXT; // tokens of ONE chat: -c context x chats -np chats
+    bool        changed_where = false; // the place differs from what the user fixed; `reason` explains
+
+    // placement (aidev-plan-place.cpp). each field is one engine setting; launcher-options.cpp turns them
+    // into llama-server's options (see setup_args there), nothing else may add engine options.
+    std::string backend = "CPU";      // "CPU" | "CUDA" | "Vulkan"
+    std::vector<std::string> devices; // "-dev" values, the main card first; empty = "-dev none"
+    bool        every_word_on_card  = false; // -ngl 99 (else -ngl 0), -fa on, -ub 1024
+    bool        guess_experts_on_card = false; // -ot blk\.40\.ffn_.*_exps=<main card> (CUDA only)
+    int         card_cache_mib      = 0;     // > 0: -cmoe --moe-cache-mib N (the cache of experts on the card)
+    double      cpu_share           = 0;     // --moe-cache-cpu-share: share of the experts the CPU computes
+    bool        experts_on_card     = false; // gpu level: all experts live on the card, no cache needed
+    bool        model_mapped        = false; // -lm mmap (RAM cannot hold what this level needs); else -lm none
+    bool        ram_tier            = false; // AIDEV_RAM_TIER=auto + AIDEV_EXPERT_PREFETCH=1 (with model_mapped)
+    bool        lazy_lookup         = false; // --lazy-mode on: lookup table rows are read from the SSD
+    int         prompt_cache_mib    = 0;     // --cache-ram
+
+    // where an expert comes from when a word needs it; the three add up to 1 (estimates, by usage_share)
+    double      from_card = 0;
+    double      from_ram  = 1;
+    double      from_ssd  = 0;
+    double      experts_in_memory = 1;       // share of the experts (by size) on the card or in RAM
+    uint64_t    ram_for_full_speed  = 0;     // bytes of RAM this model needs at this place for no SSD reads
+    uint64_t    card_for_full_speed = 0;     // bytes of card memory, same meaning; 0 for cpu
+
+    // rules (aidev-plan-rules.cpp)
+    int         guesses       = 0;    // words guessed ahead in a step; 0 = guessing off (--spec-draft-n-max)
+    std::string spec_type;            // "draft-mtp" | "draft-mtp,ngram-mod"; "" when guesses is 0
+    bool        use_helper    = false; // pass the row's helper file with --mtp-override (when it is there)
+    int         threads       = 4;    // -t
+    int         threads_batch = 0;    // -tb; 0 = not passed
+    std::string cpu_mask_batch;       // -Cb; "" = not passed
+    bool        poll0         = false; // --poll 0: idle threads sleep while the card computes
+
+    // the result
+    answer      ans = answer::full_speed;
+    double      est_tok_s = 0;        // expected words per second, all chats together; 0 = no estimate.
+                                      // always shown as an estimate: it is not measured on this PC
+    bool        chat_over_ram = false; // the chats alone take more than the PC's RAM: the start may fail (the
+                                       // chat is never read from the drive). `reason` says so too
+    bool        tested_kind = false;  // true: this kind of setup was run on our test PC; false: arithmetic only
+                                      // (chat lengths up to 64k, on the card up to 128k, were run)
+    std::string in_memory;            // "everything" | "81% of experts": for the --dothemath column
+    std::string reason;               // plain sentences: why it is fast or slow here, with the numbers. for a chat
+                                      // length other than DEFAULT_CONTEXT one of them says what it takes
+    std::string next;                 // what to type for a faster choice ("" = nothing better), e.g.
+                                      // "aidevgen --model kiwi", with "--context 64k" when that was asked for
+    int64_t     to_download = -1;     // bytes of the model file a start downloads first (download_left); -1 = not known
+};
+
+struct plan_result {
+    std::vector<setup> setups;   // every setup worth showing under the user's fixed choices, best first
+    int recommended = -1;        // index into setups; -1 only when setups is empty
+};
+
+//
+// aidev-plan-place.cpp: where the parts go
+//
+
+// the places this PC can offer: cpu always; hybrid and gpu when at least one usable card was found
+std::vector<place> possible_places(const pc_facts & pc);
+
+// RAM and card memory for "no SSD reads" at one place (the lookup table stays on the SSD when lazy_lookup).
+// context = tokens of one chat (0 = DEFAULT_CONTEXT); every chat takes that much where the model computes
+struct level_need {
+    uint64_t ram  = 0;   // bytes of RAM, the system's own share included
+    uint64_t card = 0;   // bytes of card memory, the screen's share included; 0 for cpu
+};
+level_need full_speed_need(const pc_facts & pc, const model_row & m, const profile_row & p, place where,
+                           int chats, bool lazy_lookup, int context = DEFAULT_CONTEXT);
+
+// bytes of this model's file that are not in the download folder yet: 0 = downloaded, -1 = not known (the
+// folder was not checked)
+int64_t download_left(const pc_facts & pc, const model_row & m);
+
+// places the parts of one model at one place on this PC, by the ladder: 1. the every-word part (card if
+// there is one, else RAM), 2. the guessing layer's experts next to it, 3. the most used experts (card
+// cache, then RAM), 4. everything else stays on the SSD. fills identity, placement, the from_* shares,
+// *_for_full_speed, ans, in_memory, reason and next. `where` is cpu, gpu or hybrid, never any.
+// the chat length is never changed: a longer chat leaves less room for the cache of experts, or takes the next
+// lower place. never refuses for memory. leaves the rules fields at their defaults.
+setup place_parts(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats,
+                  int context = DEFAULT_CONTEXT);
+
+// after `failed` did not start: the next lower steps of the ladder, at most 3, the last one always on the
+// CPU (identity unchanged except `where`, the chat length too; rules fields left at their defaults, the caller
+// applies them)
+std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & failed);
+
+//
+// aidev-plan-rules.cpp: the rules that only change speed
+//
+
+// fills guesses, spec_type, use_helper, threads, threads_batch, cpu_mask_batch, poll0 of a placed setup.
+// words in a step = chats x (1 + guesses); three limits, the smallest wins: at most MAX_WORDS_PER_STEP; the
+// words of a step must fit the card cache; a guess must be worth its price when experts come from the SSD.
+// hand_threads > 0 wins over the thread rule.
+void apply_rules(setup & s, const pc_facts & pc, const model_row & m, const profile_row & p, int hand_threads);
+
+// the profile aidevgen picks when the user fixed none: "exact" where an NVIDIA card computes, "balanced"
+// where the CPU computes (also AMD and Intel cards through Vulkan)
+std::string recommended_profile(const setup & placed);
+
+// expected words per second of a finished setup (placement + rules), all chats together; 0 = no estimate
+double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p);
+
+// the one plan. for every model x place the user left open (possible_places), one setup with the
+// recommended profile (or the fixed one); placed, ruled, estimated, ordered best first; recommended set.
+// an unknown model or profile name in `fixed` gives an empty result (the caller checks names first).
+plan_result make_plan(const pc_facts & pc, const user_choice & fixed);
+
+} // namespace aidev_plan

@@ -12,6 +12,7 @@
 #include "json.h"
 #include "llama.h"
 #include "log.h"
+#include "mtp-override.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
@@ -396,6 +397,8 @@ common_models_handler common_models_handler_init(const common_params & params, l
     opts.download_dspark = spec_type_draft_dspark;
     opts.download_mmproj = use_mmproj && !params.no_mmproj
                         && params.mmproj.path.empty() && params.mmproj.url.empty();
+    // looked up even when it cannot be used (see aidev_mtp_hf_decide): the plan never takes it for a draft model
+    opts.mtp_override_file = params.mtp_override_hf;
 
     if (!params.model.hf_repo.empty()) {
         plan = common_download_get_hf_plan(params.model, opts);
@@ -404,6 +407,11 @@ common_models_handler common_models_handler_init(const common_params & params, l
     if (!params.speculative.draft.mparams.hf_repo.empty()) {
         // without a requested type, discover every sidecar the draft repo ships to infer the type later
         auto opts_spec = opts;
+        // the file belongs to the model: the same name in another repo is another file
+        const auto repo_of = [](const common_params_model & m) { return m.hf_repo.substr(0, m.hf_repo.find(':')); };
+        if (repo_of(params.speculative.draft.mparams) != repo_of(params.model)) {
+            opts_spec.mtp_override_file.clear();
+        }
         if (spec_types_is_default(params)) {
             opts_spec.download_mtp    = true;
             opts_spec.download_dflash = true;
@@ -477,6 +485,60 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
+// aidevgen: --mtp-override-hf, first step. Gets the file with the download and cache code of the model files and returns
+// its path, "" when there is nothing to use. Whatever fails is one warning. was_cached: nothing was transferred
+static std::string fetch_mtp_override_hf(const hf_cache::hf_file & file, const common_params & params, const common_download_opts & opts,
+                                         const std::function<std::string(const hf_cache::hf_file &)> & finalize, bool & was_cached) {
+    const std::string & name = params.mtp_override_hf;
+    const auto decision = aidev_mtp_hf_decide(name, params.mtp_override_path, params.model.hf_repo, !file.local_path.empty(), opts.offline);
+    if (decision.action == AIDEV_MTP_HF_NONE) {
+        return "";
+    }
+    if (decision.action == AIDEV_MTP_HF_SKIP) {
+        LOG_WRN("mtp-override-hf: starting without '%s': %s\n", name.c_str(), decision.reason.c_str());
+        return "";
+    }
+
+    std::string path;
+    int status = -1;
+    try {
+        const common_download_task task(file, opts);
+        status = common_download_file_single(task.url, task.local_path, task.opts, task.is_hf, task.lock_path, task.alt_path);
+        if (status >= 200 && status < 400) {
+            path = finalize(file);
+        }
+        if (!std::filesystem::exists(path)) {
+            path.clear();
+        }
+    } catch (const std::exception & e) {
+        LOG_DBG("mtp-override-hf: %s\n", e.what());
+        path.clear();
+    }
+    if (path.empty()) {
+        LOG_WRN("mtp-override-hf: starting without '%s': it could not be downloaded from %s\n", name.c_str(), params.model.hf_repo.c_str());
+    }
+    was_cached = status == 304;
+    return path;
+}
+
+// second step, once the model file is there: when the file fits it, fills the params as --mtp-override does and returns
+// true, else one warning, and the params stay as without the option
+static bool use_mtp_override_hf(const std::string & path, bool was_cached, common_params & params) {
+    const std::string & name = params.mtp_override_hf;
+    const std::string misfit = aidev_mtp_hf_misfit(params.model.path, path);
+    if (!misfit.empty()) {
+        LOG_WRN("mtp-override-hf: starting without '%s': it does not fit this model (%s)\n", name.c_str(), misfit.c_str());
+        return false;
+    }
+    LOG_INF("mtp-override-hf: '%s' %s, using it\n", name.c_str(),
+            was_cached ? "is already in the cache" : ("fetched from " + params.model.hf_repo).c_str());
+
+    params.mtp_override_path     = path;
+    params.mtp_override_optional = true;
+    params.load_mtp              = true; // as --mtp-override
+    return true;
+}
+
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
     std::vector<common_download_task> tasks;
 
@@ -493,6 +555,14 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             return !(callback && callback->is_cancelled());
         });
     };
+
+    // before the other files: whether the repo's own draft head is used (below) depends on the outcome.
+    // a preset repo starts the router, which hands the option on to the models it starts
+    std::string mtp_override_file;
+    bool        mtp_override_cached = false;
+    if (plan.preset.local_path.empty()) {
+        mtp_override_file = fetch_mtp_override_hf(plan.mtp_override, params, opts, finalize, mtp_override_cached);
+    }
 
     // handle plain "url" if needed
     auto handle_url = [&](common_params_model & model) {
@@ -668,15 +738,31 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
     // --mtp-override therefore must suppress this sidecar promotion the same way an explicit draft
     // path already does.
     const bool mtp_override_requested = !params.mtp_override_path.empty();
-    if (!plan.mtp.local_path.empty() && !had_spec_url && !mtp_override_requested) {
-        tasks.emplace_back(plan.mtp, opts, [&]() {
-            // only fall back to the discovered MTP head when no draft was explicitly provided
-            if (params.speculative.draft.mparams.empty()) {
-                params.speculative.draft.mparams.path = finalize(plan.mtp);
-            } else {
-                finalize(plan.mtp);
+    const bool mtp_draft_found = !plan.mtp.local_path.empty() && !had_spec_url && !mtp_override_requested;
+    auto use_mtp_draft = [&]() {
+        // only fall back to the discovered MTP head when no draft was explicitly provided
+        if (params.speculative.draft.mparams.empty()) {
+            params.speculative.draft.mparams.path = finalize(plan.mtp);
+        } else {
+            finalize(plan.mtp);
+        }
+    };
+    if (!mtp_override_file.empty()) {
+        // --mtp-override-hf: the draft head is dropped only for a file that fits, and that shows when the model file is
+        // there. so this task downloads nothing with the others, and its on_done runs after the one of the model
+        common_download_task task;
+        task.on_done = [&, mtp_draft_found]() {
+            if (use_mtp_override_hf(mtp_override_file, mtp_override_cached, params) || !mtp_draft_found) {
+                return;
             }
-        });
+            if (!params.offline) {
+                common_download_run_tasks({ common_download_task(plan.mtp, opts) });
+            }
+            use_mtp_draft();
+        };
+        tasks.push_back(std::move(task));
+    } else if (mtp_draft_found) {
+        tasks.emplace_back(plan.mtp, opts, use_mtp_draft);
     }
     if (!plan.dflash.local_path.empty() && !had_spec_url) {
         tasks.emplace_back(plan.dflash, opts, [&]() {
@@ -725,6 +811,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         // if duplicated files are found, only download once (but still call on_done for each task)
         std::unordered_map<std::string, common_download_task *> unique_tasks;
         for (auto & task : tasks) {
+            if (task.local_path.empty()) {
+                continue; // only an on_done, see --mtp-override-hf above
+            }
             auto it = unique_tasks.find(task.local_path);
             if (it == unique_tasks.end()) {
                 unique_tasks[task.local_path] = &task;
@@ -2852,6 +2941,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "print list of available devices and exit",
         [](common_params &) {
             common_print_available_devices();
+            // the engine's log is written by a background thread: without this, what a backend said while
+            // it was loaded (for example "failed to initialize CUDA: ... driver version is insufficient")
+            // can be lost at exit, and the launcher's card check reads exactly those lines
+            common_log_flush(common_log_main());
             exit(0);
         }
     ));
@@ -2910,8 +3003,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_EXPERTS_PER_LAYER"));
     add_opt(common_arg(
         {"--dld-profile"}, "NAME",
-        "qwen4exp DLD load-time recipe, speed order: exact, high, balanced, fast, faster, turbo, turbo_plus,\n"
-        "extra_fast (extra_fast: known broken, do not use for real output -- speed ceiling reference only).\n"
+        "qwen4exp DLD load-time recipe, speed order: exact, exact_fast, high,\n"
+        "balanced, fast, faster, turbo, turbo_plus, extra_fast (extra_fast:\n"
+        "known broken, do not use for real output -- speed ceiling reference\n"
+        "only). All but exact use the CPU speed-up (exact_fast is exact with\n"
+        "it); without this option it is off. An AIDEV_* switch you set wins.\n"
         "Sets --moe-experts-per-layer, the qwen4exp.expert_weights_norm_topk override, and the\n"
         "AIDEV_DLD_SKIP_LAYERS / AIDEV_DLD_HEAD_SHORTLIST env vars for the named recipe; a later\n"
         "--moe-experts-per-layer or --override-kv on the same command line overrides this profile's own setting",
@@ -3148,6 +3244,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.load_mtp = true;
         }
     ).set_env("LLAMA_ARG_MTP_OVERRIDE"));
+    add_opt(common_arg(
+        {"--mtp-override-hf"}, "FILE",
+        "name of the companion GGUF of --mtp-override in the Hugging Face repository given with -hf:\n"
+        "downloaded like the model if it is not in the cache yet, then used as --mtp-override.\n"
+        "if it cannot be used, there is a warning and the start goes on without it; --mtp-override wins",
+        [](common_params & params, const std::string & value) {
+            // load_mtp is set once the file is there (common_models_handler_apply)
+            params.mtp_override_hf = value;
+        }
+    ).set_env("LLAMA_ARG_MTP_OVERRIDE_HF"));
     add_opt(common_arg(
         {"--control-vector"}, "FNAME",
         "add a control vector\nnote: use comma-separated values to add multiple control vectors",

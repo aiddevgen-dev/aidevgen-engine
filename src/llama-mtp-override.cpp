@@ -110,19 +110,36 @@ bool apply_mtp_override_impl(llama_model * model, const char * gguf_path, std::s
             plan.push_back({ dst, offs, size });
         }
 
-        // every tensor matched and validated -- only now copy any bytes
-        std::vector<uint8_t> buf;
+        // every tensor matched and validated. the new data is read completely before the model is changed, so
+        // that a read error leaves the model as it was: nothing below can fail halfway
+        std::vector<std::vector<uint8_t>> data;
+        data.reserve(plan.size());
         for (const auto & p : plan) {
-            buf.resize(p.size);
+            data.emplace_back(p.size);
             file.seek(p.offs, SEEK_SET);
-            file.read_raw(buf.data(), p.size);
-            ggml_backend_tensor_set(p.dst, buf.data(), 0, p.size);
+            file.read_raw(data.back().data(), p.size);
+        }
+
+        // with a mapped model file the tensors on the CPU point into the read-only mapping: they need
+        // memory of their own before they can be written. Tensors in allocated or device memory stay
+        std::vector<ggml_tensor *> dsts;
+        for (const auto & p : plan) {
+            dsts.push_back(p.dst);
+        }
+        if (model->move_out_of_mappings(dsts) < 0) {
+            error = "mtp-override: not enough memory for the tensors of '" + std::string(gguf_path) + "'";
+            return false;
+        }
+
+        for (size_t i = 0; i < plan.size(); ++i) {
+            ggml_backend_tensor_set(plan[i].dst, data[i].data(), 0, plan[i].size);
+            std::vector<uint8_t>().swap(data[i]); // freed at once: the head is hundreds of MB, not to be held twice
         }
 
         LLAMA_LOG_INFO("%s: patched %zu tensor(s) ('%s*') from '%s'\n", __func__, plan.size(), prefix.c_str(), gguf_path);
         return true;
     } catch (const std::exception & e) {
-        error = std::string("mtp-override: ") + e.what();
+        error = "mtp-override: failed to apply '" + std::string(gguf_path) + "': " + e.what();
         return false;
     }
 }

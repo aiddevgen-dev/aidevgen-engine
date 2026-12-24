@@ -229,9 +229,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
 endif()
 
-# aidevgenengine: "ramtier" piece (RAM tier for MoE experts, IDs C1 + C2). Pure policy/ledger
-# math, no model/ggml/mmap dependency, so it needs no gating and no non-exported llama symbols.
-llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
+# aidevgenengine: "ramtier" piece (RAM tier for MoE experts, IDs C1 + C2). No model needed. A shared
+# llama.dll does not export the functions under test, so there the test compiles their files itself.
+if (WIN32 AND BUILD_SHARED_LIBS)
+    llama_build_and_test(test-aidev-ramtier.cpp ../src/aidev-ramtier.cpp ../src/llama-mmap.cpp ../src/llama-impl.cpp  LABEL behavior  LINK ggml)
+    target_include_directories(test-aidev-ramtier PRIVATE ../src ../include)
+    target_compile_definitions(test-aidev-ramtier PRIVATE LLAMA_SHARED LLAMA_BUILD)
+else()
+    llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
+endif()
 
 # aidevgenengine: "ptq1s" piece (v1.2.2, Ternberry/Pack-of-Pups expert format). Pure ggml-level
 # vec_dot/dequantize correctness (AVX2 vs generic vs a float reference), no model/mmap dependency.
@@ -245,6 +251,11 @@ llama_build_and_test(test-ptq1_s.cpp  LABEL behavior  LINK ggml)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-mtp-override.cpp  LABEL behavior)
 endif()
+# the same piece with the model's tensors in a read-only file mapping, through the public API only (no gating)
+llama_build_and_test(test-mtp-override-mmap.cpp  LABEL behavior  LINK llama)
+# --mtp-override-hf: the same file fetched by name from the -hf repository, against a local http server (no model)
+llama_build_and_test(test-mtp-override-hf.cpp  LABEL behavior)
+target_link_libraries(test-mtp-override-hf PRIVATE cpp-httplib)
 
 # aidevgenengine: "ffiboundary" piece. Standalone harness with NO try/catch anywhere in its own
 # call chain, proving that llama_decode()/llama_process() never let a C++ exception cross their

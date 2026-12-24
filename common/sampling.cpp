@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -125,13 +126,21 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    const llama_vocab * vocab = nullptr;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // full: when only the best scores were kept, get the others too
+    void set_logits(struct llama_context * ctx, int idx, bool full = false) {
+        const float * logits_full = full ? llama_get_logits_full_ith(ctx, idx) : nullptr;
+        if (full && logits_full == nullptr && llama_get_logits(ctx) == nullptr) {
+            // the short list can lack every token that the grammar allows
+            throw std::runtime_error("the full scores are not available");
+        }
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -141,7 +150,12 @@ struct common_sampler {
 
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
-        if (sampled_probs) {
+        if (logits_full) {
+            cur.resize(n_vocab);
+            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                cur[token_id] = llama_token_data{token_id, logits_full[token_id], 0.0f};
+            }
+        } else if (sampled_probs) {
             const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
             cur.resize(sampled_probs_count);
             for (uint32_t i = 0; i < sampled_probs_count; ++i) {
@@ -152,6 +166,12 @@ struct common_sampler {
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+            }
+
+            // the reasoning budget removes all tokens but this one, so its score does not matter
+            const llama_token forced = common_reasoning_budget_get_forced(rbudget);
+            if (forced != LLAMA_TOKEN_NULL && std::find(sampled_ids, sampled_ids + sampled_logits_count, forced) == sampled_ids + sampled_logits_count) {
+                cur.push_back(llama_token_data{forced, 0.0f, 0.0f});
             }
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
@@ -449,9 +469,99 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .vocab   = */ vocab,
     };
 
     return result;
+}
+
+uint32_t common_sampler_n_top(const struct common_sampler * gsmpl) {
+    const auto & params = gsmpl->params;
+
+    if (params.n_probs > 0 || params.mirostat != 0) {
+        return 0;
+    }
+
+    // tokens that can leave the best ones because their score is lowered
+    uint32_t n_lowered = 0;
+
+    for (const auto & b : params.logit_bias) {
+        if (b.bias > 0.0f || b.bias != b.bias) {
+            return 0;
+        }
+        n_lowered++;
+    }
+    {
+        int32_t n_suppress = 0;
+        llama_vocab_get_suppress_tokens(gsmpl->vocab, &n_suppress);
+        n_lowered += n_suppress;
+    }
+
+    // at temperature 0 the best token wins, and top-k, top-p and min-p never remove it
+    const bool greedy = params.temp <= 0.0f && params.dynatemp_range <= 0.0f &&
+        std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_TEMPERATURE) != params.samplers.end();
+
+    for (const auto & type : params.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    // a penalty that raises scores or that reads the whole context
+                    if (params.penalty_last_n < 0 || params.penalty_repeat < 1.0f || params.penalty_freq < 0.0f || params.penalty_present < 0.0f) {
+                        return 0;
+                    }
+                    n_lowered += params.penalty_last_n;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_base >= 1.0f && params.dry_penalty_last_n != 0) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (params.top_n_sigma > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (params.typ_p < 1.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (params.top_p < 1.0f && !greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (params.min_p > 0.0f && !greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (params.top_k > 0 && !greedy) {
+                    return params.top_k + n_lowered;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (greedy) {
+                    return 1 + n_lowered;
+                }
+                // the dynamic temperature is made from the entropy of all tokens
+                if (params.dynatemp_range > 0.0f) {
+                    return 0;
+                }
+                break;
+            default:
+                return 0;
+        }
+    }
+
+    return 0;
 }
 
 void common_sampler_free(struct common_sampler * gsmpl) {
@@ -533,6 +643,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .vocab   = */ gsmpl->vocab,
     };
 }
 
@@ -624,7 +735,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, grammar_first && grammar_should_apply(gsmpl));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -678,7 +789,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

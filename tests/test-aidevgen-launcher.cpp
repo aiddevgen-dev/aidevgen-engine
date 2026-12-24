@@ -1,11 +1,17 @@
 // tests for the pure part of the aidevgen launcher (tools/aidevgen-launcher/launcher-core.cpp,
-// tools/aidevgen-launcher/launcher-memory.cpp)
+// tools/aidevgen-launcher/launcher-memory.cpp) and for the --json events (launcher-json.h): the --force plans,
+// the output filter, the messages, the exit codes.
+// what is chosen for a PC is tested with the plan (tests/test-aidev-plan-*.cpp), the options in
+// tests/test-aidevgen-launcher-options.cpp
 //
-// standalone build, no CMake tree needed:
-//   clang++ -std=c++17 -I tools/aidevgen-launcher tests/test-aidevgen-launcher.cpp tools/aidevgen-launcher/launcher-core.cpp tools/aidevgen-launcher/launcher-memory.cpp -o test-launcher
+// standalone build, no CMake tree needed: this file, common/aidev-plan-*.cpp and every launcher-*.cpp of
+// tools/aidevgen-launcher except launcher-main.cpp, with -std=c++17 -I tools/aidevgen-launcher -I common
 
+#include "aidev-plan.h"
 #include "launcher-core.h"
+#include "launcher-json.h"
 #include "launcher-memory.h"
+#include "launcher-ui.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -107,8 +113,19 @@ static hw_info::gpu make_gpu(const std::string & backend, const std::string & de
     return g;
 }
 
-static void test_choose_cuda_12gb_64gb() {
-    auto p = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
+// the --force plans: a PC like our test PC with one card
+static launch_plan force_card(const std::string & backend, uint64_t vram_free, uint64_t vram_total, uint64_t ram = 64 * GiB,
+                              int logical = 24) {
+    return force_plan(backend == "CUDA" ? "cuda-cherry" : "vulkan-cherry",
+                      make_hw(ram, logical, true, { make_gpu(backend, backend + "0", vram_free, vram_total) }));
+}
+
+static launch_plan force_mango(uint64_t ram = 48 * GiB, int logical = 24) {
+    return force_plan("cpu-mango", make_hw(ram, logical, true, {}));
+}
+
+static void test_force_cuda_card() {
+    auto p = force_card("CUDA", 11 * GiB, 12 * GiB);
     CHECK(p.model == model_kind::cherry);
     CHECK(p.backend == "CUDA");
     CHECK(p.device == "CUDA0");
@@ -116,25 +133,20 @@ static void test_choose_cuda_12gb_64gb() {
     CHECK(p.threads == 1);
     CHECK(p.threads_batch == 8);
     CHECK(!p.reason.empty());
+
+    CHECK(force_card("CUDA", 20 * GiB, 24 * GiB).moe_cache_mib == 7056);   // the cap
+    CHECK(force_card("CUDA", 7 * GiB, 8191 * MiB).moe_cache_mib == 3168);  // follows FREE VRAM: 7168 - 4000
 }
 
-static void test_choose_cuda_cap() {
-    auto p = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 20 * GiB, 24 * GiB) }));
-    CHECK(p.model == model_kind::cherry);
-    CHECK(p.moe_cache_mib == 7056);
-}
-
-static void test_choose_cache_floor() {
+static void test_force_cache_rounds_down() {
     // CUDA: 8000.5 MiB - 4000 -> 4000. Vulkan: 0.6 * 8000.5 MiB = 4800.3 -> 4800
-    auto p = choose(make_hw(64 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 8000 * MiB + MiB / 2, 12 * GiB) }));
-    CHECK(p.moe_cache_mib == 4000);
-    auto vk = choose(make_hw(64 * GiB, 8, false, { make_gpu("Vulkan", "Vulkan0", 8000 * MiB + MiB / 2, 12 * GiB) }));
-    CHECK(vk.moe_cache_mib == 4800);
+    CHECK(force_card("CUDA", 8000 * MiB + MiB / 2, 12 * GiB).moe_cache_mib == 4000);
+    CHECK(force_card("Vulkan", 8000 * MiB + MiB / 2, 12 * GiB).moe_cache_mib == 4800);
 }
 
-static void test_choose_cuda_little_free_vram() {
+static void test_force_cuda_little_free_vram() {
     // other programs hold most of the card: the smallest cache, and the CPU computes a share of the experts
-    auto p = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 4000 * MiB, 12 * GiB) }));
+    auto p = force_card("CUDA", 4000 * MiB, 12 * GiB);
     CHECK(p.moe_cache_mib == 1000);
     CHECK(p.threads == 6);
     CHECK(p.threads_batch == 6);
@@ -144,27 +156,9 @@ static void test_choose_cuda_little_free_vram() {
     CHECK(has_pair(args, "-tb", "6"));
 }
 
-static void test_choose_vulkan_when_no_cuda() {
-    auto p = choose(make_hw(32 * GiB, 16, true, { make_gpu("Vulkan", "Vulkan0", 11 * GiB, 12 * GiB) }));
-    CHECK(p.model == model_kind::cherry);
-    CHECK(p.backend == "Vulkan");
-    CHECK(p.device == "Vulkan0");
-    CHECK(p.moe_cache_mib == 6758);
-}
-
-static void test_choose_prefers_cuda_over_vulkan() {
-    // the same card is usually reported by both backends; Vulkan listed first on purpose
-    auto p = choose(make_hw(64 * GiB, 24, true, {
-        make_gpu("Vulkan", "Vulkan0", 11 * GiB, 12 * GiB),
-        make_gpu("CUDA",   "CUDA0",   11 * GiB, 12 * GiB),
-    }));
-    CHECK(p.model == model_kind::cherry);
-    CHECK(p.backend == "CUDA");
-    CHECK(p.device == "CUDA0");
-}
-
-static void test_choose_picks_biggest_cuda_card() {
-    auto p = choose(make_hw(64 * GiB, 24, true, {
+static void test_force_picks_biggest_card() {
+    auto p = force_plan("cuda-cherry", make_hw(64 * GiB, 24, true, {
+        make_gpu("Vulkan", "Vulkan0", 15 * GiB, 16 * GiB),
         make_gpu("CUDA", "CUDA0", 7 * GiB,  8 * GiB),
         make_gpu("CUDA", "CUDA1", 15 * GiB, 16 * GiB),
     }));
@@ -172,171 +166,8 @@ static void test_choose_picks_biggest_cuda_card() {
     CHECK(p.device == "CUDA1");
 }
 
-static void test_choose_gpu_too_small_falls_to_cpu() {
-    auto p = choose(make_hw(48 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 5 * GiB, 6 * GiB) }));
-    CHECK(p.model == model_kind::mango);
-    CHECK(p.backend == "CPU");
-    CHECK(p.device == "none");
-    CHECK(p.moe_cache_mib == 0);
-}
-
-static void test_choose_gpu_ok_but_ram_low() {
-    // RAM too low for Cherry even with a usable GPU, but inside the low-memory band (15 GiB <= RAM < the
-    // Kiwi cutoff): Kiwi on the CPU, low_ram true - not a refusal, and no GPU-specific sentence any more
-    auto p = choose(make_hw(16 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
-    CHECK(p.model == model_kind::kiwi);
-    CHECK(p.low_ram);
-    CHECK(p.backend == "CPU");
-    CHECK(p.device == "none");
-    CHECK(!contains(p.reason, "24 GB"));
-    CHECK(!contains(p.reason, "graphics card"));
-}
-
-static void test_choose_vram_8gb_class() {
-    // an "8 GB" card reports a little under 8 GiB total; the cutoff is 7.5 GiB (7680 MiB) of TOTAL VRAM
-    auto p8 = choose(make_hw(32 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 8191 * MiB) }));
-    CHECK(p8.model == model_kind::cherry);
-    CHECK(p8.device == "CUDA0");
-    CHECK(p8.moe_cache_mib == 3168); // the cache still follows FREE VRAM: 7168 - 4000
-
-    auto vk8 = choose(make_hw(32 * GiB, 8, false, { make_gpu("Vulkan", "Vulkan0", 7 * GiB, 8191 * MiB) }));
-    CHECK(vk8.model == model_kind::cherry);
-    CHECK(vk8.backend == "Vulkan");
-
-    // a 7 GiB report is not an 8 GB class card: CPU rules
-    CHECK(choose(make_hw(48 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 6 * GiB, 7 * GiB) })).model == model_kind::mango);
-    CHECK(choose(make_hw(30 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 6 * GiB, 7 * GiB) })).model == model_kind::kiwi);
-
-    // the boundary itself, both sides
-    CHECK(choose(make_hw(64 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 7680 * MiB) })).model == model_kind::cherry);
-    CHECK(choose(make_hw(64 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 7680 * MiB - 1) })).model == model_kind::mango);
-
-    // the summary shows such a card as "8 GB"
-    auto hw = make_hw(32 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 8191 * MiB) });
-    CHECK(contains(summary_line(hw, choose(hw)), "RTX 3060 8 GB"));
-}
-
-static void test_choose_thresholds_exact() {
-    // "24/26/40 GB" PCs report a little less than that many GiB of total physical RAM, so the cutoffs carry a
-    // tolerance (like the 7.5 GiB VRAM one): Cherry >= 23.5 GiB, Kiwi (normal) >= 25.5 GiB, Mango >= 39 GiB;
-    // low-memory Kiwi is the row below that, down to exactly 15 GiB ("16 GB", no fractional tolerance); each
-    // threshold inclusive
-    const auto gpu8 = make_gpu("CUDA", "CUDA0", 7 * GiB, 8 * GiB);
-    CHECK(choose(make_hw(23 * GiB + 512 * MiB, 8, false, { gpu8 })).model == model_kind::cherry);
-    // just below the Cherry cutoff, but still well inside the low-memory band: Kiwi on the CPU, not a
-    // refusal (this is the case the old "with its graphics card it needs at least 24 GB" sentence covered)
-    {
-        const auto p = choose(make_hw(23 * GiB + 512 * MiB - 1, 8, false, { gpu8 }));
-        CHECK(p.model == model_kind::kiwi && p.low_ram);
-    }
-    CHECK(choose(make_hw(39 * GiB, 8, false, {})).model == model_kind::mango);
-    CHECK(choose(make_hw(39 * GiB - 1, 8, false, {})).model == model_kind::kiwi);
-    CHECK(choose(make_hw(25 * GiB + 512 * MiB, 8, false, {})).model == model_kind::kiwi);
-    CHECK(!choose(make_hw(25 * GiB + 512 * MiB, 8, false, {})).low_ram);
-    // just below the normal-Kiwi cutoff: low-memory Kiwi, not a refusal
-    {
-        const auto p = choose(make_hw(25 * GiB + 512 * MiB - 1, 8, false, {}));
-        CHECK(p.model == model_kind::kiwi && p.low_ram);
-    }
-
-    // the low-memory cutoff itself (15 GiB, "16 GB"), both sides
-    CHECK(choose(make_hw(15 * GiB, 8, false, {})).model == model_kind::kiwi);
-    CHECK(choose(make_hw(15 * GiB, 8, false, {})).low_ram);
-    CHECK(choose(make_hw(15 * GiB - 1, 8, false, {})).model == model_kind::none);
-
-    // real reports of "24 / 32 / 40 / 64 GB" PCs (total physical RAM slightly under the nominal size)
-    CHECK(choose(make_hw(23 * GiB + 800 * MiB, 8, false, { gpu8 })).model == model_kind::cherry); // "24 GB"
-    CHECK(choose(make_hw(31 * GiB + 800 * MiB, 8, false, {})).model == model_kind::kiwi);           // "32 GB"
-    CHECK(choose(make_hw(39 * GiB + 800 * MiB, 8, false, {})).model == model_kind::mango);          // "40 GB"
-    CHECK(choose(make_hw(63 * GiB + 800 * MiB, 8, false, {})).model == model_kind::mango);          // "64 GB"
-
-    // below the Cherry cutoff but inside the low-memory band, even with a usable graphics card present:
-    // the old GPU-specific sentence is gone - this is the plain low-memory reason, naming the smaller
-    // model, not a refusal
-    const auto low_gpu = choose(make_hw(23 * GiB, 8, false, { gpu8 }));
-    CHECK(low_gpu.model == model_kind::kiwi && low_gpu.low_ram);
-    CHECK(contains(low_gpu.reason, "This PC has 23 GB")); // sentence-initial now (it names no GPU any more)
-    CHECK(!contains(low_gpu.reason, "graphics card") && !contains(low_gpu.reason, "24 GB"));
-
-    // below the normal-Kiwi cutoff but inside the low-memory band, with no GPU either: likewise no refusal
-    const auto low_cpu = choose(make_hw(25 * GiB, 8, false, {}));
-    CHECK(low_cpu.model == model_kind::kiwi && low_cpu.low_ram);
-    CHECK(contains(low_cpu.reason, "This PC has 25 GB"));
-
-    // truly below the low-memory band: the new refusal names the nominal 16 GB, not 26 GB
-    const auto refused = choose(make_hw(14 * GiB, 8, false, {}));
-    CHECK(refused.model == model_kind::none);
-    CHECK(contains(refused.reason, "at least 16 GB") && contains(refused.reason, "this PC has 14 GB"));
-}
-
-static void test_choose_no_gpu_backend() {
-    auto p48 = choose(make_hw(48 * GiB, 24, true, {}));
-    CHECK(p48.model == model_kind::mango);
-    CHECK(p48.backend == "CPU");
-    CHECK(p48.device == "none");
-
-    auto p30 = choose(make_hw(30 * GiB, 24, true, {}));
-    CHECK(p30.model == model_kind::kiwi);
-    CHECK(!p30.low_ram);
-    CHECK(p30.backend == "CPU");
-    CHECK(p30.device == "none");
-
-    // the low-memory band (15 GiB <= RAM < the Kiwi cutoff, "16-26 GB"): still Kiwi, flagged low_ram
-    auto p20 = choose(make_hw(20 * GiB, 24, true, {}));
-    CHECK(p20.model == model_kind::kiwi);
-    CHECK(p20.low_ram);
-    CHECK(p20.backend == "CPU");
-    CHECK(p20.device == "none");
-    CHECK(contains(p20.reason, "low-memory mode"));
-    CHECK(contains(p20.reason, "Replies will be slow."));
-
-    // below that: the new refusal text names 16 GB, not 26 GB
-    auto p12 = choose(make_hw(12 * GiB, 24, true, {}));
-    CHECK(p12.model == model_kind::none);
-    CHECK(contains(p12.reason, "16 GB"));
-    CHECK(contains(p12.reason, "12 GB"));
-    CHECK(contains(p12.reason, "doesn't have enough memory"));
-}
-
-static void test_choose_ram_display_never_contradicts() {
-    // just under the low-memory cutoff (14.5 GiB): shown as "14.5 GB", never as "15 GB" next to "needs at
-    // least 16 GB" - ram_below()'s one-decimal escape, since round-half-up would otherwise show 15 (the
-    // internal cutoff value this PC failed to reach)
-    auto p = choose(make_hw(14 * GiB + 512 * MiB, 8, false, {}));
-    CHECK(p.model == model_kind::none);
-    CHECK(contains(p.reason, "this PC has 14.5 GB"));
-    CHECK(!contains(p.reason, "has 15 GB"));
-}
-
-// a GPU plan whose server dies before it listens is retried once on the processor, with the CPU row the
-// decision table gives for this PC's RAM
-static void test_cpu_fallback() {
-    const auto gpu = make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB);
-    const auto big = cpu_fallback_plan(make_hw(64 * GiB, 24, true, { gpu }));
-    CHECK(big.model == model_kind::mango && big.backend == "CPU" && big.device == "none" && big.threads == 12);
-    CHECK(cpu_fallback_plan(make_hw(32 * GiB, 24, true, { gpu })).model == model_kind::kiwi);
-    // enough RAM for Cherry (>= 23.5 GiB), but this is the CPU-only fallback path: 24 GiB is inside the
-    // low-memory band, so it still runs (Kiwi, flagged low_ram) rather than refusing
-    const auto small = cpu_fallback_plan(make_hw(24 * GiB, 8, false, { gpu }));
-    CHECK(small.model == model_kind::kiwi);
-    CHECK(small.low_ram);
-    // truly not enough RAM, even for the CPU fallback: the new 16 GB refusal
-    const auto tiny = cpu_fallback_plan(make_hw(12 * GiB, 8, false, { gpu }));
-    CHECK(tiny.model == model_kind::none);
-    CHECK(contains(tiny.reason, "at least 16 GB"));
-
-    CHECK(contains(gpu_fallback_text(model_kind::mango), "The graphics card couldn't run the AI model"));
-    CHECK(contains(gpu_fallback_text(model_kind::mango), "switching to the processor"));
-    // names the model cpu_fallback_plan(hw) actually picked, and its download size from the one helper
-    CHECK(contains(gpu_fallback_text(model_kind::mango), "the Mango model"));
-    CHECK(contains(gpu_fallback_text(model_kind::mango), "a separate download of " + model_download_size(model_kind::mango)));
-    CHECK(contains(gpu_fallback_text(model_kind::kiwi), "the Kiwi model"));
-    CHECK(contains(gpu_fallback_text(model_kind::kiwi), "a separate download of " + model_download_size(model_kind::kiwi)));
-    // model none: just the base sentence, no second sentence naming a model that doesn't exist
-    CHECK(gpu_fallback_text(model_kind::none) ==
-          "The graphics card couldn't run the AI model, so aidevgen is switching to the processor.");
-
-    // which failures are the graphics card's (retry on CPU) and which would fail on the CPU too (don't)
+static void test_should_retry_on_cpu() {
+    // which failures are this setup's own (try a lower one) and which every setup would share (don't)
     const std::string cuda_oom = "1.0.0.0 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7000.00 MiB on device 0: cudaMalloc failed: out of memory";
     CHECK(should_retry_on_cpu(1, { cuda_oom }));
     CHECK(should_retry_on_cpu(1, { "1.0.0.0 E ggml_vulkan: vk::Device::createComputePipeline: ErrorUnknown" }));
@@ -350,25 +181,26 @@ static void test_cpu_fallback() {
 }
 
 static void test_threads() {
-    CHECK(choose(make_hw(48 * GiB, 24, true,  {})).threads == 12);
-    CHECK(choose(make_hw(48 * GiB, 4,  false, {})).threads == 4);
-    CHECK(choose(make_hw(48 * GiB, 2,  false, {})).threads == 4);
-    CHECK(choose(make_hw(48 * GiB, 2,  true,  {})).threads == 4);
-    CHECK(choose(make_hw(48 * GiB, 12, false, {})).threads == 12);
-    // the GPU plan uses the same thread rule
-    CHECK(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })).threads == 1);
+    CHECK(force_mango().threads == 12);
+    CHECK(force_plan("cpu-mango", make_hw(48 * GiB, 4,  false, {})).threads == 4);
+    CHECK(force_plan("cpu-mango", make_hw(48 * GiB, 2,  false, {})).threads == 4);
+    CHECK(force_plan("cpu-mango", make_hw(48 * GiB, 2,  true,  {})).threads == 4);
+    CHECK(force_plan("cpu-mango", make_hw(48 * GiB, 12, false, {})).threads == 12);
+    // Vulkan uses the same rule; on CUDA the card does the work, so one thread
+    CHECK(force_card("Vulkan", 11 * GiB, 12 * GiB).threads == 12);
+    CHECK(force_card("CUDA", 11 * GiB, 12 * GiB).threads == 1);
 }
 
 static void test_threads_physical_cores() {
     // hybrid i7-12700H style: 6 P-cores with SMT + 8 E-cores = 14 cores, 20 threads (logical/2 would say 10)
     auto hybrid = make_hw_phys(48 * GiB, 20, 14, true);
-    CHECK(choose(hybrid).threads == 14);
-    CHECK(contains(summary_line(hybrid, choose(hybrid)), "14 cores"));
+    CHECK(force_plan("cpu-mango", hybrid).threads == 14);
+    CHECK(contains(summary_line(hybrid, force_plan("cpu-mango", hybrid)), "14 cores"));
     // i9-13900K style: 8P (SMT) + 16E = 24 cores, 32 threads
-    CHECK(choose(make_hw_phys(48 * GiB, 32, 24, true)).threads == 24);
-    CHECK(choose(make_hw_phys(48 * GiB, 24, 12, true)).threads == 12);
-    CHECK(choose(make_hw_phys(48 * GiB, 4, 4, false)).threads == 4);
-    CHECK(choose(make_hw_phys(48 * GiB, 2, 2, false)).threads == 4);
+    CHECK(force_plan("cpu-mango", make_hw_phys(48 * GiB, 32, 24, true)).threads == 24);
+    CHECK(force_plan("cpu-mango", make_hw_phys(48 * GiB, 24, 12, true)).threads == 12);
+    CHECK(force_plan("cpu-mango", make_hw_phys(48 * GiB, 4, 4, false)).threads == 4);
+    CHECK(force_plan("cpu-mango", make_hw_phys(48 * GiB, 2, 2, false)).threads == 4);
     CHECK(force_plan("cpu-kiwi", hybrid).threads == 14);
 }
 
@@ -492,13 +324,12 @@ static void test_group_linux_cpus() {
     CHECK(group_linux_cpus({}).empty());
 }
 
-// pick_threads()'s batch-thread side effect, end to end through choose()/cpu_fallback_plan()/force_plan()
-// and build_args()
+// pick_threads()'s batch-thread side effect, end to end through force_plan() and build_args()
 static void test_threads_hybrid_batch() {
     // 6P(HT)+8E, P-core mask 0xfff: threads unchanged (14, reply threads use the P+E physical count),
     // threads_batch/cpu_mask_batch filled in because perf_cores (6) >= 4
     auto hybrid = make_hw_hybrid(48 * GiB, 20, 14, true, 6, "0xfff");
-    auto p      = choose(hybrid);
+    auto p      = force_plan("cpu-mango", hybrid);
     CHECK(p.threads == 14);
     CHECK(p.threads_batch == 6);
     CHECK(p.cpu_mask_batch == "0xfff");
@@ -515,7 +346,7 @@ static void test_threads_hybrid_batch() {
     // two_p_cores_keeps_today: perf_cores (2) is below the >= 4 gate - no mask on either pool, even
     // though perf_core_mask itself is a valid, nonzero value
     auto two_p = make_hw_hybrid(48 * GiB, 10, 10, false, 2, "0xf");
-    auto p2    = choose(two_p);
+    auto p2    = force_plan("cpu-mango", two_p);
     CHECK(p2.threads == 10);
     CHECK(p2.threads_batch == 0);
     CHECK(p2.cpu_mask_batch.empty());
@@ -523,7 +354,7 @@ static void test_threads_hybrid_batch() {
 
     // topology_unknown_keeps_today: defaults (perf_cores 0, mask "") - today's count, no batch mask
     auto unknown = make_hw(48 * GiB, 8, false, {});
-    auto p3      = choose(unknown);
+    auto p3      = force_plan("cpu-mango", unknown);
     CHECK(p3.threads == 8);
     CHECK(p3.threads_batch == 0);
     CHECK(p3.cpu_mask_batch.empty());
@@ -531,7 +362,7 @@ static void test_threads_hybrid_batch() {
     // perf_core_mask_empty_above_64_logical_cpus: perf_cores known (40, so threads_batch gets set) but
     // the mask stays empty - build_args must not emit a bare -tb without the -Cb that makes it safe
     auto over64 = make_hw_hybrid(48 * GiB, 70, 70, false, 40, "");
-    auto p4     = choose(over64);
+    auto p4     = force_plan("cpu-mango", over64);
     CHECK(p4.threads_batch == 40);
     CHECK(p4.cpu_mask_batch.empty());
     CHECK(!has_token(build_args(p4, 8080, "D:/x"), "-tb"));
@@ -613,6 +444,7 @@ static void test_mtp_companion_file() {
     CHECK(mtp_companion_file(model_kind::mango)  == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
     CHECK(mtp_companion_file(model_kind::cherry) == "mtphead-Qwen4-35B-A3B-Q5_K.gguf");
     CHECK(mtp_companion_file(model_kind::kiwi)   == "mtphead-Qwen4-35B-A3B_Q4_K.gguf");
+    CHECK(mtp_companion_file(model_kind::ternberry).empty()); // built into the model file
     CHECK(mtp_companion_file(model_kind::none).empty());
     for (const char * bad : {"mtp-", "dflash-", "dspark-", "eagle3-"}) {
         CHECK(mtp_companion_file(model_kind::mango).find(bad) == std::string::npos);
@@ -627,104 +459,33 @@ static void test_join_path() {
     CHECK(join_path("", "aidevgen.exe") == "aidevgen.exe");
 }
 
-// user decision 2026-12-21: no silent auto-pick -- the model-choice menu
 static void test_all_models() {
     const auto models = all_models();
-    CHECK(models.size() == 5);
-    // none is never a menu entry
+    CHECK(models.size() == aidev_plan::models().size());
+    // none is never in the list
     CHECK(std::find(models.begin(), models.end(), model_kind::none) == models.end());
     for (model_kind m : { model_kind::mango, model_kind::cherry, model_kind::kiwi, model_kind::durian, model_kind::ternberry }) {
         CHECK(std::find(models.begin(), models.end(), m) != models.end());
     }
-}
-
-static void test_model_fits() {
-    // none never fits
-    CHECK(!model_fits(model_kind::none, make_hw(128 * GiB, 24, true, {})));
-    // mango needs the "40 GB" tier
-    CHECK(model_fits(model_kind::mango, make_hw(48 * GiB, 24, true, {})));
-    CHECK(!model_fits(model_kind::mango, make_hw(32 * GiB, 24, true, {})));
-    // kiwi fits from the low-memory tier (15 GiB) up
-    CHECK(model_fits(model_kind::kiwi, make_hw(16 * GiB, 8, true, {})));
-    CHECK(!model_fits(model_kind::kiwi, make_hw(8 * GiB, 8, true, {})));
-    // durian needs its own (estimated) tier
-    CHECK(model_fits(model_kind::durian, make_hw(48 * GiB, 24, true, {})));
-    CHECK(!model_fits(model_kind::durian, make_hw(16 * GiB, 8, true, {})));
-    // ternberry fits from 24 GiB up (measured peak ~13.6 GB working set, anonymous not mmap-backed,
-    // plus Windows' own ~3-4 GB baseline -- 16 GiB measured too tight, raised to a comfortable bar)
-    CHECK(model_fits(model_kind::ternberry, make_hw(24 * GiB, 8, true, {})));
-    CHECK(!model_fits(model_kind::ternberry, make_hw(16 * GiB, 8, true, {})));
-    // cherry needs a real GPU of its class, RAM alone never fits it
-    CHECK(!model_fits(model_kind::cherry, make_hw(64 * GiB, 24, true, {})));
-    CHECK(model_fits(model_kind::cherry, make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })));
-}
-
-static void test_model_speed_and_quality_text_never_empty_for_real_models() {
-    for (model_kind m : all_models()) {
-        CHECK(!model_speed_text(m).empty());
-        CHECK(!model_quality_text(m).empty());
-        // never claims this PC's own (unmeasured) speed -- always says "our" hardware
-        CHECK(contains(model_speed_text(m), "our "));
+    // every fact of a model is its row of the one table
+    for (size_t i = 0; i < models.size() && i < aidev_plan::models().size(); ++i) {
+        const auto & row = aidev_plan::models()[i];
+        CHECK(model_row_of(models[i]) == &row);
+        CHECK(model_kind_of(row.id) == models[i]);
+        CHECK(model_name(models[i]) == row.name);
+        CHECK(hf_repo(models[i]) == row.hf_repo);
+        CHECK(hf_model_file(models[i]) == row.hf_file);
+        CHECK(mtp_companion_file(models[i]) == row.helper_file);
+        CHECK(model_file_bytes(models[i]) == row.file_bytes);
     }
-    CHECK(model_speed_text(model_kind::none).empty());
-    CHECK(model_quality_text(model_kind::none).empty());
-}
-
-static void test_parse_menu_choice() {
-    int chosen = -1;
-    // empty input (just Enter) -> the recommended index
-    CHECK(parse_menu_choice("", 5, 3, chosen) && chosen == 3);
-    CHECK(parse_menu_choice("   ", 5, 2, chosen) && chosen == 2); // whitespace-only counts as empty
-    // a valid number
-    CHECK(parse_menu_choice("1", 5, 3, chosen) && chosen == 1);
-    CHECK(parse_menu_choice("5", 5, 3, chosen) && chosen == 5);
-    // out of range, garbage, or a dragged-in path: all rejected, caller re-prompts
-    CHECK(!parse_menu_choice("0", 5, 3, chosen));
-    CHECK(!parse_menu_choice("6", 5, 3, chosen));
-    CHECK(!parse_menu_choice("-1", 5, 3, chosen));
-    CHECK(!parse_menu_choice("abc", 5, 3, chosen));
-    CHECK(!parse_menu_choice("3.5", 5, 3, chosen));
-    CHECK(!parse_menu_choice("C:\\some\\path.txt", 5, 3, chosen));
-}
-
-static void test_model_menu_text() {
-    const hw_info hw = make_hw(48 * GiB, 24, true, {});
-    const std::string menu = model_menu_text(hw, model_kind::mango);
-    // every model is listed, in all_models() order, 1-based
-    CHECK(contains(menu, "1. Mango [recommended]"));
-    CHECK(contains(menu, "2. Cherry"));
-    CHECK(contains(menu, "3. Kiwi"));
-    CHECK(contains(menu, "4. Durian"));
-    CHECK(contains(menu, "5. Ternberry"));
-    // cherry doesn't fit this no-GPU hw: shown, marked, not hidden
-    CHECK(contains(menu, "Won't fit this PC"));
-    CHECK(contains(menu, "Mango"));
-    // only the recommended model gets the marker
-    CHECK(!contains(menu, "Cherry [recommended]"));
-}
-
-static void test_plan_for_model() {
-    const hw_info hw_big = make_hw(64 * GiB, 24, true, {});
-    CHECK(plan_for_model(model_kind::mango, hw_big).model == model_kind::mango);
-    CHECK(plan_for_model(model_kind::durian, hw_big).model == model_kind::durian);
-    CHECK(plan_for_model(model_kind::ternberry, hw_big).model == model_kind::ternberry);
-    // kiwi switches to low-memory mode below its own tier, same as cpu_rows()
-    CHECK(!plan_for_model(model_kind::kiwi, hw_big).low_ram);
-    CHECK(plan_for_model(model_kind::kiwi, make_hw(16 * GiB, 8, true, {})).low_ram);
-    // cherry with no GPU present: a clean refusal, not a broken launch
-    const launch_plan no_gpu = plan_for_model(model_kind::cherry, hw_big);
-    CHECK(no_gpu.model == model_kind::none);
-    CHECK(!no_gpu.reason.empty());
-    // cherry with a real GPU: picks it up, same shape as choose()'s own gpu_plan()
-    const hw_info hw_gpu = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
-    const launch_plan with_gpu = plan_for_model(model_kind::cherry, hw_gpu);
-    CHECK(with_gpu.model == model_kind::cherry);
-    CHECK(with_gpu.backend == "CUDA");
+    CHECK(model_row_of(model_kind::none) == nullptr);
+    CHECK(model_kind_of("banana") == model_kind::none && model_kind_of("") == model_kind::none);
+    CHECK(model_kind_of("kiwi") == model_kind::kiwi && model_kind_of("ternberry") == model_kind::ternberry);
 }
 
 static void test_build_args_mtp_override() {
     // the non-low-RAM, path-resolved case: --mtp-override appears with exactly the resolved path
-    auto p = choose(make_hw(48 * GiB, 24, true, {}));
+    auto p = force_mango();
     CHECK(!p.low_ram);
     p.mtp_override_path = "D:/x/aidevgen/mtphead-Qwen4-35B-A3B-Q5_K.gguf";
     auto args = build_args(p, 8080, "D:/x/aidevgen");
@@ -735,7 +496,7 @@ static void test_build_args_mtp_override() {
 
 static void test_build_args_cpu_mango() {
     const std::string bindir = "D:/x/aidevgen";
-    auto p    = choose(make_hw(48 * GiB, 24, true, {}));
+    auto p    = force_mango();
     auto args = build_args(p, 8080, bindir);
     CHECK(!args.empty());
     CHECK(args[0] == bindir + "/" + server_exe_name());
@@ -764,7 +525,7 @@ static void test_build_args_cpu_mango() {
     CHECK(!has_token(args, "-cmoe"));
     CHECK(!has_token(args, "-fa"));
     CHECK(!has_token(args, "--moe-cache-mib"));
-    // choose() never sets mtp_override_path itself (only the caller's own resolution step does)
+    // force_plan() never sets mtp_override_path itself (only the caller's own resolution step does)
     CHECK(!has_token(args, "--mtp-override"));
     // balanced is the default profile; --exact swaps it for the lossless one and changes nothing else
     CHECK(has_pair(args, "--dld-profile", "balanced"));
@@ -782,18 +543,18 @@ static void test_build_args_cpu_mango() {
 }
 
 static void test_build_args_cpu_kiwi() {
-    auto p    = choose(make_hw(30 * GiB, 8, false, {}));
+    auto p    = force_plan("cpu-kiwi", make_hw(30 * GiB, 8, false, {}));
     auto args = build_args(p, 8083, "/opt/aidevgen");
     CHECK(has_pair(args, "-hf", "aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF"));
     CHECK(has_pair(args, "-dev", "none"));
     CHECK(has_pair(args, "-t", "8"));
     CHECK(has_pair(args, "--port", "8083"));
     CHECK(has_pair(args, "--spec-draft-vocab", "draft_vocab_65536.txt"));
-    CHECK(has_pair(args, "--cache-ram", "2357")); // cache_ram_mib(kiwi, 30 GiB, false)
+    CHECK(has_pair(args, "--cache-ram", "2352")); // cache_ram_mib(kiwi, 30 GiB, false)
 }
 
 static void test_build_args_cuda_cherry() {
-    auto p    = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
+    auto p    = force_card("CUDA", 11 * GiB, 12 * GiB);
     auto args = build_args(p, 8081, "D:/x");
     CHECK(has_pair(args, "-hf", "aidevgen/Cherry-Qwen4-35B-A3B-GPU-GGUF"));
     CHECK(has_pair(args, "-dev", "CUDA0"));
@@ -836,7 +597,7 @@ static void test_build_args_cuda_cherry() {
 }
 
 static void test_build_args_vulkan_cherry() {
-    auto p    = choose(make_hw(32 * GiB, 16, true, { make_gpu("Vulkan", "Vulkan0", 11 * GiB, 12 * GiB) }));
+    auto p    = force_card("Vulkan", 11 * GiB, 12 * GiB, 32 * GiB, 16);
     auto args = build_args(p, 8080, "D:/x");
     CHECK(has_pair(args, "-dev", "Vulkan0"));
     CHECK(has_pair(args, "-t", "8"));
@@ -846,14 +607,14 @@ static void test_build_args_vulkan_cherry() {
 }
 
 static void test_build_args_none_is_empty() {
-    auto p = choose(make_hw(8 * GiB, 4, false, {}));
+    launch_plan p; // nothing chosen
     CHECK(p.model == model_kind::none);
     CHECK(build_args(p, 8080, "D:/x").empty());
 }
 
 static void test_build_args_quotes_paths() {
     const std::string bindir = "C:\\Users\\Jo O'Neil\\aidevgen (1)";
-    auto args = build_args(choose(make_hw(48 * GiB, 24, true, {})), 8080, bindir);
+    auto args = build_args(force_mango(), 8080, bindir);
     CHECK(!args.empty());
     CHECK(args[0].rfind(bindir, 0) == 0);                 // argv[0] starts with the unchanged dir
     CHECK(args[0] == bindir + "/" + server_exe_name());   // one element, not split on spaces
@@ -867,9 +628,8 @@ static void test_build_args_quotes_paths() {
 // the engine itself sets ABOVE_NORMAL_PRIORITY_CLASS for --prio 1 (common.cpp:488-506); only meaningful
 // on Windows, where the launcher also turns off power throttling for the child (see launcher-main.cpp)
 static void test_build_args_has_prio_on_windows_only() {
-    auto cpu_args = build_args(choose(make_hw(48 * GiB, 24, true, {})), 8080, "D:/x");
-    auto gpu_args = build_args(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })),
-                                8080, "D:/x");
+    auto cpu_args = build_args(force_mango(), 8080, "D:/x");
+    auto gpu_args = build_args(force_card("CUDA", 11 * GiB, 12 * GiB), 8080, "D:/x");
 #ifdef _WIN32
     CHECK(has_pair(cpu_args, "--prio", "1"));
     CHECK(has_pair(gpu_args, "--prio", "1"));
@@ -937,7 +697,7 @@ static void test_win_cmdline_roundtrip() {
 #endif
 
 static void test_build_env_cpu_has_10_flags() {
-    auto env = build_env(choose(make_hw(48 * GiB, 24, true, {})));
+    auto env = build_env(force_mango());
     CHECK(env.size() == 10);
     const char * want[] = {
         "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT", "AIDEV_SKIP_EMPTY",
@@ -953,13 +713,13 @@ static void test_build_env_cpu_has_10_flags() {
         CHECK(found);
     }
     // kiwi gets the same stack
-    CHECK(build_env(choose(make_hw(30 * GiB, 8, false, {}))).size() == 10);
+    CHECK(build_env(force_plan("cpu-kiwi", make_hw(30 * GiB, 8, false, {}))).size() == 10);
 }
 
 static void test_build_env_gpu_empty() {
-    auto env = build_env(choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) })));
+    auto env = build_env(force_card("CUDA", 11 * GiB, 12 * GiB));
     CHECK(env.empty());
-    CHECK(build_env(choose(make_hw(8 * GiB, 4, false, {}))).empty()); // model none
+    CHECK(build_env(launch_plan()).empty()); // model none
 }
 
 static void test_pick_port_skips_busy() {
@@ -971,6 +731,17 @@ static void test_pick_port_skips_busy() {
     int highest = 0;
     pick_port([&highest](int port) { if (port > highest) { highest = port; } return false; });
     CHECK(highest == 8089);
+
+    // --port N: that port, and no other one is even looked at
+    std::vector<int> asked;
+    CHECK(pick_port([&asked](int port) { asked.push_back(port); return true; }, 9123) == 9123);
+    CHECK(pick_port([&asked](int port) { asked.push_back(port); return false; }, 9123) == -1);
+    CHECK(asked == std::vector<int>({ 9123, 9123 }));
+
+    CHECK(benchmark_median({ 30.0, 10.0, 20.0 }) == 20.0);
+    CHECK(benchmark_median({ -1, 10.0, 20.0 }) == 15.0); // a failed run does not count
+    CHECK(benchmark_median({ -1, -1 }) < 0);
+    CHECK(benchmark_median({}) < 0);
 }
 
 static void test_classify_line() {
@@ -1021,16 +792,288 @@ static void test_speed_text() {
     CHECK(speed_text(eval_line("256", "-nan")).empty());
     CHECK(speed_text("eval time tokens per second").empty());
     CHECK(speed_text("").empty());
+
+    // the same as a number, for the "speed" event
+    CHECK(reply_speed(eval_line("256", "20.88")) > 20.87 && reply_speed(eval_line("256", "20.88")) < 20.89);
+    for (const auto & l : { eval_line("7", "4.67"), eval_line("256", "inf"), eval_line("256", "nan"), std::string("eval time tokens per second"), std::string() }) {
+        CHECK(reply_speed(l) == 0);
+    }
 }
 
 static void test_runtime_notice() {
-    const std::string full = "This conversation is too long for the AI's memory. Start a new chat.";
-    CHECK(runtime_notice("1.02.000.000 E srv    send_error: task id = 7, error: request (9001 tokens) exceeds the available context size (8192 tokens), try increasing it") == full);
-    CHECK(runtime_notice("1.02.000.000 E slot   send_error: input (9001 tokens) is larger than the max context size (8192 tokens). skipping") == full);
+    // the sentence is the one of the screens, with the chat length of the running setup
+    const std::string request = "1.02.000.000 E srv    send_error: task id = 7, error: request (9001 tokens) exceeds the available context size (8192 tokens), try increasing it";
+    CHECK(runtime_notice(request, 8192) == chat_full_text(8192));
+    CHECK(runtime_notice(request, 65536) == chat_full_text(65536));
+    CHECK(!runtime_notice(request, 8192).empty());
+    CHECK(runtime_notice("1.02.000.000 E slot   send_error: input (9001 tokens) is larger than the max context size (8192 tokens). skipping", 8192) ==
+          chat_full_text(8192));
     // an offline start with a cached model logs this and then works: no notice
-    CHECK(runtime_notice("0.00.500.000 E get_repo_commit: error: HTTPLIB failed: Could not establish connection").empty());
-    CHECK(runtime_notice("1.0.0.0 E srv    load_model: failed to load model").empty());
-    CHECK(runtime_notice("").empty());
+    CHECK(runtime_notice("0.00.500.000 E get_repo_commit: error: HTTPLIB failed: Could not establish connection", 8192).empty());
+    CHECK(runtime_notice("1.0.0.0 E srv    load_model: failed to load model", 8192).empty());
+    CHECK(runtime_notice("", 8192).empty());
+}
+
+static std::string release_line(const std::string & slot, const std::string & n_tokens) {
+    return "1.02.000.000 I slot      release: id " + slot + " | task 26 | stop processing: n_tokens = " + n_tokens + ", truncated = 0";
+}
+
+static void test_chat_tokens_in_line() {
+    int slot = -1;
+    CHECK(chat_tokens_in_line(release_line(" 0", "108"), &slot) == 108);
+    CHECK(slot == 0);
+    CHECK(chat_tokens_in_line(release_line(" 3", "7100"), &slot) == 7100);
+    CHECK(slot == 3);
+    CHECK(chat_tokens_in_line(release_line("12", "0"), &slot) == 0);
+    CHECK(slot == 12);
+    CHECK(chat_tokens_in_line(release_line(" 1", "1048575")) == 1048575); // the slot is only given when asked for
+    CHECK(chat_tokens_in_line("slot      release: id  0 | task 26 | stop processing: n_tokens = 108") == 108);
+    CHECK(chat_tokens_in_line("stop processing: n_tokens = 55, truncated = 1", &slot) == 55);
+    CHECK(slot == 0); // no number to read: one chat is the usual case
+
+    // a reply that the server ended because the chat had no room left
+    bool cut = true;
+    CHECK(chat_tokens_in_line(release_line(" 0", "108"), &slot, &cut) == 108);
+    CHECK(!cut);
+    CHECK(chat_tokens_in_line("1.02.000.000 I slot      release: id  2 | task 26 | stop processing: n_tokens = 8191, truncated = 1", &slot, &cut) == 8191);
+    CHECK(cut);
+    CHECK(slot == 2);
+    cut = true;
+    CHECK(chat_tokens_in_line("slot      release: id  0 | task 26 | stop processing: n_tokens = 108", &slot, &cut) == 108);
+    CHECK(!cut); // nothing said about it
+    cut = true;
+    CHECK(chat_tokens_in_line("truncated = 1 | print_timing: 32 tokens", &slot, &cut) == -1);
+
+    // the other lines with a token count, and broken ones
+    CHECK(chat_tokens_in_line("0.30.828.465 I slot prompt processing, n_tokens = 30, progress = 1.00, t = 1.36 s / 22.05 tokens per second") == -1);
+    CHECK(chat_tokens_in_line("0.36.087.237 I slot print_timing: id  0 | task 0 |       total time =    1574.66 ms /    32 tokens") == -1);
+    CHECK(chat_tokens_in_line("stop processing: n_tokens = ") == -1);
+    CHECK(chat_tokens_in_line("stop processing: n_tokens = -5, truncated = 0") == -1);
+    CHECK(chat_tokens_in_line("stop processing: n_tokens = 12x") == -1);
+    CHECK(chat_tokens_in_line("stop processing: n_tokens = 99999999999999999999, truncated = 0") == -1);
+    CHECK(chat_tokens_in_line("") == -1);
+}
+
+static void test_chat_fill_watch() {
+    chat_fill_watch w;
+    CHECK(!w.nearly_full(0, 108, 8192));
+    CHECK(!w.nearly_full(0, 6963, 8192)); // 84.997%
+    CHECK(w.nearly_full(0, 6964, 8192));  // 85.01%
+    CHECK(!w.nearly_full(0, 7100, 8192)); // said already
+    CHECK(!w.nearly_full(0, 8191, 8192));
+    CHECK(w.nearly_full(1, 8000, 8192));  // another chat
+    CHECK(!w.nearly_full(0, 200, 8192));  // a new chat took the slot ...
+    CHECK(w.nearly_full(0, 7100, 8192));  // ... and became long too
+    CHECK(!w.nearly_full(1, 8100, 8192));
+
+    chat_fill_watch exact;
+    CHECK(exact.nearly_full(0, 85, 100)); // 85% itself counts
+    chat_fill_watch longest;
+    CHECK(!longest.nearly_full(0, 8000, 1048576));
+    CHECK(longest.nearly_full(0, 1000000, 1048576)); // no overflow at the largest chat
+    CHECK(!longest.nearly_full(1, 100, 0));
+}
+
+// the numbers are a promise to apps: a change here is a change of the promise
+static void test_exit_codes() {
+    CHECK((int) launcher_exit::fine == 0);
+    CHECK((int) launcher_exit::other == 1);
+    CHECK((int) launcher_exit::bad_option == 2);
+    CHECK((int) launcher_exit::cannot_run == 3);
+    CHECK((int) launcher_exit::download_failed == 4);
+    CHECK((int) launcher_exit::did_not_start == 5);
+    CHECK((int) launcher_exit::port_taken == 6);
+
+    CHECK(std::string(error_code_name(launcher_exit::fine)).empty());
+    CHECK(std::string(error_code_name(launcher_exit::other)) == "other");
+    CHECK(std::string(error_code_name(launcher_exit::bad_option)) == "bad_option");
+    CHECK(std::string(error_code_name(launcher_exit::cannot_run)) == "cannot_run");
+    CHECK(std::string(error_code_name(launcher_exit::download_failed)) == "download_failed");
+    CHECK(std::string(error_code_name(launcher_exit::did_not_start)) == "did_not_start");
+    CHECK(std::string(error_code_name(launcher_exit::port_taken)) == "port_taken");
+
+    const std::string oom      = "1.0.0.0 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7000 MiB on device 0: cudaMalloc failed: out of memory";
+    const std::string download = "1.0.0.0 E srv  server_run_i: failed to download model: download failed after 3 attempts";
+    const std::string full     = "1.0.0.0 E common_pull_file: error writing to file: x";
+    const std::string bind     = "1.0.0.0 E srv          init: couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8080";
+    // before the chat was up
+    CHECK(exit_of_engine(1, { oom }, false, false) == launcher_exit::did_not_start);
+    CHECK(exit_of_engine(3, {}, false, false) == launcher_exit::did_not_start);
+    CHECK(exit_of_engine(0xC0000135ll, {}, false, false) == launcher_exit::did_not_start);
+    CHECK(exit_of_engine(0, {}, false, false) == launcher_exit::did_not_start); // it ended, but there never was a chat
+    CHECK(exit_of_engine(1, { download }, false, false) == launcher_exit::download_failed);
+    CHECK(exit_of_engine(1, { full, download }, false, false) == launcher_exit::cannot_run); // no room on the drive
+    CHECK(exit_of_engine(1, { bind }, false, true) == launcher_exit::port_taken);
+    CHECK(exit_of_engine(1, { bind }, false, false) == launcher_exit::did_not_start); // 6 is only for --port
+    // after it was up
+    CHECK(exit_of_engine(0, {}, true, false) == launcher_exit::fine);
+    CHECK(exit_of_engine(1, {}, true, false) == launcher_exit::other);
+    CHECK(exit_of_engine(1, { download }, true, true) == launcher_exit::other);
+}
+
+static void test_app_messages() {
+    CHECK(port_taken_message(8090) == "Port 8090 is in use by another program, so aidevgen did not start. "
+                                      "Close that program or give another number with --port.");
+    const std::string pages = "\nThe help pages are: model, where, profile, context, chats, threads, benchmark, dothemath, json.\n";
+    CHECK(no_help_page_text("model") == "aidevgen has no help page for that. Did you mean --help model?" + pages);
+    CHECK(no_help_page_text("") == "aidevgen has no help page for that." + pages);
+}
+
+//
+// --json: the exact lines, because apps read them
+//
+
+static void test_json_values() {
+    CHECK(json_string("") == "\"\"");
+    CHECK(json_string("NVIDIA GeForce RTX 3060") == "\"NVIDIA GeForce RTX 3060\"");
+    CHECK(json_string("a \"b\" \\ c") == "\"a \\\"b\\\" \\\\ c\"");
+    CHECK(json_string("1\n2\r3\t4") == "\"1\\n2\\r3\\t4\"");
+    CHECK(json_string(std::string("\x01\x1b\x7f\0", 4)) == "\"\\u0001\\u001b\\u007f\\u0000\"");
+    CHECK(json_string("caf\xC3\xA9") == "\"caf\\u00e9\"");               // 2 bytes
+    CHECK(json_string("\xE2\x82\xAC 5") == "\"\\u20ac 5\"");             // 3 bytes
+    CHECK(json_string("\xF0\x9F\x98\x80") == "\"\\ud83d\\ude00\"");      // 4 bytes: a pair
+    CHECK(json_string("a\xE9" "b") == "\"a\\ufffdb\"");                  // Latin-1, no UTF-8
+    CHECK(json_string("a\xE2\x82") == "\"a\\ufffd\\ufffd\"");            // cut off
+    CHECK(json_string("\xC0\xAF") == "\"\\ufffd\\ufffd\"");              // a long way to write "/"
+    CHECK(json_string("\xED\xA0\x80") == "\"\\ufffd\\ufffd\\ufffd\"");   // half a pair
+    CHECK(json_string("\xF5\x80\x80\x80") == "\"\\ufffd\\ufffd\\ufffd\\ufffd\"");
+
+    CHECK(json_number(31.25) == "31.2" || json_number(31.25) == "31.3");
+    CHECK(json_number(12) == "12.0");
+    CHECK(json_number(0) == "0.0");
+    CHECK(json_number(-1) == "0.0");
+    CHECK(json_number(std::strtod("inf", nullptr)) == "0.0");
+    CHECK(json_number(std::strtod("nan", nullptr)) == "0.0");
+}
+
+static aidev_plan::pc_facts json_test_pc() {
+    aidev_plan::pc_facts pc;
+    pc.ram_total   = 64 * GiB - 80 * MiB; // as a 64 GB PC reports it
+    pc.cores       = 12;
+    pc.model_drive = aidev_plan::drive_kind::ssd;
+    aidev_plan::card_fact card;
+    card.backend     = "CUDA";
+    card.dev_name    = "CUDA0";
+    card.description = "NVIDIA GeForce RTX 3060";
+    card.mem_total   = 12287 * MiB;
+    card.mem_free    = 11162 * MiB;
+    pc.cards         = { card };
+    return pc;
+}
+
+static aidev_plan::setup json_test_setup() {
+    aidev_plan::setup s;
+    s.model       = "kiwi";
+    s.where       = aidev_plan::place::cpu;
+    s.profile     = "balanced";
+    s.est_tok_s   = 31.32;
+    s.to_download = 0;
+    return s;
+}
+
+static const std::string JSON_PC =
+    "{\"ram_gb\":64,\"cores\":12,\"drive\":\"ssd\",\"cards\":[{\"name\":\"NVIDIA GeForce RTX 3060\",\"memory_gb\":12.0,"
+    "\"free_gb\":10.9,\"backend\":\"CUDA\",\"usable\":true}]}";
+
+// the command is that of launcher-options.cpp, which has its own test
+static std::string json_kiwi(const aidev_plan::setup & s) {
+    return "\"model\":\"kiwi\",\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"quality\":\"good\","
+           "\"answer\":\"full_speed\",\"speed_estimate\":31.3,\"downloaded\":true,\"command\":\"" + setup_command(s) + "\"";
+}
+
+static void test_json_pc_and_setup() {
+    aidev_plan::pc_facts pc = json_test_pc();
+    CHECK(json_pc(pc) == JSON_PC);
+
+    // a second card that this build cannot use, with no name and no free memory known
+    aidev_plan::card_fact old;
+    old.backend   = "Vulkan";
+    old.dev_name  = "Vulkan1";
+    old.mem_total = 4 * GiB;
+    old.usable    = false;
+    pc.cards.push_back(old);
+    CHECK(contains(json_pc(pc), "\"usable\":true},{\"name\":\"Vulkan1\",\"memory_gb\":4.0,\"free_gb\":0.0,\"backend\":\"Vulkan\",\"usable\":false}]}"));
+
+    pc.cards.clear();
+    const std::pair<aidev_plan::drive_kind, const char *> drives[] = {
+        { aidev_plan::drive_kind::ssd, "ssd" }, { aidev_plan::drive_kind::hdd, "hdd" },
+        { aidev_plan::drive_kind::removable, "removable" }, { aidev_plan::drive_kind::unknown, "unknown" },
+    };
+    for (const auto & d : drives) {
+        pc.model_drive = d.first;
+        CHECK(json_pc(pc) == std::string("{\"ram_gb\":64,\"cores\":12,\"drive\":\"") + d.second + "\",\"cards\":[]}");
+    }
+
+    aidev_plan::setup s = json_test_setup();
+    CHECK(json_setup(s) == "{" + json_kiwi(s) + "}");
+    const std::pair<aidev_plan::answer, const char *> answers[] = {
+        { aidev_plan::answer::full_speed, "full_speed" }, { aidev_plan::answer::slower, "slower" },
+        { aidev_plan::answer::very_slow, "very_slow" }, { aidev_plan::answer::cannot_run, "cannot_run" },
+    };
+    for (const auto & a : answers) {
+        s.ans = a.first;
+        CHECK(contains(json_setup(s), std::string("\"answer\":\"") + a.second + "\","));
+    }
+    s.where       = aidev_plan::place::hybrid;
+    s.context     = 65536;
+    s.chats       = 2;
+    s.est_tok_s   = 0;  // no estimate
+    s.to_download = 21155090688;
+    CHECK(contains(json_setup(s), "\"where\":\"hybrid\",\"profile\":\"balanced\",\"context\":65536,\"chats\":2,"));
+    CHECK(contains(json_setup(s), "\"speed_estimate\":0.0,\"downloaded\":false,"));
+    s.to_download = -1; // the download folder could not be checked
+    CHECK(contains(json_setup(s), "\"downloaded\":false,"));
+    s.where = aidev_plan::place::gpu;
+    CHECK(contains(json_setup(s), "\"where\":\"gpu\","));
+
+    CHECK(json_force_setup(json_test_setup(), "cpu-kiwi") ==
+          "{\"model\":\"kiwi\",\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"command\":\"aidevgen --force cpu-kiwi\"}");
+}
+
+static void test_json_events() {
+    const aidev_plan::pc_facts pc = json_test_pc();
+    const aidev_plan::setup    s  = json_test_setup();
+    const std::string          kiwi = json_kiwi(s);
+
+    std::vector<std::string> events;
+    const auto same = [&events](const std::string & event, const std::string & expected) {
+        events.push_back(event);
+        return event == expected;
+    };
+    CHECK(same(json_plan(pc, s), "{\"event\":\"plan\",\"pc\":" + JSON_PC + ",\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_download("kiwi", 21155090688), "{\"event\":\"download\",\"model\":\"kiwi\",\"bytes_left\":21155090688}"));
+    CHECK(same(json_starting("kiwi", 8080), "{\"event\":\"starting\",\"model\":\"kiwi\",\"port\":8080}"));
+    CHECK(same(json_retry(s), "{\"event\":\"retry\",\"reason\":\"did_not_start\",\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_ready(s, 8080), "{\"event\":\"ready\",\"url\":\"http://127.0.0.1:8080\",\"api\":\"http://127.0.0.1:8080/v1\",\"model\":\"kiwi\","
+                                    "\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1}"));
+    CHECK(same(json_speed(31.2), "{\"event\":\"speed\",\"tokens_per_second\":31.2}"));
+    CHECK(same(json_chat_nearly_full(7100, 8192), "{\"event\":\"warning\",\"code\":\"chat_nearly_full\",\"used\":7100,\"limit\":8192}"));
+    CHECK(same(json_error("chat_full", "This chat is full."), "{\"event\":\"error\",\"code\":\"chat_full\",\"message\":\"This chat is full.\"}"));
+    CHECK(same(json_benchmark(35.21, json_setup(s)), "{\"event\":\"benchmark\",\"tokens_per_second\":35.2,\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_stopped(0), "{\"event\":\"stopped\",\"exit_code\":0}"));
+    CHECK(same(json_stopped(6), "{\"event\":\"stopped\",\"exit_code\":6}"));
+
+    // --dothemath: the rows of the table people see, numbered from 1 as there (order = row -> setup of the plan)
+    aidev_plan::plan_result plan;
+    CHECK(same(json_choices(pc, plan, {}), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[]}"));
+    plan.setups      = { s, s };
+    plan.recommended = 1;
+    CHECK(same(json_choices(pc, plan, { 0, 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":false},{" +
+                                                 kiwi + ",\"n\":2,\"recommended\":true}]}"));
+    // the table puts the recommended setup first and leaves a row out: the numbers follow the table, not the plan
+    CHECK(same(json_choices(pc, plan, { 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true}]}"));
+    CHECK(same(json_choices(pc, plan, { 1, 0, 7, -1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true},{" +
+                                                        kiwi + ",\"n\":2,\"recommended\":false}]}"));
+
+    // a sentence of several lines is one line for an app
+    CHECK(same(json_error("cannot_run", "Mango cannot run:\n   no room  on the drive.\n"),
+               "{\"event\":\"error\",\"code\":\"cannot_run\",\"message\":\"Mango cannot run: no room on the drive.\"}"));
+
+    // one line each, plain ASCII
+    for (const auto & e : events) {
+        CHECK(std::all_of(e.begin(), e.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7F; }));
+        CHECK(e.front() == '{' && e.back() == '}');
+    }
 }
 
 static void test_download_progress() {
@@ -1047,6 +1090,22 @@ static void test_download_progress() {
     CHECK(!parse_download_progress("data: {\"model\":\"m\",\"event\":\"status_change\",\"data\":{\"status\":\"loading\"}}", done, total));
     CHECK(!parse_download_progress("", done, total));
     CHECK(!parse_download_progress("1a3", done, total)); // a chunk-size line
+
+    // the helper file alone is not "the AI model": its address starts with "mtphead-"
+    bool helper = true;
+    CHECK(parse_download_progress(ev, done, total, &helper) && !helper);
+    const std::string one =
+        "data: {\"model\":\"aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF\",\"event\":\"download_progress\",\"data\":{\"progress\":{"
+        "\"https://huggingface.co/a/b/resolve/main/mtphead-x_Q4_K.gguf\":{\"done\":240000000,\"total\":480000000}}}}";
+    CHECK(parse_download_progress(one, done, total, &helper) && helper && done == 240000000ull && total == 480000000ull);
+    const std::string mixed =
+        "data: {\"model\":\"m\",\"event\":\"download_progress\",\"data\":{\"progress\":{"
+        "\"https://huggingface.co/a/b/resolve/main/mtphead-x_Q4_K.gguf\":{\"done\":480000000,\"total\":480000000},"
+        "\"https://huggingface.co/a/b/resolve/main/m-00001-of-00002.gguf\":{\"done\":1,\"total\":10737418240}}}}";
+    CHECK(parse_download_progress(mixed, done, total, &helper) && !helper);
+    CHECK(download_text(240000000ull, 480000000ull, true) == "Downloading a small helper file: 240 of 480 MB (50%)");
+    startup_notices fetching;
+    CHECK(fetching.progress(240000000ull, 480000000ull, true) == download_text(240000000ull, 480000000ull, true));
 
     // decimal GB, like the sizes Hugging Face shows and the "about N GB" the launcher states
     auto text = download_text(1610612736ull, 16106127360ull);
@@ -1146,7 +1205,7 @@ static void test_parse_list_devices() {
         CHECK(gpus[1].backend == "Vulkan" && gpus[1].dev_name == "Vulkan0" && gpus[1].vram_total == 12329 * MiB);
     }
     // the plan from this list is the same as from the old in-process probe
-    const auto p = choose(make_hw(64 * GiB, 24, true, gpus));
+    const auto p = force_plan("cuda-cherry", make_hw(64 * GiB, 24, true, gpus));
     CHECK(p.model == model_kind::cherry && p.device == "CUDA0" && p.moe_cache_mib == 7056);
 
     // a description with parentheses keeps them; the memory is the last "(... MiB, ... MiB free)"
@@ -1178,12 +1237,9 @@ static void test_parse_list_devices() {
         CHECK(mixed_gpus[0].dev_name == "CUDA0" && mixed_gpus[1].dev_name == "Vulkan0");
     }
     CHECK((integrated_devices(mixed) == std::vector<std::string>{ "Vulkan1", "CUDA1" }));
-    // with the 24 GB iGPU left out, a laptop with a 4060 (8 GB class) and 32 GB RAM gets Cherry on CUDA0
-    const auto laptop = choose(make_hw(32 * GiB, 16, true, mixed_gpus));
-    CHECK(laptop.model == model_kind::cherry && laptop.device == "CUDA0");
-    // ... and an iGPU-only PC never gets a GPU plan, however much shared memory it reports
-    const auto apu = choose(make_hw(32 * GiB, 16, true, parse_list_devices({ "Available devices:", integrated })));
-    CHECK(apu.model == model_kind::kiwi && apu.device == "none");
+    // with the 24 GB iGPU left out, the Vulkan plan takes the 8 GB 4060, not the larger shared memory
+    const auto laptop = force_plan("vulkan-cherry", make_hw(32 * GiB, 16, true, mixed_gpus));
+    CHECK(laptop.model == model_kind::cherry && laptop.device == "Vulkan0");
 
     // the uma fallback is reported too (an unpatched llama-server, run with debug logging)
     CHECK((integrated_devices(out) == std::vector<std::string>{ "Vulkan1" }));
@@ -1230,7 +1286,7 @@ static void test_list_devices_complete() {
 
 static void test_summary_line() {
     auto hw = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) });
-    auto s  = summary_line(hw, choose(hw));
+    auto s  = summary_line(hw, force_plan("cuda-cherry", hw));
     CHECK(contains(s, "Found: "));
     CHECK(contains(s, "RTX 3060 12 GB"));
     CHECK(contains(s, "64 GB RAM"));
@@ -1238,25 +1294,31 @@ static void test_summary_line() {
     CHECK(contains(s, "Cherry on CUDA"));
 
     auto hw_cpu = make_hw(48 * GiB, 16, false, {});
-    auto s_cpu  = summary_line(hw_cpu, choose(hw_cpu));
+    auto s_cpu  = summary_line(hw_cpu, force_plan("cpu-mango", hw_cpu));
     CHECK(contains(s_cpu, "48 GB RAM"));
     CHECK(contains(s_cpu, "16 cores"));
     CHECK(contains(s_cpu, "Mango on CPU"));
 
-    // below the low-memory cutoff too: still no model chosen
-    auto hw_low = make_hw(8 * GiB, 8, true, {});
-    auto s_low  = summary_line(hw_low, choose(hw_low));
-    CHECK(contains(s_low, "8 GB RAM"));
-    CHECK(!contains(s_low, " on "));
+    // no model chosen: only what was found
+    auto s_none = summary_line(make_hw(8 * GiB, 8, true, {}), launch_plan());
+    CHECK(contains(s_none, "8 GB RAM"));
+    CHECK(!contains(s_none, " on "));
+
+    // the card in use is found by its name for every model, not only for Cherry
+    auto two = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 22 * GiB, 24 * GiB), make_gpu("CUDA", "CUDA1", 11 * GiB, 12 * GiB) });
+    launch_plan kiwi;
+    kiwi.model   = model_kind::kiwi;
+    kiwi.backend = "CUDA";
+    kiwi.device  = "CUDA1";
+    CHECK(contains(summary_line(two, kiwi), "RTX 3060 12 GB") && contains(summary_line(two, kiwi), "Kiwi on CUDA"));
 }
 
 static void test_force_override() {
-    // RAM too low for the automatic choice (below the low-memory band too): --force still runs the named plan
+    // --force runs the named plan whatever the RAM is
     auto hw = make_hw(12 * GiB, 24, true, {
         make_gpu("CUDA",   "CUDA0",   11 * GiB, 12 * GiB),
         make_gpu("Vulkan", "Vulkan0", 10 * GiB, 12 * GiB),
     });
-    CHECK(choose(hw).model == model_kind::none);
 
     auto kiwi = force_plan("cpu-kiwi", hw);
     CHECK(kiwi.model == model_kind::kiwi);
@@ -1282,7 +1344,6 @@ static void test_force_override() {
     CHECK(vk.device == "Vulkan0");
     CHECK(vk.moe_cache_mib == 6144); // floor(0.6 * 10240)
 
-    // the forced plan builds the same argv shape as the automatic one
     CHECK(has_pair(build_args(vk, 8080, "D:/x"), "-dev", "Vulkan0"));
     CHECK(build_env(kiwi).size() == 10);
 
@@ -1309,60 +1370,15 @@ static void test_force_override() {
     CHECK(has_pair(build_args(lowram, 8080, "D:/x"), "--cache-ram", "0"));
 }
 
-// Low-memory mode for 16-26 GB PCs (15 GiB <= RAM < the Kiwi cutoff, with no usable GPU plan)
-static void test_low_ram_mode() {
-    // 16/20/24 GiB, no GPU: low-memory Kiwi
-    for (uint64_t ram : { 16 * GiB, 20 * GiB, 24 * GiB }) {
-        auto p = choose(make_hw(ram, 8, false, {}));
-        CHECK(p.model == model_kind::kiwi);
-        CHECK(p.low_ram);
-        CHECK(p.backend == "CPU");
-        CHECK(p.device == "none");
-        CHECK(contains(p.reason, "low-memory mode"));
-        CHECK(contains(p.reason, "Replies will be slow."));
-    }
-
-    // the tester PC's real measured RAM (a little under 16 GiB)
-    auto tester = choose(make_hw((uint64_t) (15.88 * (double) GiB), 8, false, {}));
-    CHECK(tester.model == model_kind::kiwi);
-    CHECK(tester.low_ram);
-
-    // below the band: the new 16 GB refusal, with or without a usable graphics card
-    auto refuse = choose(make_hw(12 * GiB, 8, false, {}));
-    CHECK(refuse.model == model_kind::none);
-    CHECK(contains(refuse.reason, "It needs at least 16 GB of RAM"));
-
-    auto refuse_gpu = choose(make_hw(12 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
-    CHECK(refuse_gpu.model == model_kind::none);
-    CHECK(contains(refuse_gpu.reason, "It needs at least 16 GB of RAM"));
-    CHECK(!contains(refuse_gpu.reason, "graphics card"));
-    CHECK(!contains(refuse_gpu.reason, "24 GB"));
-
-    // a usable GPU (8 GB class), but not enough RAM for Cherry alongside it: low-memory Kiwi on the CPU
-    auto gpu_low_ram = choose(make_hw(20 * GiB, 8, false, { make_gpu("CUDA", "CUDA0", 7 * GiB, 8 * GiB) }));
-    CHECK(gpu_low_ram.model == model_kind::kiwi);
-    CHECK(gpu_low_ram.low_ram);
-    CHECK(gpu_low_ram.backend == "CPU");
-    CHECK(gpu_low_ram.device == "none");
-
-    // 26 GiB: normal Kiwi, unchanged
-    auto normal = choose(make_hw(26 * GiB, 8, false, {}));
-    CHECK(normal.model == model_kind::kiwi);
-    CHECK(!normal.low_ram);
-}
-
 static void test_cache_ram_mib() {
-    CHECK(model_file_bytes(model_kind::kiwi)   == 21150000000ull);
-    CHECK(model_file_bytes(model_kind::mango)  == 34100000000ull);
-    CHECK(model_file_bytes(model_kind::cherry) == 31140000000ull);
-    CHECK(model_file_bytes(model_kind::none)   == 0);
+    CHECK(model_file_bytes(model_kind::none) == 0);
 
     // cache_ram_rule: sized from free RAM, floor((ram - model_file_bytes - 8 GiB) / MiB), below 1024 -> 0,
     // above 8192 -> 8192 (so a big-RAM PC keeps today's behaviour: the engine's own 8 GiB default)
     CHECK(cache_ram_mib(model_kind::mango, 64 * GiB, false) == 8192);
     CHECK(cache_ram_mib(model_kind::mango, 40 * GiB, false) == 0);
     CHECK(cache_ram_mib(model_kind::kiwi,  26 * GiB, false) == 0);
-    CHECK(cache_ram_mib(model_kind::kiwi,  32 * GiB, false) == 4405);
+    CHECK(cache_ram_mib(model_kind::kiwi,  32 * GiB, false) == 4400);
     CHECK(cache_ram_mib(model_kind::cherry, 24 * GiB, false) == 0);
     CHECK(cache_ram_mib(model_kind::cherry, 64 * GiB, false) == 8192);
 
@@ -1374,29 +1390,25 @@ static void test_cache_ram_mib() {
 
 // build_args_always_sets_cache_ram: every plan's args contain --cache-ram <cache_ram_mib(...)>
 static void test_build_args_always_sets_cache_ram() {
-    auto p_mango = choose(make_hw(48 * GiB, 24, true, {}));
+    auto p_mango = force_mango();
     CHECK(has_pair(build_args(p_mango, 8080, "D:/x"), "--cache-ram", std::to_string(p_mango.prompt_cache_mib)));
 
-    auto p_kiwi = choose(make_hw(30 * GiB, 8, false, {}));
+    auto p_kiwi = force_plan("cpu-kiwi", make_hw(30 * GiB, 8, false, {}));
     CHECK(has_pair(build_args(p_kiwi, 8080, "D:/x"), "--cache-ram", std::to_string(p_kiwi.prompt_cache_mib)));
 
-    auto p_low = choose(make_hw(20 * GiB, 8, false, {}));
-    CHECK(p_low.low_ram);
-    CHECK(has_pair(build_args(p_low, 8080, "D:/x"), "--cache-ram", "0"));
-
-    auto p_cherry = choose(make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }));
+    auto p_cherry = force_card("CUDA", 11 * GiB, 12 * GiB);
     CHECK(has_pair(build_args(p_cherry, 8080, "D:/x"), "--cache-ram", std::to_string(p_cherry.prompt_cache_mib)));
 
     auto p_forced = force_plan("cpu-lowram", make_hw(64 * GiB, 24, true, {}));
     CHECK(has_pair(build_args(p_forced, 8080, "D:/x"), "--cache-ram", "0"));
 
     // model none never gets any args, so no --cache-ram token to check either
-    CHECK(build_args(choose(make_hw(8 * GiB, 4, false, {})), 8080, "D:/x").empty());
+    CHECK(build_args(launch_plan(), 8080, "D:/x").empty());
 }
 
 // low_ram_args: as the CPU plan but -lm mmap --lazy-mode off -nr --ctx-checkpoints 1 --cache-ram 0, no --spec-*
 static void test_build_args_low_ram() {
-    auto p = choose(make_hw(20 * GiB, 8, false, {}));
+    auto p = force_plan("cpu-lowram", make_hw(20 * GiB, 8, false, {}));
     CHECK(p.model == model_kind::kiwi);
     CHECK(p.low_ram);
     // even if something had resolved an override path, low_ram must still drop it -- there are no
@@ -1442,30 +1454,7 @@ static void test_build_args_low_ram() {
     CHECK(tier && prefetch);
 
     // a non-low-RAM CPU plan never gets the two extra vars
-    CHECK(build_env(choose(make_hw(30 * GiB, 8, false, {}))).size() == 10);
-}
-
-static void test_help_text() {
-    auto h = help_text();
-    CHECK(contains(h, "--help"));
-    CHECK(contains(h, "--force"));
-    CHECK(contains(h, "--threads"));
-    CHECK(contains(h, "--benchmark"));
-    CHECK(contains(h, "cpu-lowram"));
-    CHECK(contains(h, "cpu-kiwi") && contains(h, "cpu-mango") && contains(h, "cpu-lowram") &&
-          contains(h, "cuda-cherry") && contains(h, "vulkan-cherry"));
-    CHECK(contains(h, "Cherry") && contains(h, "Mango") && contains(h, "Kiwi"));
-    CHECK(contains(h, "8 GB") && contains(h, "24 GB") && contains(h, "40 GB") && contains(h, "26 GB") && contains(h, "16 GB"));
-    CHECK(contains(h, "low-memory mode"));
-    CHECK(contains(h, hf_repo(model_kind::mango)) && contains(h, hf_repo(model_kind::kiwi)) && contains(h, hf_repo(model_kind::cherry)));
-    CHECK(contains(h, "aidevgen-log.txt"));
-    // the download size of each model, and no stale size
-    CHECK(contains(h, "about 21 GB") && contains(h, "about 31 GB") && contains(h, "about 34 GB"));
-    CHECK(!contains(h, "12-25") && !contains(h, "30 GB"));
-    // the VRAM need reads "8 GB" (the 7.5 GiB cutoff is an implementation detail)
-    CHECK(!contains(h, "7.5"));
-    // the test hook is documented
-    CHECK(contains(h, "AIDEVGEN_NO_BROWSER=1"));
+    CHECK(build_env(force_plan("cpu-kiwi", make_hw(30 * GiB, 8, false, {}))).size() == 10);
 }
 
 static void test_status_messages() {
@@ -1508,7 +1497,7 @@ static void test_exit_message() {
     // different failure (it used to turn an out-of-memory exit into "check the internet")
     const std::string offline = "0.00.500.000 E get_repo_commit: error: HTTPLIB failed: Could not establish connection";
     const std::string oom_line = "1.0.0.0 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7000 MiB on device 0: cudaMalloc failed: out of memory";
-    CHECK(contains(exit_message(1, { offline, oom_line }, true), "didn't fit in this PC's free memory"));
+    CHECK(contains(exit_message(1, { offline, oom_line }, true), "ran out of free memory while it was starting"));
     CHECK(!contains(exit_message(3, { offline, "1.0.0.0 E srv    load_model: failed to load model" }, true), "internet"));
     // one failed attempt that the retry then got through is not a download failure either
     CHECK(!contains(exit_message(3, { "1.0.0.0 E common_pull_file: download failed: Connection (status: 0)",
@@ -1725,7 +1714,11 @@ static void test_second_launch() {
     CHECK(parse_port_file("8081\n") == 8081);
     CHECK(parse_port_file(" 8089 ") == 8089);
     CHECK(parse_port_file("8080") == 8080);
-    CHECK(parse_port_file("8090") == -1); // outside the launcher's ports
+    CHECK(parse_port_file("8090") == 8090);   // given with --port
+    CHECK(parse_port_file("1024") == 1024);
+    CHECK(parse_port_file("65535") == 65535);
+    CHECK(parse_port_file("1023") == -1);     // outside what --port takes
+    CHECK(parse_port_file("65536") == -1);
     CHECK(parse_port_file("80") == -1);
     CHECK(parse_port_file("") == -1);
     CHECK(parse_port_file("abc") == -1);
@@ -1780,12 +1773,12 @@ static void test_no_paths_in_console_text() {
         const auto hw_low = make_hw(8 * GiB, 4, false, {});
         std::vector<std::string> out = {
             missing_server_message(true), missing_server_message(false), start_failed_message(), port_busy_message(),
-            already_running_message(), already_running_opening_text(), gpu_fallback_text(model_kind::mango), no_terminal_message(),
+            already_running_message(), already_running_opening_text(), no_terminal_message(),
             checking_text(), still_checking_gpu_text(), getting_ready_text(model_kind::mango), getting_ready_text(model_kind::none), loading_text(),
-            unknown_option_message(), help_text(),
+            unknown_option_message(),
             download_text(1, 2), speed_text(eval_line("256", "20.88")),
-            summary_line(hw_gpu, choose(hw_gpu)), choose(hw_gpu).reason, choose(hw_low).reason,
-            force_plan("cuda-cherry", hw_low).reason, force_plan(bindir, hw_low).reason,
+            summary_line(hw_gpu, force_plan("cuda-cherry", hw_gpu)), force_plan("cuda-cherry", hw_gpu).reason,
+            force_plan("cuda-cherry", hw_low).reason, force_plan(bindir, hw_low).reason, benchmark_speed_text({ 20.0 }),
         };
         for (long long code : { 1ll, 3ll, 0xC0000135ll }) {
             out.push_back(exit_message(code, errs, true));
@@ -1796,7 +1789,7 @@ static void test_no_paths_in_console_text() {
         out.push_back(exit_message(1, { "1.0.0.0 E common_pull_file: error writing to file: " + bindir + "/m.gguf" }, true, drive));
         out.push_back(disk_full_message(drive));
         for (const auto & e : errs) {
-            out.push_back(runtime_notice(e));
+            out.push_back(runtime_notice(e, 8192));
         }
         for (const auto & s : out) {
             CHECK(!contains(s, ":\\"));
@@ -2060,6 +2053,20 @@ static void test_benchmark_report_marks_failed_runs() {
     CHECK(contains(report, "Run 2: failed"));
     CHECK(contains(report, "Run 3: 20.00 tokens per second"));
     CHECK(contains(report, "Median: 20.50 tokens per second")); // median of the 2 good runs
+    CHECK(!contains(report, "Setup:")); // a --force plan has no command of its own
+
+    // a setup of the plan: the report names the command that starts it
+    CHECK(contains(benchmark_report_text(hw, p, { 21.0 }, "", "aidevgen --kiwi --cpu --profile balanced"),
+                   "Setup: aidevgen --kiwi --cpu --profile balanced\nModel: Kiwi\n"));
+
+    // the one line in the window
+    CHECK(benchmark_speed_text({ 21.0, -1, 20.0 }) == "Measured speed: 20.50 tokens per second.");
+    CHECK(benchmark_speed_text({ -1, -1, -1 }) == "The speed test did not work with this setup.");
+    CHECK(benchmark_speed_text({}) == "The speed test did not work with this setup.");
+    // with several chats the line says that one was measured
+    CHECK(benchmark_speed_text({ 20.0 }, 1) == "Measured speed: 20.00 tokens per second.");
+    CHECK(benchmark_speed_text({ 20.0 }, 4) == "Measured speed with one chat: 20.00 tokens per second.");
+    CHECK(benchmark_speed_text({ -1 }, 4) == "The speed test did not work with this setup.");
 }
 
 static bool is_ascii_text(const std::string & s) {
@@ -2083,110 +2090,31 @@ static void test_all_user_text_is_ascii() {
         getting_ready_text(model_kind::cherry),
         getting_ready_text(model_kind::none),
         still_checking_gpu_text(),
-        help_text(),
         download_text(1, 2),
-        gpu_fallback_text(model_kind::mango),
-        gpu_fallback_text(model_kind::kiwi),
-        gpu_fallback_text(model_kind::cherry),
-        gpu_fallback_text(model_kind::none),
+        benchmark_speed_text({ 20.0, -1 }),
+        benchmark_speed_text({}),
+        disk_full_message(model_drive()),
+        port_taken_message(8090),
+        no_help_page_text("model"),
+        no_help_page_text(""),
     };
 
-    // every row of the decision table, plus both refusal branches (no GPU, and a GPU without enough RAM)
-    const std::vector<hw_info> rows = {
-        make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }), // cherry
-        make_hw(48 * GiB, 24, true, {}),                                               // mango
-        make_hw(30 * GiB, 24, true, {}),                                               // kiwi
-        make_hw(20 * GiB, 24, true, {}),                                               // none (no GPU)
-        make_hw(16 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB) }), // none (GPU, low RAM)
-    };
-    for (const auto & hw : rows) {
-        const auto plan = choose(hw);
-        texts.push_back(plan.reason);
-        texts.push_back(summary_line(hw, plan));
+    // every --force plan, and the refusals (no such card, no such name)
+    const hw_info with_cards = make_hw(64 * GiB, 24, true, { make_gpu("CUDA", "CUDA0", 11 * GiB, 12 * GiB),
+                                                             make_gpu("Vulkan", "Vulkan0", 11 * GiB, 12 * GiB) });
+    const hw_info no_cards   = make_hw(16 * GiB, 8, true, {});
+    for (const hw_info & hw : { with_cards, no_cards }) {
+        for (const auto & name : force_names()) {
+            const auto plan = force_plan(name, hw);
+            texts.push_back(plan.reason);
+            texts.push_back(summary_line(hw, plan));
+        }
     }
+    texts.push_back(force_plan("banana", no_cards).reason);
 
     for (const auto & t : texts) {
         CHECK(is_ascii_text(t));
     }
-}
-
-//
-// Installed-RAM and disk-type checks
-//
-
-static void test_refuse_message_names_igpu_gap() {
-    const uint64_t visible   = (uint64_t) (13.9 * (double) GiB);
-    const uint64_t installed = 16 * GiB;
-    CHECK(refusal_text(visible, installed) ==
-          "This PC shows 14 GB of memory to Windows, but 16 GB is installed. Some of it may be reserved "
-          "for the built-in graphics. If your BIOS has a setting for shared graphics memory (UMA Frame "
-          "Buffer, DVMT or Shared Memory), lowering it leaves more for the AI.");
-}
-
-static void test_refuse_message_plain() {
-    const uint64_t    visible  = (uint64_t) (13.9 * (double) GiB);
-    const std::string expected = "This PC doesn't have enough memory to run this AI model. It needs at "
-                                  "least 16 GB of RAM; this PC has 14 GB.";
-    CHECK(refusal_text(visible, 8 * GiB) == expected); // installed also below 16 GB
-    CHECK(refusal_text(visible, 0) == expected);       // installed unknown
-}
-
-static void test_disk_type_hdd_changes_message() {
-    const std::string expected = "This PC keeps the AI model on a hard disk or USB drive, not a "
-                                  "solid-state drive, so each reply could take several minutes.";
-    CHECK(disk_warning_sentence(disk_kind::hdd) == expected);
-    CHECK(disk_warning_sentence(disk_kind::removable) == expected);
-}
-
-static void test_disk_type_ssd_keeps_default_message() {
-    CHECK(disk_warning_sentence(disk_kind::ssd).empty());
-}
-
-static void test_disk_type_unknown_keeps_default_message() {
-    // fail open: an unidentified disk never changes the message, let alone refuses
-    CHECK(disk_warning_sentence(disk_kind::unknown).empty());
-}
-
-//
-// Cross-feature wiring checks (refusal_text()/disk_warning_sentence() wired into cpu_rows()/choose())
-//
-
-static void test_refusal_uses_igpu_text_when_installed_16gb() {
-    // below LOWRAM_MIN_RAM (15 GiB) visible RAM, but 16 GiB actually installed: choose() must pass
-    // hw.installed_ram_bytes through to refusal_text() so the iGPU-gap wording appears here too, not
-    // just when refusal_text() is called directly (see test_refuse_message_names_igpu_gap above)
-    hw_info hw              = make_hw(12 * GiB, 8, false, {});
-    hw.installed_ram_bytes  = 16 * GiB;
-    auto refused = choose(hw);
-    CHECK(refused.model == model_kind::none);
-    CHECK(contains(refused.reason, "is installed"));
-    CHECK(contains(refused.reason, "BIOS"));
-    CHECK(!contains(refused.reason, "It needs at least 16 GB of RAM"));
-}
-
-static void test_low_ram_reason_on_hdd() {
-    // low-memory band (15 GiB <= RAM < the Kiwi cutoff) with the model on a spinning/USB disk: cpu_rows()
-    // must swap in disk_warning_sentence()'s text instead of the generic "Replies will be slow."
-    hw_info hw    = make_hw(20 * GiB, 8, false, {});
-    hw.model_disk = disk_kind::hdd;
-    auto p = choose(hw);
-    CHECK(p.model == model_kind::kiwi);
-    CHECK(p.low_ram);
-    CHECK(contains(p.reason, "low-memory mode"));
-    CHECK(contains(p.reason, "hard disk or USB drive"));
-    CHECK(!contains(p.reason, "Replies will be slow."));
-}
-
-static void test_low_ram_reason_on_ssd() {
-    // same band, but an SSD (or unknown, the default): the "Replies will be slow." sentence is unchanged
-    hw_info hw    = make_hw(20 * GiB, 8, false, {});
-    hw.model_disk = disk_kind::ssd;
-    auto p = choose(hw);
-    CHECK(p.model == model_kind::kiwi);
-    CHECK(p.low_ram);
-    CHECK(contains(p.reason, "low-memory mode"));
-    CHECK(contains(p.reason, "Replies will be slow."));
-    CHECK(!contains(p.reason, "hard disk"));
 }
 
 // fix round 1: the pure half of detect_model_disk()'s Linux branch (launcher-main.cpp), which reads
@@ -2219,20 +2147,11 @@ static void test_disk_kind_from_sysfs() {
 }
 
 int main() {
-    test_choose_cuda_12gb_64gb();
-    test_choose_cuda_cap();
-    test_choose_cache_floor();
-    test_choose_cuda_little_free_vram();
-    test_choose_vulkan_when_no_cuda();
-    test_choose_prefers_cuda_over_vulkan();
-    test_choose_picks_biggest_cuda_card();
-    test_choose_gpu_too_small_falls_to_cpu();
-    test_choose_gpu_ok_but_ram_low();
-    test_choose_vram_8gb_class();
-    test_choose_thresholds_exact();
-    test_choose_no_gpu_backend();
-    test_choose_ram_display_never_contradicts();
-    test_cpu_fallback();
+    test_force_cuda_card();
+    test_force_cache_rounds_down();
+    test_force_cuda_little_free_vram();
+    test_force_picks_biggest_card();
+    test_should_retry_on_cpu();
     test_threads();
     test_threads_physical_cores();
     test_detect_perf_cores();
@@ -2244,11 +2163,6 @@ int main() {
     test_mtp_companion_file();
     test_join_path();
     test_all_models();
-    test_model_fits();
-    test_model_speed_and_quality_text_never_empty_for_real_models();
-    test_parse_menu_choice();
-    test_model_menu_text();
-    test_plan_for_model();
     test_build_args_cpu_mango();
     test_build_args_cpu_kiwi();
     test_build_args_cuda_cherry();
@@ -2267,17 +2181,22 @@ int main() {
     test_classify_line();
     test_speed_text();
     test_runtime_notice();
+    test_chat_tokens_in_line();
+    test_chat_fill_watch();
+    test_exit_codes();
+    test_app_messages();
+    test_json_values();
+    test_json_pc_and_setup();
+    test_json_events();
     test_download_progress();
     test_parse_list_devices();
     test_list_devices_complete();
     test_startup_notices();
     test_summary_line();
     test_force_override();
-    test_low_ram_mode();
     test_cache_ram_mib();
     test_build_args_always_sets_cache_ram();
     test_build_args_low_ram();
-    test_help_text();
     test_status_messages();
     test_exit_message();
     test_model_drive();
@@ -2304,14 +2223,6 @@ int main() {
     test_benchmark_report_has_all_fields();
     test_benchmark_report_marks_failed_runs();
     test_all_user_text_is_ascii();
-    test_refuse_message_names_igpu_gap();
-    test_refuse_message_plain();
-    test_disk_type_hdd_changes_message();
-    test_disk_type_ssd_keeps_default_message();
-    test_disk_type_unknown_keeps_default_message();
-    test_refusal_uses_igpu_text_when_installed_16gb();
-    test_low_ram_reason_on_hdd();
-    test_low_ram_reason_on_ssd();
     test_disk_kind_from_sysfs();
 
     if (g_failed != 0) {

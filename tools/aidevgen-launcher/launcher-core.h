@@ -2,27 +2,21 @@
 
 // aidevgen launcher: the pure part (no OS calls), unit-tested by tests/test-aidevgen-launcher.cpp
 //
-// decision table (total physical RAM, the best GPU's total VRAM; GiB = 1024^3):
-//   CUDA GPU of the 8 GB class and a "24 GB" PC           -> Cherry on CUDA
-//   else Vulkan GPU of the 8 GB class and a "24 GB" PC    -> Cherry on Vulkan
-//   else a "40 GB" PC                                     -> Mango on CPU
-//   else a "26 GB" PC                                     -> Kiwi on CPU
-//   else a "16 GB" PC                                     -> Kiwi on CPU, low-memory mode
-//   else                                                  -> none, with a plain-English reason
-// "8 GB class" = total VRAM >= 7.5 GiB (an 8 GB card reports about 8191 MiB); the MoE cache is
-// min(7488, floor(0.6 * FREE VRAM in MiB)). an "N GB" PC reports a little less than N GiB of total physical
-// RAM, so the RAM cutoffs carry a tolerance too: 24 GB = 23.5 GiB, 26 GB = 25.5 GiB, 40 GB = 39 GiB, 16 GB =
-// 15 GiB (the sentences keep the nominal 24 / 26 / 40 / 16 GB). low-memory mode (15 GiB <= RAM < the Kiwi
-// cutoff, or --force cpu-lowram) sets --cache-ram 0 and drops the MTP draft model; a usable graphics card
-// alongside too little RAM for it gets no GPU-specific sentence any more - the low-memory row above already
-// covers that whole band, with or without a GPU
+// what runs on a PC is decided by the plan (common/aidev-plan.h). what is left of the old way here is the
+// `--force <plan>` path: force_plan() + build_args() + build_env(), kept as it was, because people and our own
+// tests start fixed setups with it. a planned start uses setup_args() / setup_env() (launcher-options.h).
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace aidev_plan {
+struct model_row; // common/aidev-plan.h
+}
 
 // the drive llama-server's -hf cache lives on (see locate_model_drive): what kind of disk it is, so a
 // low-RAM plan can warn that a reply will be extra slow on a spinning disk. "removable" covers USB disks,
@@ -56,7 +50,17 @@ struct hw_info {
     std::vector<gpu> gpus;
 };
 
-enum class model_kind { none, mango, kiwi, cherry, durian, ternberry };
+// one entry per row of the model table, made from the table itself, so a new row is all a new model needs
+enum class model_kind {
+    none,
+#define AIDEV_MODEL(id_, ...) id_,
+#include "aidev-models.inc"
+#undef AIDEV_MODEL
+};
+// the row of a model; nullptr for none. every model_* / hf_* function below only reads this row
+const aidev_plan::model_row * model_row_of(model_kind m);
+// the model of a row id ("kiwi"); none when there is no such row
+model_kind                    model_kind_of(const std::string & id);
 
 struct launch_plan {
     model_kind  model = model_kind::none;
@@ -66,12 +70,12 @@ struct launch_plan {
     int         threads_batch = 0;  // prompt-reading (batch) threads on hybrid CPUs; 0 = don't pass -tb/-Cb
     std::string cpu_mask_batch;     // for -Cb; "" = don't pass -tb/-Cb either (build_args' only gate)
     int         moe_cache_mib = 0;  // GPU plans only
-    bool        low_ram       = false; // CPU plans only: 15 GiB <= RAM < the Kiwi cutoff, or --force cpu-lowram
+    bool        low_ram       = false; // --force cpu-lowram: mapped file, RAM tier, no guessing ahead
     int         prompt_cache_mib = 0;  // --cache-ram value for any plan with a model; see cache_ram_mib()
     // local path to the model's MTP companion head, for --mtp-override; set by the caller (launcher-main.cpp,
-    // after choose()/force_plan() picks the model) once it has resolved/downloaded the file named by
-    // mtp_companion_file() below -- build_args() stays a pure function, so this is empty (no override
-    // passed) whenever that resolution hasn't happened yet or failed, never a build_args-level decision.
+    // after force_plan() picks the model) when the file named by mtp_companion_file() below lies next to
+    // the program -- build_args() stays a pure function, so this is empty (no override passed) when it
+    // does not, never a build_args-level decision.
     // Always empty for low_ram plans (see build_args(): MTP is dropped there regardless, upstream #34485).
     std::string mtp_override_path;
     // user decision: the default launch (zero env vars, zero flags) should be the fastest measured
@@ -84,68 +88,56 @@ struct launch_plan {
     std::string reason;             // one plain sentence: why this plan, or why nothing can run
 };
 
-// the decision table above
-launch_plan choose(const hw_info & hw);
-
-// user decision 2026-12-21: no silent auto-pick when a console is there to ask -- see launcher-main.cpp's
-// main() for the non-interactive bypass (stdin not a console, or --force/an explicit model override is
-// given) that keeps today's behavior unchanged for Juicer, the release gate, and any other automated caller.
-// Every model this launcher can pick, in menu order (model_kind::none excluded).
+// every model of the table, in table order (model_kind::none excluded)
 std::vector<model_kind> all_models();
-// true when this PC's RAM (and, for a GPU-only model, VRAM) meets the model's own minimum -- the same
-// thresholds choose()/cpu_rows() use, exposed per-model for the menu. model_kind::none is never a fit.
-bool model_fits(model_kind m, const hw_info & hw);
-// a short, explicitly-labelled reference speed ("~23 tok/s on our Ryzen 9 5900X") -- never implies this
-// PC's own speed, since it is unmeasured (standing project rule). "" for model_kind::none.
-std::string model_speed_text(model_kind m);
-// a short quality line ("KL 0.586 vs the base model") from this project's own measured figures. "" for none.
-std::string model_quality_text(model_kind m);
-// the full menu: one line per all_models() entry (fit status, speed, quality, download size), the
-// recommended one marked "[recommended]". Pure text, no I/O -- launcher-main.cpp prints it and reads the
-// reply.
-std::string model_menu_text(const hw_info & hw, model_kind recommended);
-// parses a menu reply: "" (just Enter) -> recommended; a whole number 1..count -> that index (1-based);
-// anything else -> false (the caller re-prompts). Never throws on garbage input.
-bool parse_menu_choice(const std::string & input, int count, int recommended_1based, int & chosen_1based);
-// the launch_plan for a specific model the user (or a non-interactive caller) picked, independent of
-// whether it is the auto-recommended one or whether model_fits() said yes. Cherry finds its own best GPU
-// (same search choose() uses internally); if none is found, model = none with a plain-English reason
-// (matching cpu_rows()'s own refusal-text shape) rather than a broken launch attempt.
-launch_plan plan_for_model(model_kind m, const hw_info & hw);
 
-// the CPU rows of the table (Mango, else Kiwi, else none + the not-enough-memory sentence): the retry when
-// a GPU plan's server dies before it listens
-launch_plan cpu_fallback_plan(const hw_info & hw);
-// true when the failure is the graphics card's (out of memory, a GPU error, a crash), so the CPU may still
-// work; false for exit 0, a download / disk / port failure, or missing files (the CPU would fail the same way)
+// the exit codes of aidevgen. apps and scripts rely on them (`aidevgen --help json`), so a number never changes
+// its meaning. stopping aidevgen by hand (Ctrl+C, closing the window) is no error: 0
+enum class launcher_exit {
+    fine            = 0,
+    other           = 1, // another error
+    bad_option      = 2, // a wrong option, name or value
+    cannot_run      = 3, // no room on the drive for the model
+    download_failed = 4,
+    did_not_start   = 5, // every try failed
+    port_taken      = 6, // the port given with --port
+};
+// the "code" of the error event that goes with it ("" for fine)
+const char *  error_code_name(launcher_exit e);
+// what the end of llama-server means for aidevgen. listened = the chat was up before. port_by_hand = the port
+// came from --port. a start that a lower setup may still save is sorted out before (should_retry_on_cpu)
+launcher_exit exit_of_engine(long long exit_code, const std::vector<std::string> & error_lines, bool listened,
+                             bool port_by_hand);
+
+// true when the failure is this setup's own (out of memory, a graphics card error, a crash), so a lower setup
+// may still work; false for exit 0, a download / disk / port failure, or missing files (every setup would
+// fail the same way)
 bool        should_retry_on_cpu(long long exit_code, const std::vector<std::string> & error_lines);
-// `cpu_model` is what cpu_fallback_plan(hw) picked, so the text names the model that is actually about to
-// load (and, via model_download_size(), its separate download size if it isn't cached yet)
-std::string gpu_fallback_text(model_kind cpu_model);
-
-// test-only override: "cpu-kiwi" | "cpu-mango" | "cpu-lowram" | "cuda-cherry" | "vulkan-cherry"; keeps the
-// real thread count and the VRAM-derived cache size. returns model none + reason for an unknown name or a
-// missing GPU
+// --force: "cpu-kiwi" | "cpu-mango" | "cpu-lowram" | "cuda-cherry" | "vulkan-cherry"; keeps the real thread
+// count and the VRAM-derived cache size. returns model none + reason for an unknown name or a missing GPU
+const std::vector<std::string> & force_names();
 bool        is_force_name(const std::string & which);
 launch_plan force_plan(const std::string & which, const hw_info & hw);
 
 // argv for llama-server, the first element is the exe path; empty for model none
 std::vector<std::string> build_args(const launch_plan & p, int port, const std::string & bindir);
 
+// the AIDEV_* switches of the measured CPU setups, each set to 1 when the CPU computes. one list for the old
+// plans (build_env) and the new setups (setup_env)
+const std::vector<std::string> & cpu_speed_flags();
 // AIDEV_* vars for CPU plans, empty for GPU plans
 std::vector<std::pair<std::string, std::string>> build_env(const launch_plan & p);
 
 std::string hf_repo(model_kind m);
 // the first part of the model inside hf_repo(), passed as --hf-file so the engine never chooses a file itself
 std::string hf_model_file(model_kind m);
-std::string model_name(model_kind m);  // "Mango" | "Kiwi" | "Cherry" | "Durian" | "Ternberry" | ""
+std::string model_name(model_kind m);  // "Mango", ...; "" for none
 // dir + "/" + file, tolerating a trailing "/" or "\\" on dir already; dir == "" returns file as-is
 std::string join_path(const std::string & dir, const std::string & file);
 // the filename of this model's MTP companion head (for --mtp-override), already published in the
-// model's own HF repo (hf_repo()) -- the caller resolves/downloads it (an OS/network operation, so
-// not done here) and sets launch_plan::mtp_override_path before calling build_args(). "" for none.
+// model's own HF repo (hf_repo()); "" when the model has none (its head is built in) and for model none
 std::string mtp_companion_file(model_kind m);
-// a model's .gguf download size on disk, decimal bytes (the model file plus the shared part); 0 for model none
+// a model's .gguf download size on disk, decimal bytes (all parts); 0 for model none
 uint64_t model_file_bytes(model_kind m);
 // the --cache-ram value (MiB): 0 when low_ram (the engine's prompt cache is skipped entirely - see
 // upstream issue #33970), else floor((ram_bytes - model_file_bytes(m) - 8 GiB) / MiB),
@@ -156,8 +148,9 @@ std::string server_exe_name();         // "llama-server.exe" on Windows, "llama-
 // the engine code, next to the server: llama-server.exe is a small stub on Windows that loads it
 std::string server_impl_lib_name();    // "llama-server-impl.dll" on Windows, "libllama-server-impl.so" elsewhere
 
-// first port in 8080..8089 for which is_free returns true, else -1
-int pick_port(const std::function<bool(int)> & is_free);
+// first port in 8080..8089 for which is_free returns true, else -1. by_hand > 0 (--port N): that port or -1, no
+// other one is tried, because the app that gave it expects the chat there
+int pick_port(const std::function<bool(int)> & is_free, int by_hand = 0);
 
 // Windows command line for CreateProcessW: every element quoted/escaped so that CommandLineToArgvW and the
 // MSVC CRT give back exactly the same argv (spaces, quotes, trailing backslashes, empty strings)
@@ -171,14 +164,35 @@ line_class classify_line(const std::string & line);
 // friendly console text for a tokens_per_second line, e.g. "Reply speed: 20.88 tokens per second";
 // empty (print nothing) for replies under 8 tokens, inf/nan speeds or a line that doesn't parse
 std::string speed_text(const std::string & line);
+// the same speed as a number; 0 for every line that speed_text() says nothing about
+double      reply_speed(const std::string & line);
 
 // error lines never reach the console raw; a known runtime condition the user can act on while the
-// server keeps running gets one plain sentence (e.g. the chat outgrew the context), anything else ""
-std::string runtime_notice(const std::string & line);
+// server keeps running gets one plain sentence, anything else "". the only one today: the chat is full
+// (chat_full_text() of launcher-ui.h). limit = tokens of one chat in the running setup
+std::string runtime_notice(const std::string & line, int limit);
 
-// download progress from one line of llama-server's /models/sse stream; sums every file in the event
-bool        parse_download_progress(const std::string & sse_line, uint64_t & done, uint64_t & total);
-std::string download_text(uint64_t done, uint64_t total);
+// how full a chat is after a reply, from the server's line
+//   slot      release: id  0 | task 26 | stop processing: n_tokens = 108, truncated = 0
+// -1 for every other line. slot, when given, gets the number after "id" (0 when it can't be read). cut, when
+// given, says whether the server ended this reply because the chat had no room left (truncated = 1)
+int chat_tokens_in_line(const std::string & line, int * slot = nullptr, bool * cut = nullptr);
+// says once per chat slot that the chat there is nearly full, and again only after it was emptier in between (a
+// new chat took the slot)
+struct chat_fill_watch {
+    static constexpr int NEARLY_FULL_PERCENT = 85;
+
+    bool nearly_full(int slot, int used, int limit); // true: say it now
+
+private:
+    std::set<int> said_;
+};
+
+// download progress from one line of llama-server's /models/sse stream; sums every file in the event.
+// helper_only: set to true when every file of the event is a helper file, not the model
+bool        parse_download_progress(const std::string & sse_line, uint64_t & done, uint64_t & total,
+                                    bool * helper_only = nullptr);
+std::string download_text(uint64_t done, uint64_t total, bool helper = false);
 // true for the events that end the download phase (status change to loading, download finished)
 bool        sse_download_over(const std::string & sse_line);
 
@@ -189,11 +203,16 @@ bool parse_predicted_per_second(const std::string & json_response_body, double &
 
 // --benchmark's report: one line per field, one row per run (tok_s entry < 0 = that run failed), then
 // the median of the runs that didn't fail. memory_line "" prints as "unknown" (memory_summary()
-// fills it in; "" here keeps this function testable on its own)
+// at merge; "" here keeps this function testable on its own). command = the aidevgen command that starts the
+// measured setup, one more line; "" (a --force plan) leaves the line out
 std::string benchmark_report_text(const hw_info & hw, const launch_plan & p, const std::vector<double> & tok_s,
-                                   const std::string & memory_line);
-// a model's download size as Hugging Face lists it (decimal GB), e.g. "about 34 GB";
-// "about 21-34 GB" for model none
+                                   const std::string & memory_line, const std::string & command = "");
+// the result of a speed test in one line for the window; with several chats it says that one was measured
+std::string benchmark_speed_text(const std::vector<double> & tok_s, int chats = 1);
+// the median of the runs that did not fail; -1 when all failed
+double      benchmark_median(const std::vector<double> & tok_s);
+// a model's download size as Hugging Face lists it (decimal GB), e.g. "about 34 GB"; the smallest and the
+// largest of the table for model none ("about 17-34 GB")
 std::string model_download_size(model_kind m);
 // shown once 15 s into a start with no progress, no loading line and no "download over" event yet; true
 // whether the model is being downloaded or is already cached (a cached start's pre-load steps can take
@@ -210,7 +229,8 @@ struct startup_notices {
 
     model_kind model = model_kind::none;
 
-    std::string progress(uint64_t done, uint64_t total); // a download progress event: its text, always shown
+    // a download progress event: its text, always shown
+    std::string progress(uint64_t done, uint64_t total, bool helper = false);
     void        download_over();                         // the server's download phase ended (or was skipped)
     std::string loading_line();                          // the loading line: loading_text() the first time
     void        listening();                             // the server is up
@@ -294,8 +314,6 @@ bool apply_threads_override(launch_plan & p, const std::string & value, std::str
 // "Found: NVIDIA GeForce RTX 3060 12 GB, 64 GB RAM, 12 cores -> Cherry on CUDA"
 std::string summary_line(const hw_info & hw, const launch_plan & p);
 
-std::string help_text();
-
 // the drive llama-server's -hf cache (where the model is saved) is on, found the way common/hf-cache.cpp
 // finds the cache: LLAMA_CACHE, HF_HUB_CACHE, HUGGINGFACE_HUB_CACHE, HF_HOME, XDG_CACHE_HOME, then the
 // home folder (USERPROFILE on Windows, HOME elsewhere). getenv returns "" for an unset variable
@@ -316,24 +334,14 @@ std::string disk_full_message(const model_drive & drive); // names the drive, ne
 disk_kind disk_kind_from_sysfs(const std::string & rotational, const std::string & removable,
                                 const std::string & device_path);
 
-// the model-disk warning's last sentence, or "" to leave today's wording alone (ssd, and unknown: fail
-// open, never warn/refuse on an unidentified disk). the coordinator appends this to the low-RAM reason
-// (choose()/cpu_rows()) in place of "Replies will be slow." at merge time; this function is standalone
-// and untouched by that wiring
-std::string disk_warning_sentence(disk_kind d);
-
-// the low-memory refusal message: names the iGPU-reserved-memory gap when Windows shows less RAM than is
-// physically installed (visible < 15 GiB and installed >= 16 GB), else today's plain "needs at least
-// 16 GB" wording. `visible_bytes` is the OS-visible RAM (hw_info::ram_bytes); `installed_bytes` is
-// hw_info::installed_ram_bytes (0 = unknown, which always takes the plain branch). standalone: the
-// coordinator wires this into cpu_rows()'s refusal text at merge time
-std::string refusal_text(uint64_t visible_bytes, uint64_t installed_bytes);
-
 // plain-English messages: each is one sentence plus what to do. none of them carries a local path
 // (paths contain the user name); full paths go to the log only
 std::string exit_message(long long exit_code, const std::vector<std::string> & error_lines, bool log_in_app_folder,
                          const model_drive & drive = model_drive());
 std::string port_busy_message();
+std::string port_taken_message(int port); // the port given with --port
+// `--help <something>` without a page: closest = closest_help_topic() of it, "" when nothing is close
+std::string no_help_page_text(const std::string & closest);
 // llama-server isn't next to aidevgen (e.g. started from inside Explorer's zip view, which extracts only the
 // exe): say to extract the download first. windows: the zip / Extract All wording
 std::string missing_server_message(bool windows);
@@ -342,7 +350,7 @@ std::string already_running_message();  // a second copy was started while the f
 std::string already_running_opening_text(); // ... and the first copy's chat answers: open it again
 
 // second launch: the first copy writes its port to a small file next to its single-instance lock
-int parse_port_file(const std::string & text);           // 8080..8089, else -1
+int parse_port_file(const std::string & text);           // 1024..65535 (what --port takes), else -1
 int parse_http_status(const std::string & response_head); // "HTTP/1.1 200 OK" -> 200, else -1
 
 // Linux started from a file manager (no terminal): re-launch inside a terminal emulator. only when neither

@@ -1003,6 +1003,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.output_top_k            == other.cparams.output_top_k            &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1072,6 +1073,9 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_top         = nullptr; // [2*output_top_k, n_outputs] the best scores and their tokens, replaces t_logits
+    ggml_tensor * t_top_inp     = nullptr; // [n_embd, n_outputs] the input of the head for t_top, not for drafts
+    ggml_tensor * t_top_w       = nullptr; // the head that made t_top: model.output or model.output_dft
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1237,8 +1241,15 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // the best cparams.output_top_k rows of the head w go to res->t_top. false: not asked for or not possible
+    bool build_output_top(
+              ggml_tensor * w,
+              ggml_tensor * ids, // the token of each row, null: the row number
+              ggml_tensor * cur) const;
+
     // lm head of an MTP draft graph: model.output, or only the rows of the draft vocabulary when one is set
     // (llama_model_set_draft_vocab), scattered into -inf logits of the full vocabulary
+    // returns null when the best rows went to res->t_top
     ggml_tensor * build_output_draft(
               ggml_tensor * cur) const;
 

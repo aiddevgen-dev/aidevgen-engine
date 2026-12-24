@@ -2226,6 +2226,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // AIDEV_HEAD_TOP=1: the drafts are picked from the best scores, so the head keeps no others
+        {
+            const char * e = getenv("AIDEV_HEAD_TOP");
+            if (e && atoi(e) != 0) {
+                llama_set_output_top_k(ctx_dft, common_sampler_n_top(smpls[0].get()));
+            }
+        }
+
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 

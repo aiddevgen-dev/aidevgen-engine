@@ -9,10 +9,11 @@ bool aidev_arch_is_qwen4exp(const char * architecture);
 
 // The real defaulting logic, taking the already-decided "is this a qwen4exp model" boolean
 // instead of a model object, so it's unit-testable without loading a real GGUF: sets each of the
-// 13 proven-safe AIDEV_* flags to "1" unless the user already set it (0 or 1 -- explicit always
-// wins), and applies AIDEV_AUTO_TOPOLOGY's CPU mask directly to `params.cpuparams` when the user
-// left placement unclaimed (see aidev-defaults.cpp for why a plain env-var set isn't enough for
-// this one flag). No-op when `is_qwen4exp` is false.
+// 14 proven-safe AIDEV_* flags, and with `params.dld_cpu_step` the 6 of the CPU speed-up, to "1"
+// unless the user already set it (0 or 1 -- explicit always wins), and applies AIDEV_AUTO_TOPOLOGY's
+// CPU mask directly to `params.cpuparams` when the user left placement unclaimed (see
+// aidev-defaults.cpp for why a plain env-var set isn't enough for this one flag). No-op when
+// `is_qwen4exp` is false.
 void aidev_apply_qwen4exp_env_defaults(common_params & params, bool is_qwen4exp);
 
 // aidevgenengine: when the model file's "general.architecture" GGUF key is

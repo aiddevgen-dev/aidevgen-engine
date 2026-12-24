@@ -2169,8 +2169,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (!params.mtp_override_path.empty()) {
         std::string error;
         if (!aidev_apply_mtp_override(model, params.mtp_override_path, error)) {
-            COM_ERR("%s\n", error.c_str());
-            return;
+            if (!params.mtp_override_optional) {
+                COM_ERR("%s\n", error.c_str());
+                return;
+            }
+            // the model still has its own head: a failed override writes nothing
+            COM_WRN("mtp-override-hf: starting without '%s': it could not be applied (%s)\n", params.mtp_override_hf.c_str(), error.c_str());
         }
     }
 

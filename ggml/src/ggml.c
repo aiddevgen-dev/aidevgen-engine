@@ -5520,6 +5520,9 @@ struct ggml_tensor * ggml_argsort_top_k(
 
     struct ggml_tensor * result = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);
 
+    // only the first k columns are read, a backend can leave the others unsorted
+    ggml_set_op_params_i32(result, 1, k);
+
     result = ggml_view_4d(ctx, result,
                 k, result->ne[1], result->ne[2], result->ne[3],
                    result->nb[1], result->nb[2], result->nb[3],

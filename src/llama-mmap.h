@@ -102,7 +102,9 @@ struct llama_memory_range {
 using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
-void llama_prefetch(llama_memory_ranges mr);
+// aidevgenengine: returns 0 if the system took the request or there was nothing to ask for, -1 if it was not asked, else its
+// error code. counted: the caller counts the refusals, so none is logged here, and a process with a working-set cap asks too.
+int llama_prefetch(llama_memory_ranges mr, bool counted = false);
 
 // aidevgenengine (Round 10 Session 4, "ramfixes" piece): the current process's own hard
 // per-process resident-memory ceiling, in bytes, if one is actually in effect -- 0 otherwise
