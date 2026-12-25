@@ -14,11 +14,14 @@ add_executable(${TARGET}
     launcher-options.h
     launcher-ui.cpp
     launcher-ui.h
+    launcher-measured.cpp
+    launcher-measured.h
     # the plan (v1.2.4): pure C++, compiled in directly, no engine library is linked
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-tables.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-place.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-rules.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/aidev-plan-measured.cpp
 )
 set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME aidevgen)
 

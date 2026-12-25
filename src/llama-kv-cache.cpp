@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -88,7 +89,8 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) :
+    const layer_filter_cb & filter_mmap,
+   const llama_kv_row_map & row_map) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -106,6 +108,9 @@ llama_kv_cache::llama_kv_cache(
             kv_size = size_other;
         }
     }
+
+    // after the line above, as a plain map has a row per cell
+    this->row_map = row_map.is_trimmed() ? row_map : llama_kv_row_map::plain(kv_size);
 
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -169,6 +174,13 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    // rows per stream
+    const uint32_t n_row_k = this->row_map.n_k;
+    const uint32_t n_row_v = this->row_map.n_v;
+
+    // the transposed V layout and shared caches address cells, not rows
+    GGML_ASSERT(!row_map.is_trimmed() || (!v_trans && !other));
 
     // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
     // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
@@ -260,8 +272,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_row_k, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_row_v, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -270,8 +282,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, n_row_k, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, n_row_v, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -367,11 +379,19 @@ llama_kv_cache::llama_kv_cache(
 #endif
     }
 
+    // AIDEV_KV_LAZY only where no card takes part (-dev none, or no card at all): a card's driver may read this memory from
+    // outside the process, where a first touch is an error and not a fault that can be answered. Not together with a file
+    // either: tensor_in_file() tells the file's buffer by its type, which is also the type of a lazy buffer.
+    const bool lazy_ok = model.devices.empty() && file_dir == nullptr;
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache", lazy_ok);
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        // a lazy buffer has the type of a mapped file: it is called "CPU" in the log like the normal one
+        const char * buf_name = buft == ggml_backend_cpu_buffer_type() ? ggml_backend_buft_name(buft) : ggml_backend_buffer_name(buf);
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, buf_name, ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
 
     {
@@ -481,8 +501,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            // the rotation runs with q/k/v on the device, not with a file-backed cache
-            const auto buft = layer_in_file(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+            // the rotation runs with q/k/v on the device, not with a file-backed or lazy cache
+            const auto buft = tensor_in_file(cache) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
                                                       : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
@@ -558,6 +578,10 @@ void llama_kv_cache::clear(bool data) {
                 continue;
             }
 #endif
+            if (llama_memory_lazy_clear(buf.get())) {
+                // a zero-page region: the pages were given back, it reads as zeros again
+                continue;
+            }
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
@@ -939,7 +963,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
     bool do_shift = get_has_shift();
 
-    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+    return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::exchange(sc_info, {}));
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -997,7 +1021,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & head  = v_heads[sinfo.strm[s]];
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            // by stream: a ubatch for stream 1 alone has s = 0, and the head of stream 0 would leave a gap in stream 1
+            head = it->v_heads_old[sinfo.strm[s]];
         }
     }
 
@@ -1059,7 +1084,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                if (i >= sc_info.n_k) {
+                    ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                }
 
                 if (layer.v_stream[ssrc]) {
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
@@ -1618,6 +1645,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
 
+    GGML_ASSERT(!row_map.is_trimmed());
+
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
@@ -1638,6 +1667,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
+
+    GGML_ASSERT(!row_map.is_trimmed());
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1702,13 +1733,13 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1) {
-        const int64_t kv_size = get_size();
+        const int64_t n_row = row_map.n_k;
 
         assert(n_embd_gqa == k->ne[0]);
-        assert(kv_size    == k->ne[1]);
+        assert(n_row      == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
-        k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+        k = ggml_reshape_2d(ctx, k, n_embd_gqa, n_row*n_stream);
     }
 
     // store the current K values into the cache
@@ -1823,15 +1854,15 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
-
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            data[s*sinfo.size() + i] = row_map.row_k(sinfo.strm[s], sinfo.idxs[s][i]);
         }
     }
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    GGML_ASSERT(!row_map.is_trimmed());
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -2571,6 +2602,9 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+// comes before the stream count in the state of a trimmed cache, and is no stream count: a plain cache refuses the state
+static constexpr uint32_t LLAMA_KV_STATE_TRIMMED = 0x4d495254; // "TRIM"
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -2579,6 +2613,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (row_map.is_trimmed()) {
+        io.write(&LLAMA_KV_STATE_TRIMMED, sizeof(LLAMA_KV_STATE_TRIMMED));
+        io.write(&row_map.block, sizeof(row_map.block));
     }
 
     io.write(&n_stream, sizeof(n_stream));
@@ -2659,7 +2698,8 @@ void llama_kv_cache::state_read_sinfo(
            llama_seq_id   seq_id,
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
-const slot_info_vec_t *   sinfos_in) {
+const slot_info_vec_t *   sinfos_in,
+                 bool *   from_plain) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2682,6 +2722,31 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+
+    const bool is_trimmed = n_stream_cur == LLAMA_KV_STATE_TRIMMED;
+    if (is_trimmed && !row_map.is_trimmed()) {
+        // the raw keys that a full index needs are not in the state
+        throw std::runtime_error("the saved chat has the smaller index (AIDEV_IDXCACHE_TRIM=1) and this context keeps the full one, "
+                "because the switch is off or because several slots share one memory: the chat has to be read again");
+    }
+
+    // a chat that was saved with the full index, as v1.2.4 does: it has every row that the smaller index needs
+    const bool is_plain = !is_trimmed && row_map.is_trimmed();
+    if (is_plain && (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        throw std::runtime_error("the saved chat has the full index and is not in host memory, see AIDEV_IDXCACHE_TRIM");
+    }
+    if (from_plain) {
+        *from_plain = is_plain;
+    }
+    if (is_trimmed) {
+        uint32_t block;
+        io.read(&block, sizeof(block));
+        if (block != row_map.block) {
+            throw std::runtime_error("the state has a trimmed indexer cache with other blocks");
+        }
+        io.read(&n_stream_cur, sizeof(n_stream_cur));
+    }
+
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -2712,7 +2777,7 @@ const slot_info_vec_t *   sinfos_in) {
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
 
         try {
-            res = res && state_read_data(io, strm, cell_count, sinfo);
+            res = res && state_read_data(io, strm, cell_count, sinfo, is_plain);
         } catch (...) {
             res = false;
         }
@@ -2761,6 +2826,22 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+void llama_kv_cache::state_rows_trimmed(uint32_t n, row_ranges_t & rows_k, row_ranges_t & rows_v) const {
+    const uint32_t b = row_map.block_start(n);
+
+    rows_k.clear();
+    rows_v.clear();
+
+    if (b < n) {
+        const uint32_t r = row_map.row_k(0, b);
+        rows_k.emplace_back(r, r + (n - b));
+    }
+
+    if (b > 0) {
+        rows_v.emplace_back(0, b/row_map.block);
+    }
+}
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
@@ -2771,6 +2852,17 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+
+    // a plain cache has one row per cell
+    row_ranges_t rows_k = cr.data;
+    row_ranges_t rows_v = cr.data;
+
+    if (row_map.is_trimmed() && !cr.data.empty()) {
+        if (cr.data.size() != 1 || cr.data[0].first != 0) {
+            throw std::runtime_error("the cells of a trimmed indexer cache are not in order");
+        }
+        state_rows_trimmed(cr.data[0].second, rows_k, rows_v);
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -2790,7 +2882,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
-        for (const auto & range : cr.data) {
+        for (const auto & range : rows_k) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
             io.write_tensor(k, range.first * k_size_row, buf_size);
@@ -2817,7 +2909,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             io.write(&v_size_row, sizeof(v_size_row));
 
             // Read each range of cells of v_size length and write out
-            for (const auto & range : cr.data) {
+            for (const auto & range : rows_v) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
                 io.write_tensor(v, range.first * v_size_row, buf_size);
@@ -3040,14 +3132,25 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+// Says in words why a saved chat does not fit, after the line with the numbers of the types.
+// The keys are looked at first and the values have the same type nearly always, so a mismatch of the keys names both options.
+static void log_other_precision(const char * func, int32_t type_state, ggml_type type_here, bool is_v) {
+    if (type_state < 0 || type_state >= GGML_TYPE_COUNT) {
+        LLAMA_LOG_ERROR("%s: the saved chat has a precision of the chat memory that this engine does not know\n", func);
+        return;
+    }
+    const std::string name = ggml_type_name((ggml_type) type_state);
+    LLAMA_LOG_ERROR("%s: the saved chat was made with another precision of the chat memory (%s, here %s), it needs %s-ctv %s\n", func,
+            name.c_str(), ggml_type_name(type_here), is_v ? "" : ("-ctk " + name + " ").c_str(), name.c_str());
+}
+
+bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool from_plain) {
     auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
-    struct cell_run { uint32_t from; uint32_t to; };
-    std::vector<cell_run> runs;
+    row_ranges_t runs;
     if (cell_count > 0) {
         const auto & idxs = sinfo.idxs[0];
         uint32_t i0 = 0;
@@ -3056,7 +3159,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             while (i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1) {
                 ++i1;
             }
-            runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
+            runs.emplace_back(idxs[i0], idxs[i1 - 1] + 1);
             i0 = i1;
         }
     }
@@ -3086,15 +3189,49 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    // a chat memory below 16 bit is rotated and one at 16 bit is not, so another rotation is another precision nearly
+    // always. The type of the first layer's keys comes next in the state and says which: the plain line, as below
+    const auto say_other_precision = [&]() {
+        if (layers.empty()) {
+            return;
+        }
+        int32_t k_type_i_ref;
+        io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+        const ggml_type k_type = layers[0].k_stream[strm]->type;
+        if (k_type_i_ref != (int32_t) k_type) {
+            log_other_precision(__func__, k_type_i_ref, k_type, false);
+        }
+    };
+
     if (n_rot_k_ref != n_rot_k) {
         LLAMA_LOG_ERROR("%s: incompatible key rotation (%u instead of %u)\n", __func__, n_rot_k_ref, n_rot_k);
+        say_other_precision();
         return false;
     }
 
     if (n_rot_v_ref != n_rot_v) {
         LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
+        say_other_precision();
         return false;
     }
+
+    row_ranges_t rows_k = runs;
+    row_ranges_t rows_v = runs;
+
+    if (row_map.is_trimmed() && !runs.empty()) {
+        if (runs.size() != 1 || runs[0].first != 0) {
+            LLAMA_LOG_ERROR("%s: the cells of a trimmed indexer cache are not in order\n", __func__);
+            return false;
+        }
+        state_rows_trimmed(runs[0].second, rows_k, rows_v);
+    }
+
+    // the rows of a plain state, one per cell, into the rows of this trimmed cache
+    const auto read_plain = [&](ggml_tensor * t, size_t size_row, bool is_v) {
+        llama_kv_rows_from_plain(row_map, cell_count, is_v, size_row,
+                [&](void * dst, size_t size) { io.read(dst, size); },
+                [&](uint32_t row, const void * src, uint32_t n_row) { ggml_backend_tensor_set(t, src, row*size_row, n_row*size_row); });
+    };
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
@@ -3110,6 +3247,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         const int32_t k_type_i = (int32_t) k->type;
         if (k_type_i != k_type_i_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+            log_other_precision(__func__, k_type_i_ref, k->type, false);
             return false;
         }
 
@@ -3122,8 +3260,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+        if (from_plain) {
+            read_plain(k, k_size_row, false);
+            continue;
+        }
+
+        for (const auto & r : rows_k) {
+            io.read_tensor(k, (size_t) r.first * k_size_row, (size_t) (r.second - r.first) * k_size_row);
         }
     }
 
@@ -3144,6 +3287,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                log_other_precision(__func__, v_type_i_ref, v->type, true);
                 return false;
             }
 
@@ -3156,8 +3300,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 return false;
             }
 
-            for (const auto & r : runs) {
-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+            if (from_plain) {
+                read_plain(v, v_size_row, true);
+                continue;
+            }
+
+            for (const auto & r : rows_v) {
+                io.read_tensor(v, (size_t) r.first * v_size_row, (size_t) (r.second - r.first) * v_size_row);
             }
         }
     } else {
@@ -3178,6 +3327,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                log_other_precision(__func__, v_type_i_ref, v->type, true);
                 return false;
             }
 
@@ -3200,14 +3350,63 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                 for (const auto & r : runs) {
-                    const size_t dst_offset = ((size_t) r.from + j * cells.size()) * v_size_el;
-                    io.read_tensor(v, dst_offset, (size_t) (r.to - r.from) * v_size_el);
+                    const size_t dst_offset = ((size_t) r.first + j * cells.size()) * v_size_el;
+                    io.read_tensor(v, dst_offset, (size_t) (r.second - r.first) * v_size_el);
                 }
             }
         }
     }
 
     return true;
+}
+
+void llama_kv_cache::k_rows_write(llama_io_write_i & io, uint32_t strm, uint32_t c0, uint32_t c1) const {
+    GGML_ASSERT(row_map.is_trimmed() && c0 < c1 && row_map.block_start(c1 - 1) == row_map.block_start(c0));
+
+    // until the pending copies ran, the rows are still in the stream they come from
+    for (size_t i = sc_info.ssrc.size(); i > sc_info.n_k; --i) {
+        if (sc_info.sdst[i - 1] == strm) {
+            strm = sc_info.ssrc[i - 1];
+        }
+    }
+
+    for (const auto & layer : layers) {
+        auto * k = layer.k_stream[strm];
+
+        const int32_t  type     = k->type;
+        const uint64_t size_row = k->nb[1];
+
+        io.write(&type,     sizeof(type));
+        io.write(&size_row, sizeof(size_row));
+        io.write_tensor(k, row_map.row_k(0, c0)*size_row, (c1 - c0)*size_row);
+    }
+}
+
+void llama_kv_cache::k_rows_read(llama_io_read_i & io, uint32_t strm, uint32_t c0, uint32_t c1) {
+    GGML_ASSERT(row_map.is_trimmed() && c0 < c1 && row_map.block_start(c1 - 1) == row_map.block_start(c0));
+
+    // a pending copy into this stream would undo the restore, and one out of it would copy the restored rows
+    for (; sc_info.n_k < sc_info.ssrc.size(); ++sc_info.n_k) {
+        for (const auto & layer : layers) {
+            ggml_backend_tensor_copy(layer.k_stream[sc_info.ssrc[sc_info.n_k]], layer.k_stream[sc_info.sdst[sc_info.n_k]]);
+        }
+    }
+
+    for (const auto & layer : layers) {
+        auto * k = layer.k_stream[strm];
+
+        int32_t  type;
+        uint64_t size_row;
+
+        io.read(&type,     sizeof(type));
+        io.read(&size_row, sizeof(size_row));
+
+        if (type != (int32_t) k->type || size_row != k->nb[1]) {
+            throw std::runtime_error("the state has raw indexer keys of another type or size");
+        }
+
+        io.read_tensor(k, row_map.row_k(0, c0)*size_row, (c1 - c0)*size_row);
+    }
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {
@@ -3249,6 +3448,15 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
     if (sinfo.empty() || sinfo.size() == 0) {
+        return;
+    }
+
+    // the stream held nothing else
+    if (row_map.is_trimmed()) {
+        for (const auto & layer : layers) {
+            ggml_backend_tensor_memset(layer.k_stream[strm], 0, 0, ggml_nbytes(layer.k_stream[strm]));
+            ggml_backend_tensor_memset(layer.v_stream[strm], 0, 0, ggml_nbytes(layer.v_stream[strm]));
+        }
         return;
     }
 

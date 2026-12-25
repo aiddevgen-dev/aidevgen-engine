@@ -48,6 +48,44 @@ static bool llama_memory_hybrid_idx_pooled_sep(const llama_model & model, ggml_t
            !aidev_idxcache_merged();
 }
 
+// AIDEV_IDXCACHE_TRIM=1 keeps one pooled key per pool and only the latest raw keys (read once), see llama_kv_row_map.
+// A raw key is read when its pool is pooled, right after the pool's last token, and never again: a kpool of 4 then needs
+// 1/4 pooled row per token instead of a raw and a pooled one. The picks and the scores are the same.
+// Rows are found by cell, so this needs cell j to be token j of the stream's one sequence.
+static bool aidev_idxcache_trim() {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("AIDEV_IDXCACHE_TRIM");
+        v = e && atoi(e) ? 1 : 0;
+    }
+    return v == 1;
+}
+
+static llama_kv_row_map llama_memory_hybrid_idx_row_map(
+        const llama_model & model, bool pooled_sep, llama_swa_type swa_type, uint32_t kv_size, uint32_t n_seq_max, bool unified, uint32_t n_ubatch) {
+    const auto plain = llama_kv_row_map::plain(kv_size);
+    if (!aidev_idxcache_trim()) {
+        return plain;
+    }
+
+    const char * reason = nullptr;
+    if (!pooled_sep || !model.hparams.indexer_kpool_by_order || swa_type != LLAMA_SWA_TYPE_NONE || n_ubatch == 0) {
+        reason = "the indexer cache of this model or cache type has another layout";
+    } else if (unified && n_seq_max > 1) {
+        reason = "the sequences share one stream";
+    }
+
+    const auto res = reason ? plain : llama_kv_row_map::trimmed(kv_size, model.hparams.indexer_kpool, n_ubatch);
+    if (!reason && !res.is_trimmed()) {
+        reason = "the pool size does not fit";
+    }
+    if (reason) {
+        LLAMA_LOG_INFO("%s: AIDEV_IDXCACHE_TRIM is not used, %s\n", __func__, reason);
+    }
+
+    return res;
+}
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -73,7 +111,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
                const char * attn_mmap_dir,
-    const layer_filter_cb & filter_attn_mmap) :
+    const layer_filter_cb & filter_attn_mmap,
+                 uint32_t   n_ubatch) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -125,11 +164,20 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size,
                 pooled_sep ? ", raw keys in K, pooled keys in V" : "");
 
+        const auto row_map = llama_memory_hybrid_idx_row_map(model, pooled_sep, swa_type, kv_size, n_seq_max, unified, n_ubatch);
+        if (row_map.is_trimmed()) {
+            LLAMA_LOG_INFO("%s: trimmed indexer KV cache, %u raw and %u pooled keys per stream\n", __func__, row_map.n_k, row_map.n_v);
+        }
+
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v_idx, v_trans_idx, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, nullptr, nullptr, row_map);
+    }()) {
+    if (mem_idx && mem_idx->get_row_map().is_trimmed()) {
+        idx_rings.resize(mem_idx->get_n_stream());
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -194,6 +242,11 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
             heads_idx = heads_attn;
         }
 
+        if (idx_trimmed() && !idx_can_append(ubatches, heads_idx)) {
+            LLAMA_LOG_ERROR("%s: the batch does not continue the trimmed indexer cache\n", __func__);
+            return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
         return std::make_unique<llama_memory_hybrid_idx_context>(
                 this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches));
     } while(false);
@@ -215,7 +268,99 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+        std::fill(idx_rings.begin(), idx_rings.end(), llama_kv_ring());
     }
+}
+
+bool llama_memory_hybrid_idx::idx_in_order(uint32_t strm) const {
+    const auto & cells = mem_idx->get_cells(strm);
+
+    // sorted by position, then cell
+    uint32_t n = 0;
+    for (const auto & it : cells.seq_pos_get((llama_seq_id) strm)) {
+        if (it.second != n++) {
+            return false;
+        }
+    }
+
+    return n == cells.get_used();
+}
+
+// The rows of a trimmed cache are right only if pool j is made of the cells kpool*j .. kpool*j + kpool - 1. That holds by itself:
+// a stream has one sequence, new tokens take the first free cells, their positions only grow, and idx_can_rm lets seq_rm cut
+// nothing but the end. It is checked for every batch before a cell is written, as a token in any other cell would overwrite the
+// keys of another one.
+bool llama_memory_hybrid_idx::idx_can_append(const std::vector<llama_ubatch> & ubatches, const llama_kv_cache::slot_info_vec_t & sinfos) const {
+    auto rings = idx_rings;
+
+    std::vector<uint32_t>  n_cells;
+    std::vector<llama_pos> pos_last;
+    for (uint32_t s = 0; s < rings.size(); ++s) {
+        n_cells.push_back(mem_idx->get_cells(s).get_used());
+        pos_last.push_back(mem_idx->get_cells(s).seq_pos_max((llama_seq_id) s));
+    }
+
+    for (size_t u = 0; u < ubatches.size(); ++u) {
+        const auto & sinfo = sinfos[u];
+        const uint32_t n = (uint32_t) sinfo.size();
+
+        for (uint32_t i = 0; i < sinfo.n_stream(); ++i) {
+            const uint32_t strm = sinfo.strm[i];
+
+            for (uint32_t k = 0; k < n; ++k) {
+                const llama_pos pos = ubatches[u].pos[i*n + k];
+                if (sinfo.idxs[i][k] != n_cells[strm] + k || pos < pos_last[strm]) {
+                    return false;
+                }
+                pos_last[strm] = pos;
+            }
+
+            if (!rings[strm].append(mem_idx->get_row_map(), n_cells[strm], n_cells[strm] + n)) {
+                return false;
+            }
+            n_cells[strm] += n;
+        }
+    }
+
+    return true;
+}
+
+bool llama_memory_hybrid_idx::idx_append(const llama_kv_cache::slot_info & sinfo) {
+    for (uint32_t i = 0; i < sinfo.n_stream(); ++i) {
+        const uint32_t a = sinfo.idxs[i].front();
+        if (!idx_rings[sinfo.strm[i]].append(mem_idx->get_row_map(), a, a + (uint32_t) sinfo.size())) {
+            LLAMA_LOG_ERROR("%s: the raw keys before cell %u of stream %d are gone\n", __func__, a, sinfo.strm[i]);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Only the end of a sequence can go, and only back to a cell whose pool still has its raw keys.
+bool llama_memory_hybrid_idx::idx_can_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    p0 = std::max<llama_pos>(p0, 0);
+    p1 = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
+
+    for (uint32_t s = 0; s < idx_rings.size(); ++s) {
+        if (seq_id >= 0 && seq_id != (llama_seq_id) s) {
+            continue;
+        }
+
+        const auto & sp = mem_idx->get_cells(s).seq_pos_get((llama_seq_id) s);
+        const auto   it = sp.lower_bound(std::make_pair(p0, uint32_t(0)));
+        if (it == sp.end() || it->first >= p1) {
+            continue;
+        }
+
+        if (sp.rbegin()->first >= p1 || !idx_rings[s].has_tail(mem_idx->get_row_map(), it->second)) {
+            LLAMA_LOG_ERROR("%s: the trimmed indexer cache cannot remove [%d, %d) of sequence %d: raw keys are left for the cells [%u, %u) of %u\n",
+                    __func__, p0, p1, seq_id, idx_rings[s].lo, idx_rings[s].hi, (uint32_t) sp.size());
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
@@ -246,6 +391,10 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!idx_can_rm(seq_id, p0, p1)) {
+        return false;
+    }
+
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -255,6 +404,10 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
         mem_idx->seq_rm(seq_id, p0, p1);
         mem_idx_stale_set(seq_id, stale);
+
+        for (uint32_t s = 0; s < idx_rings.size(); ++s) {
+            idx_rings[s].cut(mem_idx->get_cells(s).get_used());
+        }
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
@@ -271,6 +424,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
+
+        if (idx_trimmed()) {
+            idx_rings[seq_id_dst] = idx_rings[seq_id_src];
+        }
     }
 }
 
@@ -323,6 +480,93 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     if (mem_idx) {
         mem_idx->state_write(io, seq_id, flags);
     }
+
+    if (idx_trimmed() && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        idx_tail_write(io, seq_id);
+    }
+}
+
+// A partial state holds no keys, as they stay in the caches while the sequence grows. The raw keys do not, so the state has
+// the few that a pool still needs when the sequence is cut back to this point.
+static constexpr uint32_t LLAMA_IDX_STATE_TAIL = 0x4c494154; // "TAIL"
+
+void llama_memory_hybrid_idx::idx_tail_write(llama_io_write_i & io, llama_seq_id seq_id) const {
+    const auto & rm = mem_idx->get_row_map();
+
+    io.write(&LLAMA_IDX_STATE_TAIL, sizeof(LLAMA_IDX_STATE_TAIL));
+    io.write(&rm.block, sizeof(rm.block));
+
+    for (uint32_t s = 0; s < idx_rings.size(); ++s) {
+        if (seq_id >= 0 && seq_id != (llama_seq_id) s) {
+            continue;
+        }
+
+        const uint32_t n = mem_idx->get_cells(s).get_used();
+        const uint32_t b = rm.block_start(n);
+
+        if (!idx_rings[s].has_tail(rm, n)) {
+            throw std::runtime_error("the raw keys of the last pool are gone");
+        }
+
+        io.write(&n, sizeof(n));
+        if (b < n) {
+            mem_idx->k_rows_write(io, s, b, n);
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::idx_tail_read(llama_io_read_i & io, llama_seq_id seq_id) {
+    const auto & rm = mem_idx->get_row_map();
+
+    uint32_t magic = 0;
+    uint32_t block = 0;
+    bool     is_plain = false;
+    try {
+        io.read(&magic, sizeof(magic));
+        io.read(&block, sizeof(block));
+    } catch (const std::exception &) {
+        is_plain = true; // the end of the state: it is from a full index, as v1.2.4 saves them along with a chat
+    }
+
+    // the sequence is cut back to the position of this state next, that works without a tail while the ring still has the raw keys
+    for (uint32_t s = 0; is_plain && s < idx_rings.size(); ++s) {
+        if (seq_id >= 0 && seq_id != (llama_seq_id) s) {
+            continue;
+        }
+
+        const auto &   sp = mem_idx->get_cells(s).seq_pos_get((llama_seq_id) s);
+        const auto     it = sp.lower_bound(std::make_pair(get_mem_recr()->seq_pos_max((llama_seq_id) s) + 1, uint32_t(0)));
+        const uint32_t n  = it == sp.end() ? (uint32_t) sp.size() : it->second;
+        if (!idx_rings[s].has_tail(rm, n)) {
+            throw std::runtime_error("the saved point in the chat is from the full index and the smaller one has not enough keys left "
+                    "to go on from there, see AIDEV_IDXCACHE_TRIM");
+        }
+    }
+    if (is_plain) {
+        return;
+    }
+
+    if (magic != LLAMA_IDX_STATE_TAIL || block != rm.block) {
+        throw std::runtime_error("the partial state has no raw indexer keys for this trimmed cache, see AIDEV_IDXCACHE_TRIM");
+    }
+
+    for (uint32_t s = 0; s < idx_rings.size(); ++s) {
+        if (seq_id >= 0 && seq_id != (llama_seq_id) s) {
+            continue;
+        }
+
+        uint32_t n;
+        io.read(&n, sizeof(n));
+        if (n > mem_idx->get_size()) {
+            throw std::runtime_error("the partial state has more cells than this cache");
+        }
+
+        const uint32_t b = rm.block_start(n);
+        if (b < n) {
+            mem_idx->k_rows_read(io, s, b, n);
+        }
+        idx_rings[s].restore(rm, n);
+    }
 }
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -341,11 +585,35 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         get_mem_recr()->state_read(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
+        bool from_plain = false; // the state has the raw keys of all cells
         if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn, &from_plain);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
                 mem_idx_stale_set(seq_id, 0);
+            }
+        }
+
+        if (idx_trimmed() && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            idx_tail_read(io, seq_id);
+        } else {
+            for (uint32_t s = 0; s < idx_rings.size(); ++s) {
+                if (seq_id >= 0 && seq_id != (llama_seq_id) s) {
+                    continue;
+                }
+                if (!idx_in_order(s)) {
+                    throw std::runtime_error("the state has cells that a trimmed indexer cache cannot hold");
+                }
+                const uint32_t n = mem_idx->get_cells(s).get_used();
+                idx_rings[s] = {};
+                if (from_plain) {
+                    idx_rings[s].restore_all(mem_idx->get_row_map(), n);
+                } else {
+                    idx_rings[s].restore(mem_idx->get_row_map(), n);
+                }
+            }
+            if (from_plain) {
+                LLAMA_LOG_INFO("%s: the saved chat has the full index, it was converted to the smaller one\n", __func__);
             }
         }
 
@@ -372,6 +640,10 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
+
+        if ((size_t) seq_id < idx_rings.size()) {
+            idx_rings[seq_id] = {};
+        }
     }
 }
 
@@ -679,6 +951,10 @@ bool llama_memory_hybrid_idx_context::apply() {
         mem->kpool_reserve_done();
     }
 
+    if (res && !sinfos_kpool.empty() && mem->idx_trimmed()) {
+        res = mem->idx_append(sinfos_kpool[i_cur]);
+    }
+
     // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
     if (res && kpool_track()) {
         mem->kpool_layout_update();
@@ -723,16 +999,15 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     if (v != nullptr) {
         // aidevgenengine idxcache: K rows are the raw keys, V rows the pooled keys, one row of each per cell
         // (see llama_memory_hybrid_idx_pooled_sep): the same rows as the two halves of the merged K row
+        // a trimmed cache has fewer rows of both, see llama_kv_row_map
         GGML_ASSERT(k->ne[0] == n_embd && v->ne[0] == n_embd);
         GGML_ASSERT(v->type == k->type);
-        GGML_ASSERT(v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2]);
+        GGML_ASSERT(v->ne[2] == k->ne[2]);
         GGML_ASSERT(ggml_is_contiguous(k) && ggml_is_contiguous(v));
 
-        const int64_t n_cells = k->ne[1]*k->ne[2];
-
         // full-storage views across all streams, as below
-        key_gate = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], 0);
-        pooled   = ggml_view_2d(ctx, v, n_embd, n_cells, v->nb[1], 0);
+        key_gate = ggml_view_2d(ctx, k, n_embd, k->ne[1]*k->ne[2], k->nb[1], 0);
+        pooled   = ggml_view_2d(ctx, v, n_embd, v->ne[1]*v->ne[2], v->nb[1], 0);
 
         return;
     }
@@ -798,6 +1073,9 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.
+// A trimmed idx cache has no raw rows to rebuild from, and needs none: an edit only cuts the end of a sequence, so the pools
+// before it stay as they are, and the first pool after it gets its last token, thus its pooled key, from a later ubatch.
+// A copied or restored sequence brings its pooled rows along.
 void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) {
     const auto & lay = mem->kpool_layout_get();
     auto & st = *kpool_st;
@@ -837,7 +1115,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         ip += (uint32_t) sq.pools.size();
 
         // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
+        const llama_pos stale_from = i_cur == 0 && !mem->idx_trimmed() ?
             mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
@@ -946,12 +1224,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
     }
 
-    const uint32_t kv_size = mem->get_mem_idx()->get_size();
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
-    auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
-        return (int64_t) sq.strm*kv_size + cell;
-    };
+    // the raw row of a cell and the pooled row of a pool's last cell: both the cell itself, unless the cache is trimmed
+    const auto & rm      = mem->get_mem_idx()->get_row_map();
+    const bool   trimmed = rm.is_trimmed();
 
     // Sequences present in this ubatch, only their pools are scored.
     std::vector<uint8_t> seq_in_ub(LLAMA_MAX_SEQ, 0);
@@ -973,7 +1250,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         const auto & sq = lay.seqs[s];
         auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(ubatch->pos[0], 0u));
         GGML_ASSERT(it != sq.cells.end() && it->first == ubatch->pos[0]);
-        dummy_cell = gcell(sq, it->second);
+        // a trimmed cache has a pooled row that no pool uses, the padded entries of new_pool_rep write a finite key to it
+        dummy_cell = trimmed ? rm.row_v_spare(sq.strm, 0) : rm.row_v(sq.strm, it->second);
     }
 
     // in order mode a token sees the pools and the tail up to its own rank in the sequence, which its cell pins down
@@ -1022,8 +1300,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // the reps of all pools, the padded new entries must not write them
-    const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    const int64_t n_cells = (int64_t) rm.n_v*n_stream_kv;
+    std::vector<uint8_t> is_rep(n_new_g > n_new && !trimmed ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -1037,15 +1315,17 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
             if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+                is_rep[rm.row_v(sq.strm, rep)] = 1;
             }
 
             if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
                 for (uint32_t k = 0; k < kpool; ++k) {
-                    nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+                    const uint32_t c = sq.cells[j + k].second;
+                    GGML_ASSERT(!trimmed || c == j + k);
+                    nidx[(size_t) i_new*kpool + k] = (int32_t) rm.row_k(sq.strm, c);
                 }
-                nrep[i_new] = gcell(sq, rep);
+                nrep[i_new] = rm.row_v(sq.strm, rep);
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -1065,7 +1345,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            pcell[ip] = (int32_t) rm.row_v(sq.strm, rep);
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
@@ -1078,7 +1358,16 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
-    if (n_new_g > n_new) {
+    if (trimmed) {
+        const uint32_t n_spare = llama_kv_row_map::N_SPARE;
+        GGML_ASSERT(n_new_g - n_new <= n_spare*n_stream_kv);
+        for (uint32_t i = n_new; i < n_new_g; ++i) {
+            for (uint32_t k = 0; k < kpool; ++k) {
+                nidx[(size_t) i*kpool + k] = 0; // any raw row, all are finite
+            }
+            nrep[i] = rm.row_v_spare((i - n_new)/n_spare, (i - n_new)%n_spare);
+        }
+    } else if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
             while (pad_cell < n_cells && is_rep[pad_cell]) {

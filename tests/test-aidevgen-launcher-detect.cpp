@@ -8,7 +8,10 @@
 #include "aidev-plan-test.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <map>
+#include <thread>
 
 using aidev_plan::MiB;
 using aidev_plan::probe_state;
@@ -685,7 +688,331 @@ static void test_read_offsets() {
     CHECK(read_test_offsets(size, 0, 64).empty());
 }
 
+//
+// v1.2.5: card memory that other programs hold, and how much memory the system can still promise
+//
+
+static const uint64_t LUID_A = 0xCF8Cull;
+static const uint64_t LUID_B = 0x10A2Bull;
+
+// the names the counter "GPU Adapter Memory \ Dedicated Usage" gives its rows
+static const char * ROW_A = "luid_0x00000000_0x0000CF8C_phys_0";
+static const char * ROW_B = "luid_0x00000000_0x00010A2B_phys_0";
+
+static windows_adapter adapter(uint64_t luid, const char * name, uint64_t mib) {
+    windows_adapter a;
+    a.luid            = luid;
+    a.description     = name;
+    a.dedicated_bytes = mib * MiB;
+    return a;
+}
+
+static card_counter_row row(const char * instance, int64_t mib) {
+    card_counter_row r;
+    r.instance = instance;
+    r.bytes    = mib * (int64_t) MiB;
+    return r;
+}
+
+// this PC: one RTX 3060, `used_mib` held by all programs together
+static system_memory one_card_reading(int64_t used_mib) {
+    system_memory m;
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 3060", 12129) };
+    m.cards.rows     = { row(ROW_A, used_mib) };
+    return m;
+}
+
+static aidev_plan::pc_facts windows_facts(const lines_t & out) {
+    return facts_of(classify_card_probe(out, false, 0));
+}
+
+// the free memory of every card, in MiB, in the order of the facts
+static std::vector<uint64_t> free_mib(const aidev_plan::pc_facts & f) {
+    std::vector<uint64_t> out;
+    for (const auto & c : f.cards) {
+        out.push_back(c.mem_free / MiB);
+    }
+    return out;
+}
+typedef std::vector<uint64_t> mib_t;
+
+static void test_counter_instance() {
+    uint64_t luid = 0;
+    int      part = -1;
+    CHECK(parse_card_counter_instance(ROW_A, luid, part) && luid == LUID_A && part == 0);
+    CHECK(parse_card_counter_instance("luid_0x00000001_0x0000000A_phys_1", luid, part) && luid == 0x10000000Aull && part == 1);
+    CHECK(parse_card_counter_instance("luid_0x00000000_0x0000cf8c_phys_0", luid, part) && luid == LUID_A);
+    // anything else is not a row of a card: the last two are rows of other counters of the same family
+    for (const char * bad : { "", "luid_", "luid_0x00000000_0x0000CF8C", "luid_0x00000000_0x0000CF8C_phys_",
+                              "luid_0xZZ_0x0000CF8C_phys_0", "luid_0x_0x1_phys_0", "luid_0x00000000_0x0000CF8C_phys_0x",
+                              "luid_0x100000000_0x0000CF8C_phys_0", "pid_4_luid_0x00000000_0x0000CF8C_phys_0",
+                              "luid_0x00000000_0x0000CF8C_phys_0_eng_0_engtype_3d" }) {
+        CHECK(!parse_card_counter_instance(bad, luid, part));
+    }
+}
+
+// the counter is readable: free = the smaller of the engine's number and (card total - what all programs hold)
+static void test_card_memory_one_card() {
+    // nothing else running: the engine's number (11247) is the smaller one and stays
+    auto f = windows_facts(ONE_CARD);
+    auto log = apply_system_memory(f, one_card_reading(1037));
+    CHECK(free_mib(f) == mib_t{ 11247 });
+    CHECK(log.size() == 1 && has(log[0], "CUDA0") && has(log[0], "1037 MiB") && plain_ascii(log[0]));
+
+    // another program holds 6 GB: the engine still said 11247, the counter knows better
+    f = windows_facts(ONE_CARD);
+    apply_system_memory(f, one_card_reading(7181));
+    CHECK(free_mib(f) == mib_t{ 12287 - 7181 });
+    // nothing else of the card changes
+    const auto before = windows_facts(ONE_CARD);
+    CHECK(f.cards[0].mem_total == before.cards[0].mem_total && f.cards[0].usable);
+    CHECK_EQ_STR(f.cards[0].backend, "CUDA");
+    CHECK_EQ_STR(f.cards[0].dev_name, "CUDA0");
+    CHECK_EQ_STR(f.cards[0].description, "NVIDIA GeForce RTX 3060");
+    CHECK(f.card_probe == probe_state::ok && f.card_message.empty());
+
+    // a card that is full, or more than full (the counter and the engine do not count the total alike): known,
+    // nothing free. never 0, which would read as "not known" (and the plan would then count the whole card)
+    for (int64_t used : { 12287, 12288, 20000 }) {
+        for (const bool engine_knows : { true, false }) {
+            f = windows_facts(ONE_CARD);
+            if (!engine_knows) {
+                f.cards[0].mem_free = 0;
+            }
+            const auto full = apply_system_memory(f, one_card_reading(used));
+            CHECK(f.cards[0].mem_free == MiB);
+            CHECK(full.size() == 1 && has(full[0], "free 1 MiB") && !has(full[0], "not known"));
+        }
+    }
+
+    // the engine gave no free number: the counter's answer is the only one
+    f = windows_facts(ONE_CARD);
+    f.cards[0].mem_free = 0;
+    apply_system_memory(f, one_card_reading(2000));
+    CHECK(free_mib(f) == mib_t{ 12287 - 2000 });
+}
+
+// recorded on the test PC (2026-12-25, AIDEV_TEST_LIVE=1; the card's own tool said 599 MiB in use at the same
+// moment). the first row belongs to an adapter that is no graphics card
+static void test_card_memory_recorded() {
+    system_memory m;
+    m.cards.adapters = { adapter(0xF3AC, "NVIDIA GeForce RTX 3060", 12115) };
+    m.cards.rows     = { row("luid_0x00000000_0x000104AE_phys_0", 0), row("luid_0x00000000_0x0000F3AC_phys_0", 604) };
+    auto       f     = windows_facts(ONE_CARD);
+    const auto log   = apply_system_memory(f, m);
+    CHECK(free_mib(f) == mib_t{ 11247 });
+    CHECK(log.size() == 1 && has(log[0], "604 MiB in use"));
+}
+
+// not readable, or an answer that makes no sense: the number stays as it was
+static void test_card_memory_kept() {
+    const auto kept = [](const system_memory & m) {
+        auto       f   = windows_facts(ONE_CARD);
+        const auto log = apply_system_memory(f, m);
+        CHECK(free_mib(f) == mib_t{ 11247 });
+        CHECK(log.size() == 1 && plain_ascii(log[0]));
+    };
+    kept(system_memory()); // nothing read: no counter, or no answer in time
+
+    system_memory m = one_card_reading(7181);
+    m.cards.rows.clear(); // the counter has no rows
+    kept(m);
+    m = one_card_reading(7181);
+    m.cards.adapters.clear(); // the cards could not be listed
+    kept(m);
+
+    kept(one_card_reading(-1)); // less than nothing in use
+
+    m = one_card_reading(7181);
+    m.cards.rows = { row(ROW_B, 7181) }; // no row for this card
+    kept(m);
+    m = one_card_reading(7181);
+    m.cards.rows.push_back(row("luid_0x00000000_0x0000CF8C_phys_1", 100)); // a card in several parts
+    kept(m);
+    m = one_card_reading(7181);
+    m.cards.rows.push_back(row(ROW_A, 100)); // the same card twice
+    kept(m);
+
+    // Windows lists the card twice (a virtual screen driver does that): which row is it?
+    m = one_card_reading(7181);
+    m.cards.adapters.push_back(adapter(LUID_B, "NVIDIA GeForce RTX 3060", 12129));
+    m.cards.rows.push_back(row(ROW_B, 0));
+    kept(m);
+
+    // another name, or another size: not the same card
+    m = one_card_reading(7181);
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 4090", 24000) };
+    kept(m);
+    m = one_card_reading(7181);
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 3060", 8000) };
+    kept(m);
+}
+
+static void test_card_memory_two_cards() {
+    // two different cards, each gets its own row (the facts hold the larger one first)
+    const lines_t two = {
+        "Available devices:",
+        "  CUDA0: NVIDIA GeForce RTX 3060 (12287 MiB, 11247 MiB free)",
+        "  CUDA1: NVIDIA GeForce RTX 4090 (24564 MiB, 23000 MiB free)",
+        "  Vulkan0: NVIDIA GeForce RTX 3060 (12329 MiB, 11458 MiB free)",
+        "  Vulkan1: NVIDIA GeForce RTX 4090 (24600 MiB, 23100 MiB free)",
+    };
+    system_memory m;
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 3060", 12129), adapter(LUID_B, "NVIDIA GeForce RTX 4090", 24142) };
+    m.cards.rows     = { row(ROW_B, 10000), row(ROW_A, 2000) };
+    auto f = windows_facts(two);
+    CHECK(apply_system_memory(f, m).size() == 2);
+    CHECK((free_mib(f) == mib_t{ 14564, 10287 }));
+
+    // one of them has no row: it alone keeps its number
+    m.cards.rows = { row(ROW_A, 2000) };
+    f = windows_facts(two);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 23000, 10287 }));
+
+    // two equal cards: nothing says which row belongs to which, both keep their numbers
+    const lines_t twins = {
+        "Available devices:",
+        "  CUDA0: NVIDIA GeForce RTX 3090 (24576 MiB, 23000 MiB free)",
+        "  CUDA1: NVIDIA GeForce RTX 3090 (24576 MiB, 22000 MiB free)",
+    };
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 3090", 24300), adapter(LUID_B, "NVIDIA GeForce RTX 3090", 24300) };
+    m.cards.rows     = { row(ROW_A, 20000), row(ROW_B, 100) };
+    f = windows_facts(twins);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 23000, 22000 }));
+    // ... also when Windows lists only one of them
+    m.cards.adapters.pop_back();
+    f = windows_facts(twins);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 23000, 22000 }));
+
+    // one name, two sizes: the size tells them apart
+    const lines_t sizes = {
+        "Available devices:",
+        "  CUDA0: NVIDIA GeForce RTX 3060 (8192 MiB, 7200 MiB free)",
+        "  CUDA1: NVIDIA GeForce RTX 3060 (12287 MiB, 11247 MiB free)",
+    };
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce RTX 3060", 12129), adapter(LUID_B, "NVIDIA GeForce RTX 3060", 8031) };
+    m.cards.rows     = { row(ROW_A, 3000), row(ROW_B, 5000) };
+    f = windows_facts(sizes);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 9287, 3192 }));
+}
+
+static void test_card_memory_other_makers() {
+    // an AMD card (Vulkan only, its total counts a second small memory area) beside an NVIDIA card
+    const lines_t mixed = {
+        "Available devices:",
+        "  CUDA0: NVIDIA GeForce RTX 3050 (8192 MiB, 7000 MiB free)",
+        "  Vulkan0: NVIDIA GeForce RTX 3050 (8192 MiB, 7100 MiB free)",
+        "  Vulkan1: AMD Radeon RX 7800 XT (16624 MiB, 15000 MiB free)",
+    };
+    system_memory m;
+    m.cards.adapters = { adapter(LUID_A, "AMD Radeon RX 7800 XT", 16338), adapter(LUID_B, "NVIDIA GeForce RTX 3050", 8053) };
+    m.cards.rows     = { row(ROW_A, 9000), row(ROW_B, 500) };
+    auto f = windows_facts(mixed);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 7000, 16624 - 9000 }));
+
+    const lines_t intel = { "Available devices:", "  Vulkan0: Intel(R) Arc(TM) A770 Graphics (16288 MiB, 15000 MiB free)" };
+    m.cards.adapters = { adapter(LUID_A, "Intel(R) Arc(TM) A770 Graphics", 16256) };
+    m.cards.rows     = { row(ROW_A, 8000) };
+    f = windows_facts(intel);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 8288 }));
+
+    // a card older than the CUDA builds is in the facts twice (not usable as CUDA, usable as Vulkan): one card
+    const lines_t old = {
+        "Available devices:",
+        "  CUDA0: NVIDIA GeForce GTX 970 (4096 MiB, 3900 MiB free)",
+        "  Vulkan0: NVIDIA GeForce GTX 970 (4096 MiB, 3950 MiB free)",
+    };
+    m.cards.adapters = { adapter(LUID_A, "NVIDIA GeForce GTX 970", 4008) };
+    m.cards.rows     = { row(ROW_A, 1000) };
+    f = windows_facts(old);
+    apply_system_memory(f, m);
+    CHECK((free_mib(f) == mib_t{ 3096, 3096 }));
+}
+
+static void test_system_memory_facts() {
+    system_memory m;
+    m.commit_limit = 80ull << 30;
+    m.commit_used  = 30ull << 30;
+    auto f = windows_facts({ "Available devices:", "  (none)" });
+    CHECK(apply_system_memory(f, m).empty()); // no card: nothing to say
+    CHECK(f.commit_limit == m.commit_limit && f.commit_used == m.commit_used);
+
+    // nonsense stays "not known"
+    f = windows_facts({ "Available devices:", "  (none)" });
+    m.commit_used = m.commit_limit + 1;
+    apply_system_memory(f, m);
+    CHECK(f.commit_limit == 0 && f.commit_used == 0);
+
+    // not Windows: nothing is read, nothing changes, nothing is written to the log
+    f = make_pc_facts(hw_info(), classify_card_probe(ONE_CARD, false, 0), 0, 0, 0, false);
+    CHECK(apply_system_memory(f, system_memory()).empty());
+    CHECK((free_mib(f) == mib_t{ 11247 }) && f.commit_limit == 0 && f.commit_used == 0);
+}
+
+// the time limit of the card memory read
+static void test_read_in_time() {
+    card_memory_reading out;
+    CHECK(read_in_time([]() {
+        card_memory_reading r;
+        r.rows = { row(ROW_A, 5) };
+        return r;
+    }, 5000, out));
+    CHECK(out.rows.size() == 1 && out.rows[0].instance == ROW_A);
+
+    // an answer that comes too late is not taken, and it is not waited for
+    card_memory_reading late;
+    const auto          from = std::chrono::steady_clock::now();
+    CHECK(!read_in_time([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        card_memory_reading r;
+        r.rows = { row(ROW_A, 5) };
+        return r;
+    }, 50, late));
+    CHECK(late.rows.empty() && late.adapters.empty());
+    CHECK(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(2000));
+}
+
+// the real calls, without the graphics card part: nothing here depends on the card of this PC. AIDEV_TEST_LIVE=1
+// also reads the cards and prints what was found and how long it took
+static void test_read_system_memory() {
+    const system_memory m = read_system_memory(false);
+    CHECK(m.cards.adapters.empty() && m.cards.rows.empty());
+#ifdef _WIN32
+    CHECK(m.commit_limit > 0 && m.commit_used > 0 && m.commit_used <= m.commit_limit);
+#else
+    CHECK(m.commit_limit == 0 && m.commit_used == 0);
+#endif
+    if (getenv("AIDEV_TEST_LIVE") == nullptr) {
+        return;
+    }
+    const system_memory live = read_system_memory(true);
+    printf("live: commit %llu of %llu MiB, card memory read in %d ms\n", (unsigned long long) (live.commit_used / MiB),
+           (unsigned long long) (live.commit_limit / MiB), live.card_read_ms);
+    for (const auto & a : live.cards.adapters) {
+        printf("live: adapter luid 0x%llx, %llu MiB, %s\n", (unsigned long long) a.luid,
+               (unsigned long long) (a.dedicated_bytes / MiB), a.description.c_str());
+    }
+    for (const auto & r : live.cards.rows) {
+        printf("live: counter %s = %lld MiB\n", r.instance.c_str(), (long long) (r.bytes / (int64_t) MiB));
+    }
+}
+
 int main() {
+    test_counter_instance();
+    test_card_memory_one_card();
+    test_card_memory_recorded();
+    test_card_memory_kept();
+    test_card_memory_two_cards();
+    test_card_memory_other_makers();
+    test_system_memory_facts();
+    test_read_in_time();
+    test_read_system_memory();
     test_series_and_vendor();
     test_one_card();
     test_two_cards();

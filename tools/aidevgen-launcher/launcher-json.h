@@ -4,7 +4,7 @@
 // starts aidevgen and reads its output. pure text, no I/O: launcher-main.cpp prints the lines, the tests are in
 // tests/test-aidevgen-launcher.cpp.
 // the names of the events and fields are a promise to the writers of those apps (`aidevgen --help json`): a field
-// may be added, none may be renamed or removed.
+// may be added, none may be renamed or removed. v1.2.5 added fields at the END of SETUP and of "ready".
 // plain ASCII: every other character is written as \uXXXX, so no app has to know an encoding.
 
 #include "aidev-plan.h"
@@ -121,7 +121,7 @@ inline std::string json_identity(const aidev_plan::setup & s) {
 }
 
 // no braces around it either: "choices" adds two fields. speed_estimate 0.0 = no estimate; downloaded is false
-// also when the download folder could not be checked
+// also when the download folder could not be checked. these are the fields of v1.2.4
 inline std::string json_setup_fields(const aidev_plan::setup & s) {
     const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
     return json_identity(s) + ",\"quality\":\"" + (m != nullptr ? aidev_plan::quality_word(*m) : "") + "\",\"answer\":\"" +
@@ -129,8 +129,23 @@ inline std::string json_setup_fields(const aidev_plan::setup & s) {
            json_bool(s.to_download == 0) + ",\"command\":" + json_string(setup_command(s));
 }
 
+// v1.2.5: the fields added to SETUP, after every field of v1.2.4 (in "choices" after "n" and "recommended").
+// longest_chat 0 and a speed of 0.0 = not counted; gave_up holds codes (aidev-plan.h, setup::gave_up);
+// may_not_start = the chat alone is more than the RAM; speed_source "estimate" | "measured" | "corrected"
+inline std::string json_setup_added(const aidev_plan::setup & s) {
+    std::string gave_up;
+    for (const auto & code : s.gave_up) {
+        gave_up += (gave_up.empty() ? "" : ",") + json_string(code);
+    }
+    return ",\"chat_bits\":" + std::to_string(s.chat_bits) + ",\"longest_chat\":" + std::to_string(s.longest_chat) +
+           ",\"speed_estimate_full_chat\":" + json_number(s.est_tok_s_full_chat) +
+           ",\"reading_speed_estimate\":" + json_number(s.est_read_tok_s) + ",\"gave_up\":[" + gave_up +
+           "],\"may_not_start\":" + json_bool(s.chat_over_ram) + ",\"low_page_file\":" + json_bool(s.low_page_file) +
+           ",\"speed_source\":" + json_string(s.speed_source);
+}
+
 inline std::string json_setup(const aidev_plan::setup & s) {
-    return "{" + json_setup_fields(s) + "}";
+    return "{" + json_setup_fields(s) + json_setup_added(s) + "}";
 }
 
 // a --force start has no plan behind it: only what is known of it, and the command that starts it
@@ -158,7 +173,7 @@ inline std::string json_choices(const aidev_plan::pc_facts & pc, const aidev_pla
         }
         n++;
         setups += std::string(n == 1 ? "" : ",") + "{" + json_setup_fields(plan.setups[(size_t) i]) + ",\"n\":" + std::to_string(n) +
-                  ",\"recommended\":" + json_bool(i == plan.recommended) + "}";
+                  ",\"recommended\":" + json_bool(i == plan.recommended) + json_setup_added(plan.setups[(size_t) i]) + "}";
     }
     return "{\"event\":\"choices\",\"pc\":" + json_pc(pc) + ",\"setups\":[" + setups + "]}";
 }
@@ -178,7 +193,8 @@ inline std::string json_retry(const aidev_plan::setup & next) {
 
 inline std::string json_ready(const aidev_plan::setup & s, int port) {
     const std::string url = "http://127.0.0.1:" + std::to_string(port);
-    return "{\"event\":\"ready\",\"url\":\"" + url + "\",\"api\":\"" + url + "/v1\"," + json_identity(s) + "}";
+    return "{\"event\":\"ready\",\"url\":\"" + url + "\",\"api\":\"" + url + "/v1\"," + json_identity(s) +
+           ",\"chat_bits\":" + std::to_string(s.chat_bits) + "}";
 }
 
 inline std::string json_speed(double tokens_per_second) {

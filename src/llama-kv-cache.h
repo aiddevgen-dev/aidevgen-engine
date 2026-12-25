@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-row-map.h"
 #include "llama-memory.h"
 
 #include <memory>
@@ -29,6 +30,8 @@ public:
 
         std::vector<uint32_t> ssrc;
         std::vector<uint32_t> sdst;
+
+        size_t n_k = 0; // the K rows of the first n_k copies are already there, see k_rows_read()
     };
 
     // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
@@ -121,7 +124,9 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // a trimmed map keeps fewer K and V rows than cells, for a cache that is not read with get_k() and get_v()
+       const llama_kv_row_map & row_map = {});
 
     ~llama_kv_cache() = default;
 
@@ -184,6 +189,12 @@ public:
     // aidevgenengine idxcache: the whole V tensor of layer il, nullptr for a K-only (MLA) cache
     ggml_tensor * get_v_storage(int32_t il) const;
 
+    const llama_kv_row_map & get_row_map() const { return row_map; }
+
+    // trimmed row map only: save and restore the K rows of the cells [c0, c1), all in one block of a stream
+    void k_rows_write(llama_io_write_i & io, uint32_t strm, uint32_t c0, uint32_t c1) const;
+    void k_rows_read (llama_io_read_i  & io, uint32_t strm, uint32_t c0, uint32_t c1);
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -193,12 +204,14 @@ public:
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
     //   sinfos_in : if set, the layout to use instead of searching. one entry per stream, cell count must match the blob
+    //   from_plain: if set, whether this trimmed cache took over the state of a plain one, then all its raw rows are set
     void state_read_sinfo(
             llama_io_read_i & io,
                llama_seq_id   seq_id,
       llama_state_seq_flags   flags,
             slot_info_vec_t * sinfos_out,
-      const slot_info_vec_t * sinfos_in);
+      const slot_info_vec_t * sinfos_in,
+                       bool * from_plain = nullptr);
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
@@ -321,6 +334,8 @@ private:
 
     const bool is_indexer = false;
 
+    llama_kv_row_map row_map; // set once, by the constructor
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -396,18 +411,25 @@ private:
                llm_graph_result * res,
                   llama_context * lctx) const;
 
+    using row_ranges_t = std::vector<std::pair<uint32_t, uint32_t>>; // ranges, from inclusive, to exclusive
+
     struct cell_ranges_t {
         uint32_t strm;
 
-        std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
+        row_ranges_t data;
     };
+
+    // trimmed row map only: the rows of a stream that the state of its cells [0, n) needs, the pooled keys of the complete
+    // blocks and the raw keys of the incomplete last one
+    void state_rows_trimmed(uint32_t n, row_ranges_t & rows_k, row_ranges_t & rows_v) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
-    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+    // from_plain: the state has a K and a V row per cell, this trimmed cache keeps the ones it needs
+    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool from_plain);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };

@@ -43,11 +43,12 @@ const std::vector<model_row> & models() {
 const std::vector<profile_row> & profiles() {
     static const std::vector<profile_row> rows = [] {
         std::vector<profile_row> v;
-#define AIDEV_PROFILE(name_, experts_, cpu_step_, offered_, warn_, shown_) \
+#define AIDEV_PROFILE(name_, experts_, cpu_step_, offered_, warn_, shown_, chat_bits_) \
         {                                                                  \
             profile_row r;                                                 \
             r.name = name_; r.experts = experts_; r.cpu_step = cpu_step_;  \
             r.offered = offered_; r.warn = warn_; r.shown_as = shown_;     \
+            r.chat_bits = chat_bits_;                                      \
             v.push_back(r);                                                \
         }
 #include "aidev-profiles.inc"
@@ -196,9 +197,47 @@ int context_mib(int tokens) {
     return (int) (((int64_t) tokens * CONTEXT_MIB_PER_DEFAULT + DEFAULT_CONTEXT / 2) / DEFAULT_CONTEXT);
 }
 
-std::string context_gb_text(int tokens, int chats) {
-    const int64_t tenths = ((int64_t) context_mib(tokens) * (chats < 1 ? 1 : chats) * 10 + 512) / 1024;
+// v1.2.5: the same by precision and place, with the engine's smaller index (AIDEV_IDXCACHE_TRIM, on for every profile).
+// measured on the test PC between chat lengths of 8k and 1m (design notes 4.2), MiB per 8192 tokens:
+//   card, everything on it (Kiwi):  16 bit 193, 8 bit 132, 4 bit 85 to 95
+//   card + RAM (Durian):            16 bit 187, 8 bit 117 to 121, 4 bit 77 to 83
+//   processor only, RAM (Durian):   16 bit 184 to 190, 8 bit 108 to 113, 4 bit 67 to 72
+// each number is the largest of its place and about 5% more. who switches the smaller index off by hand takes 242 / 165 /
+// 116 on a card and 242 / 142 / 90 in RAM: the plan does not see that switch and counts too little then
+struct chat_mib_row {
+    int bits, card, ram;
+};
+static const chat_mib_row CHAT_MIB_PER_DEFAULT[] = {
+    { 16, 205, 200 },
+    { 8,  140, 119 },
+    { 4,  100, 76  },
+};
+
+int chat_memory_mib(int tokens, int chat_bits, bool on_card) {
+    const chat_mib_row * row = &CHAT_MIB_PER_DEFAULT[0]; // an unknown precision counts as the largest
+    for (const auto & r : CHAT_MIB_PER_DEFAULT) {
+        if (r.bits == chat_bits) {
+            row = &r;
+        }
+    }
+    return (int) (((int64_t) tokens * (on_card ? row->card : row->ram) + DEFAULT_CONTEXT / 2) / DEFAULT_CONTEXT);
+}
+
+int chat_bits_of(const profile_row & p, int user_chat_bits) {
+    return valid_chat_bits(user_chat_bits) ? user_chat_bits : p.chat_bits;
+}
+
+static std::string gb_text(int64_t mib) {
+    const int64_t tenths = (mib * 10 + 512) / 1024;
     return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " GB";
+}
+
+std::string context_gb_text(int tokens, int chats) {
+    return gb_text((int64_t) context_mib(tokens) * (chats < 1 ? 1 : chats));
+}
+
+std::string chat_gb_text(int tokens, int chats, int chat_bits, bool on_card) {
+    return gb_text((int64_t) chat_memory_mib(tokens, chat_bits, on_card) * (chats < 1 ? 1 : chats));
 }
 
 } // namespace aidev_plan

@@ -57,7 +57,8 @@ std::vector<int> table_order(const aidev_plan::plan_result & plan);
 // use --profile exact." the words are those of the list P and the help, from the row's own columns
 std::string profile_note_text(const aidev_plan::profile_row & p);
 // said at a start when the chats alone take more than the PC's memory (setup::chat_over_ram)
-std::string chat_over_ram_text();
+// card_computes: there it starts, and the saved states of a long chat fill the RAM as the chat grows
+std::string chat_over_ram_text(bool card_computes = false);
 
 // a chat that is nearly full (used >= 85% of limit) and one that is full; limit = tokens of one chat
 std::string chat_nearly_full_text(int used, int limit);

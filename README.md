@@ -16,13 +16,15 @@ Where a change touches the math rather than just scheduling or memory, it is com
 unflagged path before it ships; the "Changes output?" column below says what to expect. This repo is
 not affiliated with `ggml-org` or `ggml.ai`.
 
-**Use v1.2.4, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
-Every earlier release is superseded. v1.2.4 lets you start a model by name, choose where it runs and how much of a
-chat it remembers, and it speeds up
-processor-only use. If you have v1.2.3prod or older, please upgrade (`llama-server --version` shows which you have). On v1.2.3
+**Use v1.2.5, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
+Every earlier release is superseded. v1.2.5 keeps longer chats in the same memory and adds `--chat-bits` and
+`--context auto`. The command line, the app mode and the chat API work as in v1.2.4; this release only adds. Replies
+of every profile except `exact` can differ in wording from v1.2.4: the [release notes](https://github.com/aiddevgen-dev/aidevgen-engine/releases) list what changes
+by itself. If you have v1.2.3prod or older, please upgrade (`llama-server --version` shows which you have). On v1.2.3
 (without "prod"), the Kiwi and Durian models could download the small drafter file instead of the model; v1.2.3prod
-and newer fix that. The [usage guide](docs/usage.md) is written for v1.2.4; what it marks "v1.2.4" does not exist on
-v1.2.3prod or earlier, and what it marks "v1.2.2" does not exist on v1.2.1 or earlier.
+and newer fix that. The [usage guide](docs/usage.md) is written for v1.2.5; what it marks "v1.2.5" does not exist on
+v1.2.4 or earlier, what it marks "v1.2.4" does not exist on v1.2.3prod or earlier, and what it marks "v1.2.2" does not
+exist on v1.2.1 or earlier.
 
 ## Highlights
 
@@ -111,6 +113,14 @@ result named above.
 | `AIDEV_HEAD_TOP` | Keeps only the best scores of the output layer when the sampler needs no others. If a grammar refuses the chosen token, the full list of that position is computed | off (on for qwen4exp with a `--dld-profile` other than `exact`) | No, except that exact ties can be broken differently with a temperature above 0 |
 | `AIDEV_HEAD_SCREEN` | Uses a 1-bit copy of the output layer (about 83 MB of RAM) to find the few rows that need to be read. Needs `AIDEV_HEAD_TOP` | off (on for qwen4exp with a `--dld-profile` other than `exact`) | No difference seen in 3,000 tokens, but not guaranteed |
 
+**New in v1.2.5: three switches for long chats.** No speed gain is claimed for them.
+
+| Flag | What it does | Default | Changes output? |
+|---|---|---|---|
+| `AIDEV_KV_LAZY` | Takes chat memory that is in RAM as the chat grows, not all of it at the start. If the PC runs out of memory while a chat grows, the engine stops with one plain line (on Linux the system ends the program instead). Not on Mac | off (on for qwen4exp on Windows; on Linux set it to `1`) | No |
+| `AIDEV_IDXCACHE_TRIM` | Keeps a smaller index for the sparse attention layers. A saved chat written without it (v1.2.4) is converted when it is loaded; one written with it cannot be loaded without it | off (on for qwen4exp) | No |
+| `AIDEV_CKPT_KEEP_FIRST` | When the list of saved chat states is full, keeps the first one (the state after the system prompt), so that a shortened chat is not read again from its start | off (on for qwen4exp with a `--dld-profile` other than `exact`) | The first reply after a shortened chat can differ in wording |
+
 ### Other `AIDEV_*` flags
 
 | Flag | What it does | Default | Changes output? |
@@ -163,8 +173,9 @@ You can choose four things (leave any out and aidevgen picks it):
   1. Model:        --model NAME     mango, cherry, kiwi, durian, ternberry
   2. Where:        --where PLACE    cpu, gpu, hybrid
   3. Profile:      --profile NAME   exact, exact_fast, high, balanced, fast, faster, turbo, turbo_plus
-  4. Chat length:  --context SIZE   8k, 16k, 32k, 64k, 128k
+  4. Chat length:  --context SIZE   8k, 16k, 32k, 64k, 128k ... 1m, auto
   Chats:           --chats N
+  Chat memory:     --chat-bits N    4, 8, 16
 
 Examples:
   aidevgen --model kiwi
@@ -181,15 +192,19 @@ In Windows PowerShell write `.\aidevgen`, and on Linux `./aidevgen`, where this 
 
 - **Where:** `--where cpu`: processor only, the model is read into RAM. `--where hybrid`: the graphics
   card computes, with RAM behind it. `--where gpu`: everything a word needs is on the graphics card.
-- **Profile:** `exact`: identical output. `exact_fast`: `exact`'s settings with the CPU speed-up: same
-  replies in every test so far, not guaranteed. `high` and `balanced`: small quality cost. `fast`,
-  `faster`, `turbo`: no passed quality check. `turbo_plus`: no passed quality check, expect some
-  degraded replies.
+- **Profile:** `exact`: identical output. `exact_fast`: exact's settings with the speed-ups and the small
+  chat memory: replies can differ in wording (`--chat-bits 16` brings them closer to `exact`). `high` and
+  `balanced`: small quality cost. `fast`, `faster`, `turbo`: no passed quality check. `turbo_plus`: no
+  passed quality check, expect some degraded replies.
 - **Chat length:** `--context 8k` is the usual size and holds about 6,100 words of one chat. Longer
-  chats (`16k`, `32k`, `64k`, `128k`, or a number of tokens) take more memory. When a chat is nearly
-  full, and again when it is full, aidevgen says so in its window.
+  chats (`16k`, `32k`, `64k`, `128k`, or a number of tokens) take more memory. From v1.2.5 the list goes
+  up to `1m`, and `--context auto` takes the longest chat that fits your PC at full speed. When a chat is
+  nearly full, and again when it is full, aidevgen says so in its window.
+- **Chat memory (v1.2.5):** `--chat-bits 4`, `8` or `16` says how precisely the chat so far is kept. Left
+  out, it is 4, and 16 with `exact` and on cards that are not NVIDIA. With less precision a longer chat
+  fits in the same memory, and replies can differ in wording.
 - **Help:** `aidevgen --help model` explains one option. The other pages are `where`, `profile`,
-  `context`, `chats`, `threads`, `benchmark`, `dothemath` and `json`.
+  `context`, `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`.
 
 The [usage guide](docs/usage.md#choosing-it-yourself-which-model-where-it-runs-which-profile-how-long-a-chat-needs-v124)
 says more about each, and how another program can use aidevgen.
@@ -250,8 +265,9 @@ A model does not have to fit in memory completely. It stays on the drive, and ea
 small part of it. Memory size decides how fast it runs, not whether it runs.
 
 aidevgen picks the model and the setup for your PC. `aidevgen --dothemath` (v1.2.4) shows every choice
-for your PC, with how fast each is expected to be (an estimate); add `--details` to see why. The
-launcher gives one of four answers for a setup:
+for your PC, with how fast each is expected to be (an estimate); add `--details` to see why. From v1.2.5
+it also shows the longest chat of each choice, and uses the speed your PC measured itself with
+`--benchmark`. The launcher gives one of four answers for a setup:
 
 - **full speed**
 - **slower:** part of the model is read from the drive
@@ -320,8 +336,9 @@ version:
 - Always include the `--spec-type draft-mtp ...` speculative-decoding flags — most of the speed
   comes from them.
 - On CPU, the `AIDEV_*` speed flags switch on by themselves for the Qwen4 models aidevgen ships
-  (v1.2.2 and newer). Add `--dld-profile exact_fast` (needs v1.2.4) for the processor speed-up with
-  the settings of `exact`.
+  (v1.2.2 and newer). Add `--dld-profile exact_fast` (needs v1.2.4): exact's settings with the speed-ups
+  and, from v1.2.5, the small chat memory: replies can differ in wording. For replies closer to `exact`,
+  add `-ctk f16 -ctv f16`.
 - Pick the backend with `-dev none` (CPU), `-dev CUDA0` (NVIDIA), or `-dev Vulkan0` (AMD/Intel).
 - On GPU, add `-cmoe --moe-cache-mib N --moe-cache-cpu-share 0`. On NVIDIA, `N` is your free video
   memory in MiB minus 4000, and the usage guide's NVIDIA command also uses `-t 1`.

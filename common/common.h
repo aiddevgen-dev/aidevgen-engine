@@ -631,6 +631,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_given  = false;         // -ctk or -ctv was given (f16 counts too), a --dld-profile leaves both alone
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -650,6 +651,8 @@ struct common_params {
 
     std::string moe_experts_per_layer; // routed experts per token of some layers, e.g. "33-39:6" (empty: GGUF values)
     bool        dld_cpu_step = false;  // CPU speed-up switches on by default (--dld-profile, all but exact)
+    std::string dld_profile;           // the name given with --dld-profile, empty = none
+    int         dld_chat_bits = 0;     // precision of the chat memory that this profile wants, 0 = none (aidev_dld_apply_chat_bits)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -1148,13 +1151,21 @@ enum common_context_seq_rm_type {
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
 
+// Takes [p0, p1) of a sequence out of the drafting context. If that is refused, the whole sequence is taken out:
+// the drafting context only makes guesses, and it goes on from an empty sequence at any position, as after a restored slot
+// without a draft state. A qwen4exp drafting context with AIDEV_IDXCACHE_TRIM=1 refuses to go back to a cell whose block has
+// left the ring of raw keys. The ring has at least 1024 cells (or all cells), and at least n_ubatch + 256, so a rejected draft
+// of up to 1020 tokens is always taken back. A longer one is possible: --spec-ngram-*-size-m and --spec-ngram-mod-n-max go up to
+// 1024, --spec-draft-n-max up to n_batch - 1. So is a rollback to a saved point whose drafting part did not fit this context.
+void common_context_dft_seq_rm(struct llama_context * ctx_dft, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
     void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr);
 
-    // aborts execution on failure
+    // aborts execution on failure, except seq_rm on ctx_dft, see common_context_dft_seq_rm
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;

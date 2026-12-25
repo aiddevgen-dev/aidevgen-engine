@@ -2,6 +2,7 @@
 
 #include "aidev-topology.h"
 #include "common.h"
+#include "dld-profiles.h"
 #include "gguf.h"
 #include "llama.h"
 #include "log.h"
@@ -21,7 +22,7 @@
 
 namespace {
 
-// The 14 flags proven safe/beneficial for this project's own qwen4exp models. Deliberately does
+// The 16 flags proven safe/beneficial for this project's own qwen4exp models. Deliberately does
 // NOT include AIDEV_SPEC_PMIN_NEXT (measured to help Durian on GPU but hurt Mango/Kiwi/Cherry
 // there -- model-dependent, not a safe architecture-wide default) or any debug/diagnostic-only
 // AIDEV_* flag (AIDEV_REPACK_IQ/_UNSAFE, AIDEV_OP_TIME/_EVERY_N, AIDEV_LEDGER, AIDEV_THREAD_PROBE,
@@ -29,6 +30,9 @@ namespace {
 // still gets the generic "set to 1 if unset" treatment below for anything that reads it as a
 // plain getenv), but it ALSO gets special handling further down to apply the mask directly -- see
 // the comment by apply_auto_topology_direct().
+// The last two came with v1.2.5 and only save memory, the replies stay the same bit for bit:
+// AIDEV_KV_LAZY takes the chat memory from the RAM as the chat grows (only where KV_LAZY_DEFAULT says so, see
+// aidev-defaults.h), AIDEV_IDXCACHE_TRIM keeps a smaller index of the chat.
 const char * const AIDEV_QWEN4EXP_BOOL_FLAGS[] = {
     "AIDEV_RANGEKERN",
     "AIDEV_HC_FAST",
@@ -44,12 +48,17 @@ const char * const AIDEV_QWEN4EXP_BOOL_FLAGS[] = {
     "AIDEV_FUSED_GDN",
     "AIDEV_ROWSPLIT",
     "AIDEV_GRAPH_PLANS",
+    "AIDEV_KV_LAZY",
+    "AIDEV_IDXCACHE_TRIM",
 };
 constexpr size_t AIDEV_QWEN4EXP_BOOL_FLAGS_COUNT =
     sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS) / sizeof(AIDEV_QWEN4EXP_BOOL_FLAGS[0]);
 
 // The CPU speed-up, only when the --dld-profile has it (params.dld_cpu_step): every profile but
 // exact. Off for exact and without --dld-profile, so that the reference runs the code it always ran.
+// AIDEV_CKPT_KEEP_FIRST is no speed-up of the CPU, it acts in the server wherever the model computes: the saved
+// state after the system prompt stays. It is here because it is for the same profiles: a reply that starts from
+// that state can differ in wording from one that starts after reading the whole chat again.
 const char * const AIDEV_QWEN4EXP_CPU_STEP_FLAGS[] = {
     "AIDEV_DRAFT_STORE_ONLY",
     "AIDEV_SAMPLER_COPY_LAZY",
@@ -57,6 +66,7 @@ const char * const AIDEV_QWEN4EXP_CPU_STEP_FLAGS[] = {
     "AIDEV_QSA_SHARE_ALL",
     "AIDEV_HEAD_TOP",
     "AIDEV_HEAD_SCREEN",
+    "AIDEV_CKPT_KEEP_FIRST",
 };
 
 // Sets env var `name` to "1" unless the user already set it (to anything, including "0" --
@@ -103,6 +113,19 @@ void apply_auto_topology_direct(common_cpu_params & cpuparams) {
     COM_INF("aidev: qwen4exp default AIDEV_AUTO_TOPOLOGY: %s\n", plan.reason.c_str());
 }
 
+// Whether keys and values of this model can be stored at 4 bit: the engine refuses to start if the width of a head is
+// not a multiple of the storage block. Not known counts as no.
+bool heads_fit_4_bit(const struct gguf_context * meta) {
+    for (const char * key : { "qwen4exp.attention.key_length", "qwen4exp.attention.value_length" }) {
+        const int64_t id = gguf_find_key(meta, key);
+        if (id < 0 || gguf_get_kv_type(meta, id) != GGUF_TYPE_UINT32 ||
+                gguf_get_val_u32(meta, id) % (uint32_t) ggml_blck_size(GGML_TYPE_Q4_0) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool aidev_arch_is_qwen4exp(const char * architecture) {
@@ -119,6 +142,9 @@ void aidev_apply_qwen4exp_env_defaults(common_params & params, bool is_qwen4exp)
     size_t n_set = 0;
     size_t n_already_set = 0;
     for (size_t i = 0; i < AIDEV_QWEN4EXP_BOOL_FLAGS_COUNT; ++i) {
+        if (!KV_LAZY_DEFAULT && strcmp(AIDEV_QWEN4EXP_BOOL_FLAGS[i], "AIDEV_KV_LAZY") == 0) {
+            continue; // off by default on this system, a hand-set one is left as it is
+        }
         if (set_env_if_unset(AIDEV_QWEN4EXP_BOOL_FLAGS[i])) {
             ++n_set;
         } else {
@@ -167,6 +193,15 @@ void aidev_apply_qwen4exp_defaults(common_params & params) {
     const int64_t id = gguf_find_key(meta, "general.architecture");
     const bool is_qwen4exp = id >= 0 && gguf_get_kv_type(meta, id) == GGUF_TYPE_STRING &&
         aidev_arch_is_qwen4exp(gguf_get_val_str(meta, id));
+    const bool heads_fit = heads_fit_4_bit(meta);
     gguf_free(meta);
     aidev_apply_qwen4exp_env_defaults(params, is_qwen4exp);
+
+    // the precision of the chat memory, before the fits and the first context count with it
+    if (is_qwen4exp) {
+        const std::string line = aidev_dld_apply_chat_bits(params, aidev_dld_uses_other_card(params), heads_fit);
+        if (!line.empty()) {
+            COM_INF("%s\n", line.c_str());
+        }
+    }
 }

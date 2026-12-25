@@ -1,4 +1,5 @@
 // v1.2.4 tests: the options list, old and new names, setup -> llama-server options (tools/aidevgen-launcher/launcher-options.cpp)
+// v1.2.5: --chat-bits, --context auto, the new start options, and every v1.2.4 command still giving its v1.2.4 answer
 // standalone build (no CMake tree needed), from the repository root:
 //   compile this file together with the plan's .cpp files (common/aidev-plan-*.cpp) and the launcher's pure
 //   .cpp files (tools/aidevgen-launcher/launcher-*.cpp except launcher-main.cpp), with -I common -I tests
@@ -67,6 +68,7 @@ static void test_every_row_is_accepted() {
                                   r.name == "--where"   ? "cpu" :
                                   r.name == "--profile" ? "balanced" :
                                   r.name == "--context" ? "16k" :
+                                  r.name == "--chat-bits" ? "8" :
                                   r.name == "--port"    ? "8090" :
                                   r.name == "--force"   ? "cpu-kiwi" : "2";
         words spaced = value.empty() ? words{ r.name } : words{ r.name, value };
@@ -96,7 +98,8 @@ static void test_rows_in_order() {
     }
     const words want = {
         "Model: --model NAME", "Where: --where PLACE", "Profile: --profile NAME", "Context: --context SIZE",
-        "More: --chats N", "More: --threads N", "More: --benchmark", "More: --dothemath", "More: --details",
+        "More: --chats N", "More: --chat-bits N", "More: --threads N", "More: --benchmark", "More: --dothemath",
+        "More: --details",
         "Apps: --json", "Apps: --no-browser", "Apps: --port N",
         "Help: --help",
         "Older: --exact", "Older: --force <plan>", "Older: --redetect",
@@ -106,6 +109,9 @@ static void test_rows_in_order() {
     for (const auto & r : launcher_options()) {
         if (r.name == "--chats") {
             CHECK_EQ_STR(r.help, "N chats at the same time");
+        }
+        if (r.name == "--chat-bits") {
+            CHECK_EQ_STR(r.help, "4, 8 or 16 bits for the chat memory; fewer bits take less memory");
         }
         if (r.name == "--json") {
             CHECK_EQ_STR(r.help, "answers as data, one line per event; never asks a question");
@@ -124,6 +130,7 @@ static void test_new_options() {
     CHECK(none.force.empty() && none.threads.empty() && none.message.empty());
     CHECK(none.choice.model.empty() && none.choice.where == place::any && none.choice.profile.empty());
     CHECK(none.choice.chats == 0 && none.choice.threads == 0 && none.choice.context == 0);
+    CHECK(none.choice.chat_bits == 0 && !none.choice.context_auto);
 
     // the model: its id or its name, case ignored
     for (const auto & m : aidev_plan::models()) {
@@ -242,8 +249,8 @@ static void test_help_topics() {
         CHECK_EQ_STR(r.help_topic, "model");
     }
     // the word is handed on as it is: the screens know which pages there are
-    for (const char * topic : { "where", "profile", "context", "chats", "threads", "benchmark", "dothemath", "json",
-                                "port", "no-browser", "banana" }) {
+    for (const char * topic : { "where", "profile", "context", "chats", "chat-bits", "threads", "benchmark", "dothemath",
+                                "json", "port", "no-browser", "banana" }) {
         CHECK_EQ_STR(parse_cli({ "--help", topic }).help_topic, topic);
         CHECK_EQ_STR(parse_cli({ "--help", std::string("--") + topic }).help_topic, topic);
         CHECK_EQ_STR(parse_cli({ std::string("--help=") + topic }).help_topic, topic);
@@ -254,7 +261,8 @@ static void test_help_topics() {
         CHECK(r.help && !r.bad && r.help_topic.empty());
     }
     // asking for help gives the help, also where a value was expected
-    for (const char * o : { "--model", "--where", "--profile", "--context", "--chats", "--threads", "--port", "--force" }) {
+    for (const char * o : { "--model", "--where", "--profile", "--context", "--chats", "--chat-bits", "--threads", "--port",
+                            "--force" }) {
         for (const char * h : { "--help", "-h", "/?" }) {
             const cli_request r = parse_cli({ o, h });
             CHECK(r.help && !r.bad && r.message.empty());
@@ -265,7 +273,7 @@ static void test_help_topics() {
     CHECK(!parse_cli({ "--help", "--json" }).json);
     CHECK(parse_cli({ "--json", "--help" }).json);
     // and "--json" is never taken as a value, so an app gets its answer as data
-    for (const char * o : { "--model", "--where", "--context", "--port" }) {
+    for (const char * o : { "--model", "--where", "--context", "--chat-bits", "--port" }) {
         const cli_request r = parse_cli({ o, "--json" });
         CHECK(r.bad && r.json && has(r.message, std::string(o) + " needs a value"));
     }
@@ -291,6 +299,10 @@ static void check_says(const words & args, const std::string & sentence) {
     }
 }
 
+static std::string did_you_mean(const std::string & instead) {
+    return "aidevgen doesn't know that option. Did you mean " + instead + "? Run aidevgen --help to see all options.";
+}
+
 static void test_context() {
     const std::pair<const char *, int> good[] = {
         { "8k", 8192 }, { "64K", 65536 }, { "1m", 1048576 }, { "65536", 65536 }, { "2k", 2048 }, { "128k", 131072 },
@@ -308,6 +320,176 @@ static void test_context() {
     }
     check_says({ "--context", "8k", "--context", "64k" }, "Choose one chat length: --context 8k or --context 64k, not both.");
     check_says({ "--context=1m", "--context=10000" }, "Choose one chat length: --context 1m or --context 10000, not both.");
+}
+
+//
+// v1.2.5: what is new to type
+//
+
+static void test_chat_bits() {
+    for (const int bits : { 4, 8, 16 }) {
+        const std::string n = std::to_string(bits);
+        for (const words & args : { words{ "--chat-bits", n }, words{ "--chat-bits=" + n } }) {
+            const cli_request r = parse_cli(args);
+            CHECK(!r.bad && r.message.empty() && r.choice.chat_bits == bits);
+            CHECK(r.choice.context == 0 && r.choice.profile.empty()); // it changes nothing else
+        }
+        CHECK(!parse_cli({ "--chat-bits", n, "--chat-bits=" + n }).bad); // the same said twice
+        // every profile takes it, exact too: the launcher says at the start what it means there
+        for (const auto & p : aidev_plan::profiles()) {
+            const cli_request r = parse_cli({ "--profile", p.name, "--chat-bits", n });
+            CHECK(!r.bad && r.choice.profile == p.name && r.choice.chat_bits == bits);
+        }
+        CHECK(!parse_cli({ "--exact", "--chat-bits", n }).bad);
+        CHECK(!parse_cli({ "--dothemath", "--where", "gpu", "--chat-bits", n }).bad);
+        CHECK(!parse_cli({ "--benchmark", "--model", "kiwi", "--chat-bits", n, "--json" }).bad);
+    }
+    const std::string wrong = "--chat-bits needs 4, 8 or 16.";
+    for (const char * n : { "", "0", "1", "2", "5", "6", "12", "15", "17", "32", "-4", "4.0", "4bit", "q4", "four", " 4",
+                            "99999999999999999999", "C:\\Users\\someone\\x.gguf" }) {
+        check_says({ "--chat-bits", n }, wrong);
+        check_says({ std::string("--chat-bits=") + n }, wrong);
+    }
+    check_says({ "--chat-bits" }, "--chat-bits needs a value after it. Run aidevgen --help to see all options.");
+    check_says({ "--chat-bits", "4", "--chat-bits", "8" },
+               "Choose one precision of the chat memory: --chat-bits 4 or --chat-bits 8, not both.");
+    check_says({ "--chat-bits=16", "--chat-bits=4" },
+               "Choose one precision of the chat memory: --chat-bits 16 or --chat-bits 4, not both.");
+    // --force is one fixed setup: the new choice can't go with it either. the old sentence stays for the old choices
+    const std::string forced = "--force starts one fixed setup, so it can't be used together with --chat-bits. "
+                               "Leave --force out to choose it yourself.";
+    check_says({ "--force", "cpu-kiwi", "--chat-bits", "4" }, forced);
+    check_says({ "--chat-bits=16", "--force=cuda-cherry" }, forced);
+    check_bad({ "--force", "cpu-kiwi", "--chat-bits", "4", "--model", "kiwi" }, "a model, a place, --profile");
+}
+
+static void test_context_auto() {
+    for (const words & args : { words{ "--context", "auto" }, words{ "--context=auto" },
+                                words{ "--context", "auto", "--context=auto" } }) {
+        const cli_request r = parse_cli(args);
+        CHECK(!r.bad && r.message.empty());
+        CHECK(r.choice.context_auto && r.choice.context == 0);
+    }
+    CHECK(!parse_cli({ "--context", "8k" }).choice.context_auto);
+    CHECK(!parse_cli({ "--dothemath", "--context", "auto", "--model", "kiwi", "--where", "cpu", "--profile", "balanced",
+                       "--chats", "2", "--chat-bits", "8" }).bad);
+    // only this one new word: every other word is refused as before, letter for letter
+    for (const char * size : { "AUTO", "Auto", "automatic", "auto ", " auto", "autok", "max", "longest" }) {
+        check_says({ "--context", size }, "--context needs a size like 8k, 16k, 32k or 64k (from 2k to 1m).");
+    }
+    check_says({ "--context", "8k", "--context", "auto" }, "Choose one chat length: --context 8k or --context auto, not both.");
+    check_says({ "--context=auto", "--context=64k" }, "Choose one chat length: --context auto or --context 64k, not both.");
+    // it is a chat length, so --force refuses it with the sentence it always had
+    check_says({ "--force", "cpu-kiwi", "--context", "auto" },
+               "--force starts one fixed setup, so it can't be used together with a model, a place, --profile, a chat length, "
+               "--chats or --dothemath. Leave --force out to choose them yourself.");
+}
+
+//
+// v1.2.5: nothing old changes (the record of v1.2.4: 60 commands and 39 values of --context, run\surface_probe.sh
+// and run\context_probe.sh on the published package)
+//
+
+// the words of one command line, as the probe typed them
+static words split(const std::string & text) {
+    words  v;
+    size_t from = 0;
+    while (from < text.size()) {
+        const size_t to = text.find(' ', from);
+        v.push_back(text.substr(from, to - from));
+        from = to == std::string::npos ? text.size() : to + 1;
+    }
+    return v;
+}
+
+static void test_v124_commands() {
+    const char * good[] = {
+        "--dothemath", "--dothemath --details", "--dothemath --json",
+        "--dothemath --model mango", "--dothemath --model cherry", "--dothemath --model kiwi",
+        "--dothemath --model durian", "--dothemath --model ternberry",
+        "--dothemath --where cpu", "--dothemath --where hybrid", "--dothemath --where gpu",
+        "--dothemath --profile exact", "--dothemath --profile exact_fast", "--dothemath --profile high",
+        "--dothemath --profile balanced", "--dothemath --profile fast", "--dothemath --profile faster",
+        "--dothemath --profile turbo", "--dothemath --profile turbo_plus", "--dothemath --profile extra_fast",
+        "--dothemath --context 2k", "--dothemath --context 8k", "--dothemath --context 16k", "--dothemath --context 32k",
+        "--dothemath --context 64k", "--dothemath --context 128k", "--dothemath --context 256k",
+        "--dothemath --context 512k", "--dothemath --context 1m", "--dothemath --context 16384", "--dothemath --context 64K",
+        "--dothemath --chats 1", "--dothemath --chats 8", "--dothemath --threads 1", "--dothemath --threads 256",
+        "--dothemath --no-browser", "--dothemath --port 8090", "--dothemath --exact", "--dothemath --redetect",
+        "--dothemath --model kiwi --where cpu --profile balanced --context 64k --chats 2 --threads 8 --json",
+    };
+    for (const char * cmd : good) {
+        const cli_request r = parse_cli(split(cmd));
+        CHECK(!r.bad && r.message.empty() && r.dothemath);
+        CHECK(r.choice.chat_bits == 0 && !r.choice.context_auto); // nothing new comes in by itself
+    }
+    CHECK(parse_cli({ "--help" }).help && parse_cli({ "--help" }).help_topic.empty());
+    CHECK_EQ_STR(parse_cli({ "--help", "json" }).help_topic, "json");
+
+    const std::string context  = "--context needs a size like 8k, 16k, 32k or 64k (from 2k to 1m).";
+    const std::string chats    = "--chats needs a whole number from 1 to 8.";
+    const std::string threads  = "--threads needs a whole number from 1 to 256.";
+    const std::string port     = "--port needs a whole number from 1024 to 65535.";
+    const std::string no_model = "There is no AI model with that name. The models are: mango, cherry, kiwi, durian, ternberry.";
+    const std::string kiwi     = "aidevgen doesn't know that option. Did you mean --model kiwi? Run aidevgen --help to see all options.";
+    const std::pair<const char *, std::string> wrong[] = {
+        { "--dothemath --model foo", no_model },
+        { "--dothemath --model", "--model needs a value after it. Run aidevgen --help to see all options." },
+        { "--dothemath --kiwi", kiwi },
+        { "--dothemath --cpu", "aidevgen doesn't know that option. Did you mean --where cpu? Run aidevgen --help to see all options." },
+        { "--dothemath --where tpu", "--where needs cpu, gpu or hybrid." },
+        { "--dothemath --profile nope", "There is no profile with that name. The profiles are: exact, exact_fast, high, "
+                                        "balanced, fast, faster, turbo, turbo_plus." },
+        { "--dothemath --context 1k", context },
+        { "--dothemath --context 2m", context },
+        { "--dothemath --context abc", context },
+        { "--dothemath --chats 0", chats },
+        { "--dothemath --chats 9", chats },
+        { "--dothemath --threads 0", threads },
+        { "--dothemath --threads 257", threads },
+        { "--dothemath --port 80", port },
+        { "--dothemath --port 70000", port },
+        { "--dothemath --bogus", "aidevgen doesn't know that option. Run aidevgen --help to see all options." },
+        { "--dothemath --force nope", "Unknown --force value; use one of cpu-kiwi, cpu-mango, cpu-lowram, cuda-cherry, vulkan-cherry." },
+        { "--dothemath --json --model foo", no_model },
+        { "--dothemath --json --kiwi", kiwi },
+        { "--dothemath --json --port 80", port },
+        { "--dothemath --json --context 2m", context },
+    };
+    for (const auto & w : wrong) {
+        check_says(split(w.first), w.second);
+    }
+}
+
+// the 39 values of --context of the record. the one line that may differ is "auto"
+static void test_v124_context_values() {
+    const std::pair<const char *, int> values[] = { // 0 = refused
+        { "1k", 0 }, { "2k", 2048 }, { "3k", 3072 }, { "4k", 4096 }, { "8k", 8192 }, { "12k", 12288 }, { "16k", 16384 },
+        { "32k", 32768 }, { "64k", 65536 }, { "100k", 102400 }, { "128k", 131072 }, { "200k", 204800 }, { "256k", 262144 },
+        { "512k", 524288 }, { "1000k", 1024000 }, { "1024k", 1048576 }, { "1025k", 0 }, { "1m", 1048576 }, { "1M", 1048576 },
+        { "2m", 0 }, { "0.5m", 0 }, { "1.5k", 0 }, { "2047", 0 }, { "2048", 2048 }, { "5000", 5000 }, { "8192", 8192 },
+        { "64000", 64000 }, { "65536", 65536 }, { "1048576", 1048576 }, { "1048577", 0 }, { "8K", 8192 }, { "64K", 65536 },
+        { "64kb", 0 }, { "8 k", 0 }, { "k", 0 }, { "abc", 0 }, { "", 0 },
+    };
+    for (const auto & v : values) {
+        const cli_request r = parse_cli({ "--context", v.first });
+        if (v.second == 0) {
+            check_says({ "--context", v.first }, "--context needs a size like 8k, 16k, 32k or 64k (from 2k to 1m).");
+        } else {
+            CHECK(!r.bad && r.choice.context == v.second && !r.choice.context_auto);
+        }
+    }
+    CHECK(parse_cli({}).choice.context == 0); // left out = 8k
+}
+
+// the new option's name must not take over an answer that another name had: on a tie the older one still wins
+static void test_new_name_keeps_old_answers() {
+    CHECK_EQ_STR(closest_option("--chat"), "--chats");
+    CHECK_EQ_STR(closest_option("--chat-ts"), "--chats"); // two slips from both: --chats, as before
+    CHECK_EQ_STR(closest_option("--chatz"), "--chats");
+    CHECK_EQ_STR(closest_option("--chat-bit"), "--chat-bits");
+    CHECK_EQ_STR(closest_option("--chatbits"), "--chat-bits");
+    check_says({ "--chat-bit" }, did_you_mean("--chat-bits"));
 }
 
 static void test_port() {
@@ -373,10 +555,6 @@ static void test_errors() {
     check_bad({ "--dothemath", "--benchmark" }, "--dothemath or --benchmark");
     // the first thing that is wrong is the one that is named
     check_bad({ "--chats", "0", "--profile", "banana" }, "--chats");
-}
-
-static std::string did_you_mean(const std::string & instead) {
-    return "aidevgen doesn't know that option. Did you mean " + instead + "? Run aidevgen --help to see all options.";
 }
 
 // --mango ... --ternberry and --cpu, --gpu, --hybrid are gone: each one answers with its new spelling
@@ -521,8 +699,17 @@ static void check_same_start(launch_plan p) {
     const std::string             dir = "C:/aidevgen folder";
 
     p.mtp_override_path = "C:/aidevgen folder/helper.gguf"; // build_args leaves it out in low-memory mode by itself
-    CHECK_EQ_STR(line(setup_args(s, m, 8081, dir, p.mtp_override_path)), line(build_args(p, 8081, dir)));
-    CHECK(setup_args(s, m, 8081, dir, p.mtp_override_path) == build_args(p, 8081, dir)); // word for word
+    // v1.2.5: a planned start always names the precision of the chat memory, which the old plans left to the engine
+    words planned = setup_args(s, m, 8081, dir, p.mtp_override_path);
+    CHECK(has_pair(planned, "-ctk", "f16") && has_pair(planned, "-ctv", "f16"));
+    for (const char * o : { "-ctk", "-ctv" }) {
+        const auto at = std::find(planned.begin(), planned.end(), o);
+        if (at != planned.end() && at + 1 != planned.end()) {
+            planned.erase(at, at + 2);
+        }
+    }
+    CHECK_EQ_STR(line(planned), line(build_args(p, 8081, dir)));
+    CHECK(planned == build_args(p, 8081, dir)); // word for word
     auto env = build_env(p);
     if (p.backend != "CUDA") { // a planned start without CUDA also switches the engine's card test off
         env.emplace_back("AIDEV_GPU_CC_CHECK", "0");
@@ -542,6 +729,29 @@ static void test_same_options_as_the_fixed_plans() {
     check_same_start(force_plan("cpu-mango", pc(48 * GiB, 14, {}, 6, "FFF")));
     check_same_start(force_plan("cuda-cherry", pc(64 * GiB, 14, { card("CUDA", 11 * GiB) }, 6, "FFF")));
     check_same_start(force_plan("vulkan-cherry", pc(64 * GiB, 14, { card("Vulkan", 11 * GiB) }, 6, "FFF")));
+}
+
+// v1.2.5: a --force start passes no kind of chat memory, so the engine takes that of its profile. the launcher
+// still has to say which one that is ("ready", chat_bits)
+static void test_force_chat_bits() {
+    const std::pair<launch_plan, int> cases[] = {
+        { force_plan("cpu-kiwi", pc(30 * GiB, 8)), 4 },
+        { force_plan("cpu-mango", pc(48 * GiB, 12)), 4 },
+        { force_plan("cpu-lowram", pc(16 * GiB, 8)), 4 },
+        { force_plan("cuda-cherry", pc(64 * GiB, 12, { card("CUDA", 11 * GiB) })), 16 },     // it starts exact
+        { force_plan("vulkan-cherry", pc(64 * GiB, 12, { card("Vulkan", 11 * GiB) })), 16 }, // a card that is not NVIDIA
+    };
+    CHECK(sizeof(cases) / sizeof(cases[0]) == force_names().size());
+    for (const auto & c : cases) {
+        CHECK(c.first.model != model_kind::none);
+        const words args = build_args(c.first, 8080, "C:/x");
+        CHECK(!has_token(args, "-ctk") && !has_token(args, "-ctv")); // the start itself is that of v1.2.4
+        CHECK(force_chat_bits(c.first) == c.second);
+        // the old --exact together with --force: the exact profile, 16 bit
+        launch_plan p = c.first;
+        p.exact_mode = true;
+        CHECK(force_chat_bits(p) == 16);
+    }
 }
 
 //
@@ -709,6 +919,123 @@ static void test_chat_length() {
     CHECK(has_pair(setup_args(s, model("kiwi"), 8080, "C:/x", ""), "-c", "2048"));
 }
 
+// v1.2.5: what the plan says about long chats reaches the engine as it is
+static void test_reading_batch_and_threshold() {
+    auto s = a_setup("durian", place::hybrid, "balanced", 1, 1);
+    CHECK(has_pair(setup_args(s, model("durian"), 8080, "C:/x", ""), "-ub", "1024"));
+    for (const int batch : { 512, 256 }) { // the card is short
+        s.read_batch = batch;
+        const auto args = setup_args(s, model("durian"), 8080, "C:/x", "");
+        CHECK(has_pair(args, "-ub", std::to_string(batch)) && count_token(args, "-ub") == 1);
+    }
+    auto cpu = a_setup("durian", place::cpu, "balanced", 1, 1);
+    cpu.read_batch = 512; // only where a card computes
+    CHECK(!has_token(setup_args(cpu, model("durian"), 8080, "C:/x", ""), "-ub"));
+
+    // guesses below this sureness are not tried
+    CHECK(has_pair(setup_args(cpu, model("durian"), 8080, "C:/x", ""), "--spec-draft-p-min", "0"));
+    cpu.draft_p_min = 0.75;
+    const auto args = setup_args(cpu, model("durian"), 8080, "C:/x", "");
+    CHECK(has_pair(args, "--spec-draft-p-min", "0.75") && count_token(args, "--spec-draft-p-min") == 1);
+    cpu.guesses = 0; // nothing to threshold without guessing
+    cpu.spec_type.clear();
+    CHECK(!has_token(setup_args(cpu, model("durian"), 8080, "C:/x", ""), "--spec-draft-p-min"));
+}
+
+static void test_saved_states() {
+    auto s = a_setup("kiwi", place::cpu, "balanced", 1, 0);
+    CHECK(!has_token(setup_args(s, model("kiwi"), 8080, "C:/x", ""), "--ctx-checkpoints"));
+    for (const bool mapped : { false, true }) { // the number of the plan, mapped or not
+        s.model_mapped = mapped;
+        s.saved_states = 2;
+        const auto args = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+        CHECK(has_pair(args, "--ctx-checkpoints", "2") && count_token(args, "--ctx-checkpoints") == 1);
+    }
+    // a mapped model and no number of the plan: the one saved state of v1.2.4 stays
+    s.model_mapped = true;
+    s.saved_states = 0;
+    CHECK(has_pair(setup_args(s, model("kiwi"), 8080, "C:/x", ""), "--ctx-checkpoints", "1"));
+}
+
+static void test_chat_memory_precision() {
+    const std::pair<int, const char *> types[] = { { 16, "f16" }, { 8, "q8_0" }, { 4, "q4_0" } };
+    for (place where : { place::cpu, place::hybrid, place::gpu }) {
+        for (const auto & t : types) {
+            for (const int guesses : { 0, 2 }) {
+                auto s      = a_setup("durian", where, "balanced", 1, guesses);
+                s.chat_bits = t.first;
+                const auto args = setup_args(s, model("durian"), 8080, "C:/x", "");
+                // always named, also 16: what the plan counted is what the engine gets
+                CHECK(has_pair(args, "-ctk", t.second) && has_pair(args, "-ctv", t.second));
+                CHECK(count_token(args, "-ctk") == 1 && count_token(args, "-ctv") == 1);
+                // the narrow kinds are passed with -fa on in every place, as they were measured
+                const bool card = where != place::cpu;
+                CHECK(has_pair(args, "-fa", "on") == (card || t.first < 16));
+                CHECK(count_token(args, "-fa") == (card || t.first < 16 ? 1 : 0));
+                CHECK(!has_token(args, "-ctkd") && !has_token(args, "-ctvd")); // the guessing part is not touched
+            }
+        }
+    }
+}
+
+static void test_growing_chat_memory() {
+    const auto off = std::make_pair(std::string("AIDEV_KV_LAZY"), std::string("0"));
+    for (place where : { place::cpu, place::hybrid, place::gpu }) {
+        auto       s     = a_setup("kiwi", where, "balanced", 1, 1);
+        const auto usual = setup_env(s);
+        for (const auto & kv : usual) {
+            CHECK(kv.first != "AIDEV_KV_LAZY"); // the engine's own default
+        }
+        s.grow_chat_memory = false; // the chat may not fit the RAM: all of it is taken at the start
+        const auto env = setup_env(s);
+        CHECK(env.size() == usual.size() + 1 && std::count(env.begin(), env.end(), off) == 1);
+        // set by hand, it stays the person's
+        const auto kept = env_to_set(env, [](const std::string & name) { return name == "AIDEV_KV_LAZY"; });
+        CHECK(kept.size() == env.size() - 1 && std::count(kept.begin(), kept.end(), off) == 0);
+    }
+}
+
+// a note at the start where --chat-bits does not do what it does elsewhere
+static void test_chat_bits_note() {
+    for (const auto & p : aidev_plan::profiles()) {
+        for (place where : { place::cpu, place::hybrid }) {
+            auto s = a_setup("kiwi", where, p.name, 1, 0);
+            CHECK_EQ_STR(chat_bits_note_text(s), ""); // nothing typed, nothing said
+            for (const int bits : { 4, 8, 16 }) {
+                s.chat_bits       = bits;
+                s.chat_bits_typed = true;
+                const std::string note = chat_bits_note_text(s);
+                CHECK(note.empty() == (p.chat_bits != 16)); // exact keeps 16 bit by itself
+                CHECK(note.empty() || (plain_text(note) && !has(note, "\n") && has(note, "--chat-bits " + std::to_string(bits))));
+            }
+        }
+    }
+    auto s            = a_setup("kiwi", place::cpu, "exact", 1, 0);
+    s.chat_bits_typed = true;
+    s.chat_bits       = 4;
+    CHECK_EQ_STR(chat_bits_note_text(s),
+                 "exact keeps the chat memory at 16 bit by itself: with --chat-bits 4 its replies can be worded differently.");
+    s.chat_bits = 16;
+    CHECK_EQ_STR(chat_bits_note_text(s), "exact keeps the chat memory at 16 bit by itself, so --chat-bits 16 changes nothing.");
+
+    // a card that is not used through CUDA (not NVIDIA): 4 and 8 bit were not run there, 16 is what it gets
+    for (const auto & p : aidev_plan::profiles()) {
+        for (place where : { place::hybrid, place::gpu }) {
+            auto v            = a_setup("kiwi", where, p.name, 1, 0);
+            v.backend         = "Vulkan";
+            v.devices         = { "Vulkan0" };
+            CHECK_EQ_STR(chat_bits_note_text(v), "");
+            v.chat_bits_typed = true;
+            v.chat_bits       = 8;
+            CHECK_EQ_STR(chat_bits_note_text(v),
+                         "This graphics card keeps the chat memory at 16 bit by itself: --chat-bits 8 was not tested on it.");
+            v.chat_bits = 16;
+            CHECK_EQ_STR(chat_bits_note_text(v),
+                         "This graphics card keeps the chat memory at 16 bit by itself, so --chat-bits 16 changes nothing.");
+        }
+    }
+}
+
 // a card older than the build covers must not stop a start on the processor or through Vulkan
 static void test_card_test_switch() {
     const auto off = std::make_pair(std::string("AIDEV_GPU_CC_CHECK"), std::string("0"));
@@ -771,7 +1098,25 @@ static void test_setup_command() {
     s.chats   = 1;
     s.context = 10000;
     CHECK_EQ_STR(setup_command(s), "aidevgen --model kiwi --where cpu --profile balanced --context 10000");
+    // a typed precision is part of it, the profile's own is not
+    s         = a_setup("kiwi", place::cpu, "balanced", 1, 0);
+    s.context = 65536;
+    s.chats   = 2;
+    s.chat_bits = 4;
+    CHECK_EQ_STR(setup_command(s), "aidevgen --model kiwi --where cpu --profile balanced --context 64k --chats 2");
+    s.chat_bits_typed = true;
+    s.chat_bits       = 8;
+    CHECK_EQ_STR(setup_command(s), "aidevgen --model kiwi --where cpu --profile balanced --context 64k --chat-bits 8 --chats 2");
     // typed back in, it asks for the same setup
+    for (const int bits : { 0, 4, 8, 16 }) {
+        auto one            = a_setup("durian", place::hybrid, "high", 1, 0);
+        one.chat_bits_typed = bits > 0;
+        one.chat_bits       = bits > 0 ? bits : 4;
+        words args = split(setup_command(one));
+        args.erase(args.begin()); // "aidevgen"
+        const cli_request r = parse_cli(args);
+        CHECK(!r.bad && r.choice.chat_bits == bits);
+    }
     for (const auto & m : aidev_plan::models()) {
         for (place where : { place::cpu, place::gpu, place::hybrid }) {
             for (const auto & p : aidev_plan::profiles()) {
@@ -805,14 +1150,25 @@ int main() {
     test_old_options();
     test_help_topics();
     test_context();
+    test_chat_bits();
+    test_context_auto();
+    test_v124_commands();
+    test_v124_context_values();
+    test_new_name_keeps_old_answers();
     test_port();
     test_errors();
     test_removed_forms();
     test_mistyped();
     test_same_options_as_the_fixed_plans();
+    test_force_chat_bits();
     test_every_place();
     test_setup_details();
     test_chat_length();
+    test_reading_batch_and_threshold();
+    test_saved_states();
+    test_chat_memory_precision();
+    test_growing_chat_memory();
+    test_chat_bits_note();
     test_card_test_switch();
     test_setup_command();
     return test_summary("test-aidevgen-launcher-options");

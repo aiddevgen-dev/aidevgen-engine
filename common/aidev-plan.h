@@ -1,6 +1,6 @@
 #pragma once
 
-// aidevgen v1.2.4: the one plan.
+// aidevgen v1.2.4: the one plan. v1.2.5 adds long chats with little memory: every addition is marked "v1.2.5".
 //
 //   facts of the PC + model table + profile table + what the user fixed
 //       ->  one plan: every setup that can run here, best first, with where each part of the model goes, the
@@ -49,6 +49,11 @@ constexpr int DEFAULT_CONTEXT = 8192;
 constexpr int MIN_CONTEXT     = 2048;
 constexpr int MAX_CONTEXT     = 1048576;
 
+// v1.2.5: precision of the chat memory in bits per number (--chat-bits; the engine's -ctk / -ctv). 16 is what
+// every start had before; 8 and 4 hold the same chat in less memory. a profile row carries its own (16 for exact,
+// 4 for the others: a project decision); a value typed by the user wins
+inline bool valid_chat_bits(int bits) { return bits == 4 || bits == 8 || bits == 16; }
+
 //
 // facts of the PC (filled by the launcher's detection; nothing in the plan guesses a fact)
 //
@@ -75,6 +80,29 @@ struct card_fact {
     std::string why_not;            // one plain sentence when usable is false
 };
 
+// v1.2.5: one speed this PC measured itself. `aidevgen --benchmark` writes it (launcher-measured.cpp), the next
+// plan reads it back. a record from another PC or another version is not loaded at all
+struct measured_speed {
+    std::string model;                    // model_row::id
+    std::string where;                    // "cpu" | "gpu" | "hybrid" (place_word)
+    std::string profile;                  // profile_row::name
+    int         context   = DEFAULT_CONTEXT; // tokens of one chat
+    int         chats     = 1;
+    int         chat_bits = 16;
+    double      tok_s      = 0;           // replies, words per second
+    double      read_tok_s = 0;           // reading a text in, tokens per second; 0 = not measured
+    // v1.2.5: how the measured setup ran. a setup that would run otherwise (--threads by hand, a card with
+    // less free memory now) did not run like this, so it does not show this speed as measured
+    int         threads    = 0;           // reply threads; 0 = not recorded
+    int         guesses    = -1;          // words guessed ahead; -1 = not recorded
+    // where a card computes, its free memory decides these two, so they are part of how the run was
+    int         card_cache_mib = 0;       // experts kept on the card; 0 = no cache (the processor, or all on the card)
+    int         read_batch     = 0;       // -ub
+    // the plan's own estimate of that run, before anything of this PC. a factor of this PC is tok_s / est_tok_s,
+    // never divided by a later estimate (today's free memory made that one). 0 = not recorded: the row is not used
+    double      est_tok_s      = 0;
+};
+
 struct pc_facts {
     uint64_t    ram_total = 0;         // bytes, as the system reports it
     uint64_t    ram_free  = 0;         // bytes; 0 = unknown. shown and used for a warning, not for placement
@@ -97,6 +125,11 @@ struct pc_facts {
     std::vector<card_fact> cards;                // every card found, integrated ones left out, best first
 
     bool        windows = true;
+
+    // v1.2.5
+    uint64_t    commit_limit = 0;      // bytes the system can promise to all programs (RAM + page file); 0 = unknown
+    uint64_t    commit_used  = 0;      // bytes it has promised already; 0 = unknown
+    std::vector<measured_speed> measured; // this PC's own speeds; empty = none
 };
 
 //
@@ -132,6 +165,7 @@ struct profile_row {
     bool        offered  = true;  // false: works when typed, never shown or picked (extra_fast)
     int         warn     = 0;     // 0 none, 1 small quality cost, 2 no passed quality check, 3 known broken
     std::string shown_as;     // one line for the screen and the help
+    int         chat_bits = 16;   // v1.2.5: precision of the chat memory with this profile (16 for exact, 4 for the others)
 };
 
 const std::vector<model_row> &   models();    // menu order
@@ -162,6 +196,14 @@ int         about_words(int tokens);
 int         context_mib(int tokens);
 // that memory for `chats` chats as people read it: "1.9 GB". tenths rounded half up, the same on every system
 std::string context_gb_text(int tokens, int chats = 1);
+// v1.2.5: MiB that ONE chat of this length takes at this precision, on the card (on_card) or in RAM. measured per
+// 8192 tokens with the engine's smaller index: card 205 / 140 / 100 MiB, RAM 200 / 119 / 76 MiB for 16 / 8 / 4 bit.
+// context_mib() stays what v1.2.4 counted (16 bit, 242 MiB) for the callers that still mean that
+int         chat_memory_mib(int tokens, int chat_bits, bool on_card);
+// v1.2.5: chat_memory_mib for `chats` chats as people read it, rounded like context_gb_text: "1.6 GB"
+std::string chat_gb_text(int tokens, int chats, int chat_bits, bool on_card);
+// v1.2.5: the precision a setup is counted with: the user's value when it is valid, else the profile row's
+int         chat_bits_of(const profile_row & p, int user_chat_bits);
 
 // share of all expert USES that is served when the most used `fraction` (0..1) of the experts is in a
 // faster place. a few experts do most of the work: measured on Durian, 75% of the experts cover 98% of the
@@ -190,6 +232,9 @@ struct user_choice {
     int         threads = 0;         // reply threads by hand; 0 = aidevgen picks. a hand value always wins
     int         context = 0;         // tokens of one chat (--context); 0 = DEFAULT_CONTEXT. what the user fixed
                                      // stays fixed: the plan makes room for it and says what it costs
+    int         chat_bits = 0;       // v1.2.5: --chat-bits 4, 8 or 16; 0 = the profile's own
+    bool        context_auto = false; // v1.2.5: --context auto: every setup gets its own longest chat
+                                      // (setup::longest_chat); `context` is not looked at then
 };
 
 //
@@ -245,12 +290,40 @@ struct setup {
     std::string cpu_mask_batch;       // -Cb; "" = not passed
     bool        poll0         = false; // --poll 0: idle threads sleep while the card computes
 
+    // v1.2.5: long chats with little memory. aidev-plan-place.cpp fills the first block, aidev-plan-rules.cpp the
+    // second. launcher-options.cpp turns them into engine options, launcher-ui.cpp / launcher-json.h show them
+    int         chat_bits = 16;          // precision of the chat memory this setup was counted with (-ctk / -ctv)
+    bool        chat_bits_typed = false; // the user fixed it (--chat-bits)
+    int         read_batch = 1024;       // -ub where a card computes: 1024, or 512 / 256 when the card is short
+    int         guess_cap = -1;          // the most guesses the card has room for: -1 = no limit from memory, 0 = none
+    bool        grow_chat_memory = true; // false: AIDEV_KV_LAZY=0 is passed, because the chat may not fit the RAM
+                                         // (the start then fails at once, as in v1.2.4, not in the middle of a chat)
+    int         saved_states = 0;        // --ctx-checkpoints: 0 = not passed (the engine keeps up to 32). also set without
+                                         // model_mapped, when a long chat has no RAM for all of them
+    bool        low_page_file = false;   // Windows: what this start asks the system to promise is above what is left of
+                                         // it (commit_limit - commit_used). a warning, never a refusal
+    bool        fits_at_4_bit = false;   // this chat length does not fit here at chat_bits, but would at 4 bit
+    int         longest_chat = 0;        // tokens: the longest of 8k, 16k ... 1m that keeps this setup's place and
+                                         // answer, checked for the END of a reply; 0 = not counted
+    std::vector<std::string> gave_up;    // what a short card gave up, in the order it happened. codes, turned into
+                                         // sentences by launcher-ui.cpp: "smaller_cache", "one_guess", "no_guesses",
+                                         // "batch_512", "batch_256", "smallest_cache", "less_on_card"
+
+    double      draft_p_min = 0;         // --spec-draft-p-min: 0.75 where the CPU alone computes, except for exact
+    double      est_tok_s_full_chat = 0; // expected words per second when the chat is full; 0 = no estimate
+    double      est_read_tok_s = 0;      // expected tokens per second while a text is read in; 0 = no estimate
+    std::string speed_source = "estimate"; // "estimate" | "measured" (this PC ran exactly this setup) |
+                                         // "corrected" (the estimate times this PC's own factor)
+    double      est_tok_s_plan = 0;      // v1.2.5: est_tok_s before this PC's speeds went in (apply_measured
+                                         // sets it). what a new measurement is compared with
+
     // the result
     answer      ans = answer::full_speed;
     double      est_tok_s = 0;        // expected words per second, all chats together; 0 = no estimate.
                                       // always shown as an estimate: it is not measured on this PC
     bool        chat_over_ram = false; // the chats alone take more than the PC's RAM: the start may fail (the
-                                       // chat is never read from the drive). `reason` says so too
+                                       // chat is never read from the drive). `reason` says so too. where a card
+                                       // computes: the saved states of a long chat, and it may stop as the chat grows
     bool        tested_kind = false;  // true: this kind of setup was run on our test PC; false: arithmetic only
                                       // (chat lengths up to 64k, on the card up to 128k, were run)
     std::string in_memory;            // "everything" | "81% of experts": for the --dothemath column
@@ -279,8 +352,9 @@ struct level_need {
     uint64_t ram  = 0;   // bytes of RAM, the system's own share included
     uint64_t card = 0;   // bytes of card memory, the screen's share included; 0 for cpu
 };
+// v1.2.5: chat_bits = precision of the chat memory, 0 = the profile row's
 level_need full_speed_need(const pc_facts & pc, const model_row & m, const profile_row & p, place where,
-                           int chats, bool lazy_lookup, int context = DEFAULT_CONTEXT);
+                           int chats, bool lazy_lookup, int context = DEFAULT_CONTEXT, int chat_bits = 0);
 
 // bytes of this model's file that are not in the download folder yet: 0 = downloaded, -1 = not known (the
 // folder was not checked)
@@ -292,8 +366,14 @@ int64_t download_left(const pc_facts & pc, const model_row & m);
 // *_for_full_speed, ans, in_memory, reason and next. `where` is cpu, gpu or hybrid, never any.
 // the chat length is never changed: a longer chat leaves less room for the cache of experts, or takes the next
 // lower place. never refuses for memory. leaves the rules fields at their defaults.
+// v1.2.5: chat_bits = what the user typed with --chat-bits, 0 = the profile row's. when the card is the limit
+// the ladder gives things up in a fixed order and writes them into setup::gave_up; it never lowers the precision
 setup place_parts(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats,
-                  int context = DEFAULT_CONTEXT);
+                  int context = DEFAULT_CONTEXT, int chat_bits = 0);
+
+// v1.2.5: the longest chat (tokens: 8k, 16k ... 1m) that keeps the place and the answer of `placed` on this PC,
+// with its chats and its precision, the card checked for the END of a reply. 0 = not even 8k
+int longest_chat(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & placed);
 
 // after `failed` did not start: the next lower steps of the ladder, at most 3, the last one always on the
 // CPU (identity unchanged except `where`, the chat length too; rules fields left at their defaults, the caller
@@ -316,10 +396,19 @@ std::string recommended_profile(const setup & placed);
 
 // expected words per second of a finished setup (placement + rules), all chats together; 0 = no estimate
 double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p);
+// v1.2.5: the same when the chat is full (every word looks at all of it), and the speed of reading a text in
+double estimate_tok_s_full_chat(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p);
+double estimate_read_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p);
 
 // the one plan. for every model x place the user left open (possible_places), one setup with the
 // recommended profile (or the fixed one); placed, ruled, estimated, ordered best first; recommended set.
 // an unknown model or profile name in `fixed` gives an empty result (the caller checks names first).
 plan_result make_plan(const pc_facts & pc, const user_choice & fixed);
+
+// v1.2.5 (aidev-plan-measured.cpp): this PC's own speeds (pc_facts::measured) into a finished plan. a setup that
+// was measured shows its measured speed (speed_source "measured"); the others are multiplied by this PC's own
+// factor of their kind (card computes / processor alone), held between 0.25 and 4 (speed_source "corrected"), and
+// stay "estimate" when nothing of that kind was measured. make_plan calls it before it orders the list
+void apply_measured(plan_result & r, const pc_facts & pc);
 
 } // namespace aidev_plan

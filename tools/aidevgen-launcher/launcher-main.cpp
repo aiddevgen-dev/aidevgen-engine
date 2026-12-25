@@ -14,6 +14,7 @@
 #include "launcher-options.h"
 #include "launcher-ui.h"
 #include "launcher-memory.h"
+#include "launcher-measured.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1586,6 +1587,9 @@ static downloads_found look_at_downloads(aidev_plan::pc_facts & facts) {
     return found;
 }
 
+// v1.2.5: this PC's own speeds into the facts; defined with the record's file, further down
+static void load_measured(const hw_info & hw, aidev_plan::pc_facts & facts);
+
 // v1.2.4: every fact the plan needs, in one call; main() calls only this for the hardware. fills `hw` the
 // way the old code did (RAM, cores, model disk, cards) and returns the plan's facts.
 // skip_cards: a CPU-only start was asked for, so the graphics card check is not run (probe_state not_run).
@@ -1605,6 +1609,11 @@ static downloads_found look_at_downloads(aidev_plan::pc_facts & facts) {
     }
 
     aidev_plan::pc_facts  facts = make_pc_facts(hw, probe, free_ram_bytes(), 0, 0, windows);
+    // v1.2.5 (Windows): the card check does not see what other programs hold, so the system is asked for it, after
+    // the check has ended (its own use is gone then); and how much memory the system can still promise
+    for (const auto & line : apply_system_memory(facts, read_system_memory(!facts.cards.empty()))) {
+        log_line("[aidevgen] " + line);
+    }
     const downloads_found found = look_at_downloads(facts);
     facts.drive_read_mib_s      = drive_read_speed(found.test_file);
     g_unusable_cuda             = unusable_cuda_devices(facts.cards);
@@ -1620,6 +1629,7 @@ static downloads_found look_at_downloads(aidev_plan::pc_facts & facts) {
              ", drive free " + std::to_string(facts.drive_free) + ", drive read " +
              std::to_string((long long) facts.drive_read_mib_s) + " MiB/s, downloaded:" +
              (downloaded.empty() ? std::string(" none") : downloaded));
+    load_measured(hw, facts);
     return facts;
 }
 
@@ -2218,8 +2228,8 @@ static std::string hwcache_path() {
 }
 
 // unbounded (unlike read_small_file's 256-byte buffer): a fingerprint with several GPUs can run long
-static std::string read_hwcache() {
-    FILE * f = open_for_read(hwcache_path());
+static std::string read_whole_file(const std::string & path) {
+    FILE * f = open_for_read(path);
     if (f == nullptr) {
         return ""; // missing or unreadable: fingerprint_changed() treats this the same as "changed"
     }
@@ -2233,12 +2243,44 @@ static std::string read_hwcache() {
     return out;
 }
 
+static std::string read_hwcache() {
+    return read_whole_file(hwcache_path());
+}
+
 static void write_hwcache(const std::string & fingerprint) {
     FILE * f = open_for_write(hwcache_path());
     if (f == nullptr) {
         return; // a failed write must never stop the launcher: the hint just shows again next start
     }
     fwrite(fingerprint.data(), 1, fingerprint.size(), f);
+    fclose(f);
+}
+
+// v1.2.5: the record of the speeds this PC measured itself (launcher-measured.h). a file that does not count is
+// simply not used: nothing is said about it
+static aidevgen_measured::pc_print g_pc_print; // this PC, as the last look at its facts saw it
+
+static std::string measured_path() {
+    return path_join(dir_of_path(g_log_path), aidevgen_measured::FILE_NAME);
+}
+
+static void load_measured(const hw_info & hw, aidev_plan::pc_facts & facts) {
+    g_pc_print = aidevgen_measured::make_pc_print(hw, parse_smbios_memory(read_raw_smbios()),
+                                                  facts.card_probe == aidev_plan::probe_state::ok);
+    facts.measured = aidevgen_measured::read_record(read_whole_file(measured_path()), g_pc_print);
+    if (!facts.measured.empty()) {
+        log_line("[aidevgen] speeds measured on this PC: " + std::to_string(facts.measured.size()));
+    }
+}
+
+static void keep_measured(const aidev_plan::measured_speed & m) {
+    // read before the file is opened for writing, which empties it
+    const std::string text = aidevgen_measured::add_to_record(read_whole_file(measured_path()), g_pc_print, m);
+    FILE * f = open_for_write(measured_path());
+    if (f == nullptr) {
+        return; // a failed write must never stop the launcher: the plan stays with its estimate
+    }
+    fwrite(text.data(), 1, text.size(), f);
     fclose(f);
 }
 
@@ -2283,6 +2325,7 @@ static engine_start start_of_plan(const launch_plan & plan, const std::string & 
     e.named.model   = model_row_of(plan.model)->id;
     e.named.where   = plan.backend == "CPU" ? aidev_plan::place::cpu : aidev_plan::place::hybrid;
     e.named.profile = plan.exact_mode || plan.backend == "CUDA" ? "exact" : "balanced";
+    e.named.chat_bits = force_chat_bits(plan); // v1.2.5: what the engine takes by itself, for "ready"
     e.force         = force;
     e.summary = plan;
     e.args    = [plan, bindir](int port) { return build_args(plan, port, bindir); };
@@ -2411,8 +2454,10 @@ static run_result run_server(const engine_start & start, const std::string & bin
     auto        last_notice_at = std::chrono::steady_clock::time_point();
     const int       chat_limit = (start.named.context + 255) / 256 * 256; // the engine rounds a chat up to 256 tokens
     chat_fill_watch chats_full;
+    bool            memory_stop = false; // the engine said that no memory was left for the chat
     auto on_line = [&](const std::string & line) {
         log_line(line);
+        memory_stop = memory_stop || is_chat_memory_stop_line(line);
         int       slot = 0;
         bool      cut  = false;
         const int used = chat_tokens_in_line(line, &slot, &cut);
@@ -2524,6 +2569,11 @@ static run_result run_server(const engine_start & start, const std::string & bin
     if (can_try_lower && !opened && should_retry_on_cpu(code, errors)) {
         log_line("[aidevgen] this setup (" + start.summary.backend + ") failed before listening; trying a lower one");
         return { (int) launcher_exit::did_not_start, true };
+    }
+    // v1.2.5: the chat was up and the PC had no memory left for it to grow: said with what to type next
+    const std::string no_memory = opened ? chat_memory_stop_text(code, memory_stop, start.named, !start.force.empty()) : "";
+    if (!no_memory.empty()) {
+        return { stop_with(launcher_exit::other, no_memory), false };
     }
     std::string sentence = "The AI engine has stopped.";
     if (code != 0) {
@@ -2754,6 +2804,10 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
         aidev_plan::setup measured = start.named;
         measured.to_download = 0; // it just ran, so it is on the drive now
         json_line(json_benchmark(median, start.force.empty() ? json_setup(measured) : json_force_setup(measured, start.force)));
+        aidev_plan::measured_speed speed; // v1.2.5: the next plan shows what this PC measured
+        if (aidevgen_measured::benchmark_row(start.named, tok_s, !start.force.empty(), speed)) {
+            keep_measured(speed);
+        }
     }
     if (wrote) {
         // the full path only in the log: it can contain the user's name
@@ -2838,15 +2892,18 @@ static bool announce_setup(const aidev_plan::setup & s, bool test) {
     // at full speed there is no answer to print, but a place other than the one that was asked for is never silent
     say_text(answer.empty() && s.changed_where ? changed_place_text(s) : answer);
     if (s.chat_over_ram) {
-        say_text(chat_over_ram_text());
+        say_text(chat_over_ram_text(s.where != aidev_plan::place::cpu));
     }
     log_setup("setup", s);
     const aidev_plan::profile_row & p = *aidev_plan::find_profile(s.profile);
     if (p.warn > 0) {
         say_text(profile_note_text(p));
     }
+    say_text(chat_bits_note_text(s)); // v1.2.5: "" unless --chat-bits means something else here
     if (test) {
         say_text(download_first_text(s));
+    } else {
+        say_text(low_page_file_text(s)); // v1.2.5: a warning on the screen, never a refusal; "" = nothing to say
     }
     return true;
 }
@@ -2884,6 +2941,9 @@ static int run_setup(aidev_plan::setup s, const aidev_plan::pc_facts & facts, in
             aidev_plan::setup shown = step;
             shown.to_download = aidev_plan::download_left(now, row);
             shown.est_tok_s   = aidev_plan::estimate_tok_s(shown, facts, row, profile);
+            // v1.2.5: the two other speeds of a setup, as the plan gives them
+            shown.est_tok_s_full_chat = aidev_plan::estimate_tok_s_full_chat(shown, facts, row, profile);
+            shown.est_read_tok_s      = aidev_plan::estimate_read_tok_s(shown, facts, row, profile);
             json_line(json_retry(shown));
         }
         s = step;
@@ -2954,6 +3014,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
                 run_benchmark(start_of_setup(tested, bindir), hw, bindir);
                 // the test may have downloaded the model: what S says next must not still announce the download
                 look_at_downloads(facts);
+                load_measured(hw, facts); // v1.2.5: the next table shows what this test measured
                 for (auto & s : plan.setups) {
                     s.to_download = aidev_plan::download_left(facts, *aidev_plan::find_model(s.model));
                 }

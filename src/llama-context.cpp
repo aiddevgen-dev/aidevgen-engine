@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -6039,6 +6040,14 @@ int32_t llama_decode(
     int ret;
     try {
         ret = ctx->decode(batch);
+    } catch (const std::bad_alloc & err) {
+        // aidevgenengine: no memory for this step. While the chat memory grows with the chat (AIDEV_KV_LAZY), the
+        // process ends here, with the same line and exit code as when the chat memory itself cannot grow: see
+        // llama_memory_out_of_memory(). Otherwise that call returns, and this is the error code -4 as for any exception.
+        llama_memory_out_of_memory();
+        LLAMA_LOG_ERROR("%s: caught exception, returning error code instead of propagating it across "
+                         "the C-ABI boundary: %s\n", __func__, err.what());
+        ret = -4;
     } catch (const std::exception & err) {
         // aidevgenengine (ffiboundary): llama_decode()/llama_process() are declared extern "C" in
         // llama.h and are the real public boundary for a non-C++ FFI caller (e.g. a Node.js/koffi
@@ -6135,6 +6144,12 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
             case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
         }
         return -1;
+    } catch (const std::bad_alloc & err) {
+        // aidevgenengine: no memory for this step, see llama_decode() above
+        llama_memory_out_of_memory();
+        LLAMA_LOG_ERROR("%s: caught exception, returning error code instead of propagating it across "
+                         "the C-ABI boundary: %s\n", __func__, err.what());
+        return -4;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: caught exception, returning error code instead of propagating it across "
                          "the C-ABI boundary: %s\n", __func__, err.what());

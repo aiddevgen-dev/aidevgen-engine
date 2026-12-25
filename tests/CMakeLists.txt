@@ -411,6 +411,18 @@ llama_build_and_test(test-aidev-numa.cpp  LABEL behavior)
 # aidevgenengine "dldprofile": --dld-profile CLI flag (common/dld-profiles.{h,cpp}, common/arg.cpp), no GGML
 # dependency, LINK llama-common (default) -- common_params_parse is already part of that library.
 llama_build_and_test(test-dld-profiles.cpp  LABEL behavior)
+# aidevgenengine: the trimmed indexer cache (AIDEV_IDXCACHE_TRIM). Without arguments only its row map, with a generated
+# qwen4exp model also the engine, run once with and once without it. Also the chat memory that grows with the chat
+# (AIDEV_KV_LAZY, src/llama-memory-lazy.h), up to the end of the process when there is no memory left.
+llama_build_and_test(test-idxcache-trim.cpp  LABEL behavior)
+set(IDXCACHE_TRIM_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-idxcache-trim")
+file(MAKE_DIRECTORY "${IDXCACHE_TRIM_MODEL_DIR}")
+llama_test(test-llama-archs  NAME test-generate-idxcache-trim-model  LABEL behavior
+    ARGS -a "^qwen4exp$" -s 1 -o "${IDXCACHE_TRIM_MODEL_DIR}")
+set_tests_properties(test-generate-idxcache-trim-model PROPERTIES FIXTURES_SETUP idxcache-trim-model)
+llama_test(test-idxcache-trim  NAME test-idxcache-trim-model  LABEL behavior
+    ARGS -m "${IDXCACHE_TRIM_MODEL_DIR}/qwen4exp-moe.gguf")
+set_tests_properties(test-idxcache-trim-model PROPERTIES FIXTURES_REQUIRED idxcache-trim-model)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately

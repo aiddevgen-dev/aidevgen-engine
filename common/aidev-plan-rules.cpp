@@ -17,6 +17,9 @@ namespace aidev_plan {
 // words each, the middle one counts), measured for every row of the table on the test PC. replies to other texts
 // run up to a quarter faster: benchmark prompts with many right guesses were the fastest
 //
+// v1.2.5: "notes x.y" = section x.y of our measurement notes of 2026-12-25 on the test PC (engine v1.2.4; the notes are
+// not in this repository)
+//
 
 // guessing ahead
 static const int    MAX_GUESSES         = 3;     // the deepest that was measured
@@ -37,9 +40,17 @@ static const int    CPU_HELP_SPARE      = 2;     // free CPUs the card's driver 
 
 // expected speed: what guessing does in one step, by the number of guesses allowed. measured: words tried and
 // words right per step, with the better guessing head (the helper file, or built in)
-static const double GUESS_TRIED[MAX_GUESSES + 1] = { 0, 0.99, 1.46, 1.76 };
+// v1.2.5: words tried on the speed test were 0.99 to 1.03, 1.63 to 1.68 and 2.11 to 2.26 (notes 4.3)
+static const double GUESS_TRIED[MAX_GUESSES + 1] = { 0, 0.99, 1.65, 2.2 };
 static const double GUESS_RIGHT[MAX_GUESSES + 1] = { 0, 0.75, 1.10, 1.32 };
 static const double GUESS_OLD_HEAD      = 0.76;  // both numbers with the model's old head (measured)
+
+// where the CPU alone computes, a guess is only tried when the guessing head is this sure of it, except with exact
+// (a project decision; notes 4.4: never slower there, up to 36% faster on 4 cores). a card gains nothing
+static const double CPU_DRAFT_P_MIN     = 0.75;
+static const double SURE_TRIED          = 1.34;  // words tried per step then, with 3 guesses allowed (measured, 4.4)
+static const double SURE_RIGHT          = 1.05;  // words right per step then (measured, 4.4). with 1 or 2 guesses
+                                                 // allowed these two only cap the numbers above (not measured)
 
 // expected speed when the CPU computes, ms for one step (a fit to the speed test of all five models)
 static const double CPU_STEP_MS         = 2.0;   // everything that does not grow with the model file
@@ -57,7 +68,10 @@ static const double CARD_NO_CACHE       = 1.06;  // a card without room for a ca
 
 // expected speed when the card computes, ms for one step (a fit to the speed test of all five models on the
 // RTX 3060, and of Durian and Mango with caches from 1000 MiB)
-static const double CARD_STEP_MS        = 16.7;  // everything that does not grow with the model file
+// v1.2.5: the fixed part and the experts of one word fitted again to Kiwi and Durian, caches of 600 to 4000 MiB
+// (notes 7, 68 rows, the step time within 5%). the other constants were kept
+static const double CARD_STEP_MS        = 4.4;   // everything that does not grow with the model file
+static const double CARD_WORD_MS_MIB    = 0.0093; // per MiB of the experts of one word (experts_per_word_mib)
 static const double CARD_EVERY_MS_MIB   = 0.004; // per MiB of the every-word part: Cherry's is 1 GiB larger than
                                                  // the others' and Cherry is the slowest of them on the card
 static const double CARD_CACHE_MS       = 1.6;   // experts through the cache, against all of them placed on the
@@ -69,10 +83,37 @@ static const double CARD_COPY_AGAIN     = 2.5;   // times the copying when a ste
                                                  // with 2 and 3 guesses at 1000 MiB)
 static const double CARD_CPU_HELP       = 1.3;   // the CPU computes a share (measured at 1000 MiB)
 static const double VULKAN_SLOWER       = 2.1;   // the same card through Vulkan against CUDA (measured, Mango)
+// v1.2.5, a second test of 2026-12-25 (balanced, 4000 MiB cache, with and without
+// guessing): Mango and Cherry measured up to 23% above the fit. one number for each on the card's step, measured
+// against shown is then 0.99 to 1.11. the processor's numbers were not fitted again
+static const double MANGO_CARD_STEP     = 0.90;
+static const double CHERRY_CARD_STEP    = 0.90;
 
 // ternary experts need more computing for one MiB than the other kinds (measured on Ternberry)
 static const double TERNARY_CPU_MS_MIB  = 0.024;
 static const double TERNARY_CARD_MS_MIB = 0.0163;
+
+// v1.2.5: a full chat. every step looks at all of it, so each 1,000 tokens in the chat add this to a step
+// (notes 3.5: the card 0.030 to 0.053, the CPU from one pair of rows at 32,000 and 64,000 tokens)
+static const double CHAT_CARD_MS_1000   = 0.04;  // where the card computes
+static const double CHAT_CPU_MS_1000    = 0.18;  // the CPU alone, CPU_ENOUGH_CORES or more (12 threads)
+static const double CHAT_FEW_MS_1000    = 0.24;  // the CPU alone, FEW_CORES or fewer (4 cores, a stand-in)
+static const int    FEW_CORES           = 4;
+// chat memory at 4 or 8 bit: 2.5% to 6.4% a step longer where a card computes or on 4 cores, nothing that could be
+// told from 12 threads (design notes 4.5). between 4 and 8 cores it is counted (estimate)
+static const double SMALL_CHAT_SLOWER   = 1.04;
+
+// v1.2.5: reading a text in, tokens per second with exact (8 experts) and with turbo_plus (2 experts): the measured
+// ranges of notes 3.6. card only = Kiwi, card + CPU = Durian, CPU = 12 threads, few = 4 cores (a stand-in)
+static const double READ_CARD_ALL[2]    = { 1372, 2134 };
+static const double READ_CARD_CACHE[2]  = { 689, 1436 };
+static const double READ_CPU[2]         = { 124, 197 };
+static const double READ_CPU_FEW[2]     = { 57, 87 };
+static const int    READ_MOST_EXPERTS   = 8;
+static const int    READ_FEWEST_EXPERTS = 2;
+// a smaller reading batch where a card computes (notes 5.1: 1149, 867 and 613 tok/s with 1024, 512, 256)
+static const double READ_BATCH_512      = 0.75;
+static const double READ_BATCH_256      = 0.53;
 
 // experts from the SSD
 static const double RAM_TIER_SLOWER     = 1.4;   // cost of the mapped file and the RAM tier themselves, without
@@ -146,6 +187,11 @@ static int pick_guesses(const setup & s, const pc_facts & pc, const model_row & 
     } else if (price > GUESS_PRICE_FEW) {
         guesses = std::min(guesses, 1);
     }
+
+    // 4. v1.2.5: what the card has room for (the placement gives guessing up when the card is short)
+    if (s.guess_cap >= 0) {
+        guesses = std::min(guesses, s.guess_cap);
+    }
     return std::max(0, guesses);
 }
 
@@ -184,12 +230,15 @@ void apply_rules(setup & s, const pc_facts & pc, const model_row & m, const prof
     s.guesses    = pick_guesses(s, pc, m, p);
     s.spec_type  = s.guesses == 0 ? "" : s.backend == "CPU" ? "draft-mtp" : "draft-mtp,ngram-mod";
     s.use_helper = s.guesses > 0 && !m.helper_file.empty();
+    // v1.2.5: the CPU alone = no card in the setup. exact keeps the reply it always gave
+    s.draft_p_min = s.guesses > 0 && s.backend == "CPU" && p.name != "exact" ? CPU_DRAFT_P_MIN : 0;
     pick_threads(s, pc, hand_threads);
 }
 
 std::string recommended_profile(const setup & placed) {
-    // on an NVIDIA card fewer experts gain only 6% (measured), so nothing is given up for it. where the CPU
-    // computes the experts, a card without room for a cache included, they are a large part of the time
+    // on an NVIDIA card exact stays: it is the lossless profile and the card is fast with it (fewer experts gain 11%
+    // to 17% there once guessing is left out, notes 3.1). where the CPU computes the experts, a card without
+    // room for a cache included, they are a large part of the time
     return placed.backend == "CUDA" && card_computes(placed) ? "exact" : "balanced";
 }
 
@@ -214,14 +263,39 @@ static double card_slower(const setup & s, const pc_facts & pc) {
     return series == 10 || series == 16 ? 2.0 : 1.3;
 }
 
-double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
+// the card's step of this model against the fit
+static double card_step_of(const model_row & m) {
+    return m.id == "mango" ? MANGO_CARD_STEP : m.id == "cherry" ? CHERRY_CARD_STEP : 1.0;
+}
+
+// cores that compute a step on the CPU with this many threads; 0 = nothing is known about the CPU
+static int cpu_cores(const pc_facts & pc, int threads) {
+    return std::min({ real_cores(pc), std::max(1, threads), CPU_ENOUGH_CORES });
+}
+
+// ms that each 1,000 tokens in the chat add to a step. it is done where the every-word part is: on the card when
+// there is one in the setup, also when the CPU computes the experts
+static double chat_ms_1000(const setup & s, const pc_facts & pc) {
+    if (s.backend != "CPU") {
+        return CHAT_CARD_MS_1000 * card_slower(s, pc);
+    }
+    // between FEW_CORES and CPU_ENOUGH_CORES a straight line (estimate)
+    const int    cores = std::max(FEW_CORES, cpu_cores(pc, s.threads));
+    const double few   = (double) (CPU_ENOUGH_CORES - cores) / (CPU_ENOUGH_CORES - FEW_CORES);
+    return CHAT_CPU_MS_1000 + (CHAT_FEW_MS_1000 - CHAT_CPU_MS_1000) * few;
+}
+
+// expected words per second with `in_chat` tokens in the chat; 0 = a short chat, which the step constants hold
+static double expected_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p,
+                             int in_chat) {
     const int    guesses = std::max(0, std::min(MAX_GUESSES, s.guesses));
     const int    chats   = std::max(1, s.chats);
     const bool   card    = card_computes(s);
     const bool   ternary = m.kind == "ternary";
     const double head    = s.use_helper || m.helper_file.empty() ? 1.0 : GUESS_OLD_HEAD;
-    const double tried   = GUESS_TRIED[guesses] * head;
-    const double right   = GUESS_RIGHT[guesses] * head;
+    const bool   sure    = s.draft_p_min > 0; // unsure guesses are not tried
+    const double tried   = (sure ? std::min(GUESS_TRIED[guesses], SURE_TRIED) : GUESS_TRIED[guesses]) * head;
+    const double right   = (sure ? std::min(GUESS_RIGHT[guesses], SURE_RIGHT) : GUESS_RIGHT[guesses]) * head;
 
     // MiB of experts: one word, and one chat's step
     const double word_mib = experts_per_word_mib(m, p);
@@ -230,7 +304,7 @@ double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m,
     // computing, and copying from RAM to the card
     double ms = 0;
     if (card) {
-        ms = CARD_STEP_MS + CARD_EVERY_MS_MIB * m.every_word_mib + CARD_GUESS_MS * tried +
+        ms = CARD_STEP_MS + CARD_EVERY_MS_MIB * m.every_word_mib + CARD_WORD_MS_MIB * word_mib + CARD_GUESS_MS * tried +
              (ternary ? TERNARY_CARD_MS_MIB * step_mib : 0);
         if (!s.experts_on_card) {
             ms += CARD_CACHE_MS;
@@ -243,9 +317,9 @@ double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m,
         if (s.cpu_share > 0) {
             ms *= CARD_CPU_HELP;
         }
-        ms *= card_slower(s, pc);
+        ms *= card_slower(s, pc) * card_step_of(m);
     } else {
-        const int cores = std::min({ real_cores(pc), std::max(1, s.threads), CPU_ENOUGH_CORES });
+        const int cores = cpu_cores(pc, s.threads);
         if (cores <= 0) {
             return 0; // nothing is known about the CPU that does the work
         }
@@ -263,11 +337,59 @@ double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m,
     if (s.ram_tier) {
         ms *= RAM_TIER_SLOWER;
     }
+    // the chat: every step looks at all of it, and a smaller chat memory takes a little longer to read
+    ms += chat_ms_1000(s, pc) * in_chat / 1000.0;
+    if (s.chat_bits < 16 && (s.backend != "CPU" || cpu_cores(pc, s.threads) < CPU_ENOUGH_CORES)) {
+        ms *= SMALL_CHAT_SLOWER;
+    }
     ms += step_mib * s.from_ssd * drive_ms_per_mib(pc);
 
     // the chats answer in the same steps, each with its own words
     ms *= 1 + (chats - 1) * (card ? CHAT_SHARE_CARD : CHAT_SHARE_CPU);
     return chats * (1 + right) * 1000.0 / ms;
+}
+
+double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
+    return expected_tok_s(s, pc, m, p, 0);
+}
+
+double estimate_tok_s_full_chat(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
+    return expected_tok_s(s, pc, m, p, s.context);
+}
+
+// between the two measured profiles: the time of one token grows evenly with the experts (estimate)
+static double read_between(const double (&range)[2], int experts) {
+    const double most   = 1000.0 / range[0]; // ms a token
+    const double fewest = 1000.0 / range[1];
+    const int    n      = std::max(READ_FEWEST_EXPERTS, std::min(READ_MOST_EXPERTS, experts));
+    return 1000.0 / (fewest + (most - fewest) * (n - READ_FEWEST_EXPERTS) / (READ_MOST_EXPERTS - READ_FEWEST_EXPERTS));
+}
+
+double estimate_read_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
+    (void) m; // reading was measured by place, not by model
+    if (s.from_ssd > 0) {
+        return 0; // never measured with experts read from the drive
+    }
+    double speed = 0;
+    if (card_computes(s)) {
+        speed = read_between(s.experts_on_card ? READ_CARD_ALL : READ_CARD_CACHE, p.experts) / card_slower(s, pc);
+        speed *= s.read_batch <= 256 ? READ_BATCH_256 : s.read_batch <= 512 ? READ_BATCH_512 : 1.0;
+    } else {
+        // a text is read with the threads for prompts, where the setup has its own
+        const int cores = cpu_cores(pc, s.threads_batch > 0 ? s.threads_batch : s.threads);
+        if (cores <= 0) {
+            return 0;
+        }
+        const double few    = read_between(READ_CPU_FEW, p.experts);
+        const double enough = read_between(READ_CPU, p.experts);
+        speed = cores >= CPU_ENOUGH_CORES ? enough :
+                cores >= FEW_CORES ? few + (enough - few) * (cores - FEW_CORES) / (CPU_ENOUGH_CORES - FEW_CORES) :
+                few * cores / FEW_CORES;
+        if (s.backend != "CPU") {
+            speed /= CARD_NO_CACHE; // the card only holds the every-word part, as for the replies
+        }
+    }
+    return s.ram_tier ? speed / RAM_TIER_SLOWER : speed;
 }
 
 //
@@ -294,6 +416,11 @@ static bool faster(const setup & a, const setup & b) {
         return a.experts_in_memory > b.experts_in_memory;
     }
     return quality_kl(a) < quality_kl(b);
+}
+
+// the card was so short that the placement gave guessing up for the cache
+static bool gave_up_guessing(const setup & s) {
+    return std::find(s.gave_up.begin(), s.gave_up.end(), "no_guesses") != s.gave_up.end();
 }
 
 // index of the setup to recommend; v is not empty
@@ -366,17 +493,28 @@ static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_
         }
         limit += SAME_QUALITY_KL + 1e-9;
     }
+    // v1.2.5: a setup that had to give up guessing does not win by its quality. it gives way to a model that is good
+    // enough and either faster, or about as fast with its guesses kept. so a card that is short stays with Mango, the
+    // pick of v1.2.4, although the placement now finds Cherry a cache there
+    const auto gives_way = [&](int i) {
+        return gave_up_guessing(v[i]) && std::any_of(best.begin(), best.end(), [&](int k) {
+            return quality_kl(v[k]) <= limit &&
+                   (v[k].est_tok_s > v[i].est_tok_s ||
+                    (!gave_up_guessing(v[k]) && v[k].est_tok_s >= v[i].est_tok_s * (1 - SAME_SPEED)));
+        });
+    };
+
     // of the models that are good enough, the best quality among those that are as fast as the fastest: an
     // estimate that is 5% higher does not decide between two models
     double top = 0;
     for (int i : best) {
-        if (quality_kl(v[i]) <= limit) {
+        if (quality_kl(v[i]) <= limit && !gives_way(i)) {
             top = std::max(top, v[i].est_tok_s);
         }
     }
     int pick = -1;
     for (int i : best) {
-        if (quality_kl(v[i]) > limit || v[i].est_tok_s < top * (1 - SAME_SPEED)) {
+        if (quality_kl(v[i]) > limit || gives_way(i) || v[i].est_tok_s < top * (1 - SAME_SPEED)) {
             continue;
         }
         if (pick < 0 || quality_kl(v[i]) < quality_kl(v[pick]) ||
@@ -401,8 +539,10 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
     const bool place_fixed = fixed.where != place::any;
     const std::vector<place> places = place_fixed ? std::vector<place>{ fixed.where } : possible_places(pc);
     const int chats = std::max(1, std::min(MAX_WORDS_PER_STEP, fixed.chats));
-    // the chat length only takes memory in the plan: what it does to the speed of a word was not measured
-    const int context = fixed.context > 0 ? std::max(MIN_CONTEXT, std::min(MAX_CONTEXT, fixed.context)) : DEFAULT_CONTEXT;
+    // the chat length takes memory in the plan; only the speed of a full chat depends on it. v1.2.5: with --context
+    // auto every setup is first placed at the usual length, then at its own longest chat
+    const int context = fixed.context_auto || fixed.context <= 0 ?
+                        DEFAULT_CONTEXT : std::max(MIN_CONTEXT, std::min(MAX_CONTEXT, fixed.context));
 
     std::vector<setup> changed;
     for (const auto & m : models()) {
@@ -412,14 +552,26 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
         for (place w : places) {
             // who computes decides the profile, and that is known once the parts are placed. asked only once: on a
             // card where the cache just fits, a second answer could switch back
-            const profile_row * p = fixed_profile != nullptr ? fixed_profile : find_profile("exact");
-            setup s = place_parts(pc, m, *p, w, chats, context);
-            if (fixed_profile == nullptr && recommended_profile(s) != p->name) {
-                p = find_profile(recommended_profile(s));
-                s = place_parts(pc, m, *p, w, chats, context);
+            const profile_row * p = nullptr;
+            const auto at_length = [&](int length) {
+                p = fixed_profile != nullptr ? fixed_profile : find_profile("exact");
+                setup s = place_parts(pc, m, *p, w, chats, length, fixed.chat_bits);
+                if (fixed_profile == nullptr && recommended_profile(s) != p->name) {
+                    p = find_profile(recommended_profile(s));
+                    s = place_parts(pc, m, *p, w, chats, length, fixed.chat_bits);
+                }
+                return s;
+            };
+            setup s = at_length(context);
+            const int longest = longest_chat(pc, m, *p, s); // 0 = not even the usual length
+            if (fixed.context_auto && longest > 0 && longest != s.context) {
+                s = at_length(longest);
             }
+            s.longest_chat = longest;
             apply_rules(s, pc, m, *p, fixed.threads);
-            s.est_tok_s = estimate_tok_s(s, pc, m, *p);
+            s.est_tok_s           = estimate_tok_s(s, pc, m, *p);
+            s.est_tok_s_full_chat = estimate_tok_s_full_chat(s, pc, m, *p);
+            s.est_read_tok_s      = estimate_read_tok_s(s, pc, m, *p);
             (s.changed_where && !place_fixed ? changed : r.setups).push_back(s);
         }
     }
@@ -436,6 +588,7 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
     if (r.setups.empty()) {
         return r;
     }
+    apply_measured(r, pc); // this PC's own speeds, before they order the list
 
     std::stable_sort(r.setups.begin(), r.setups.end(), [](const setup & a, const setup & b) {
         return a.ans != b.ans ? a.ans < b.ans : a.est_tok_s > b.est_tok_s;

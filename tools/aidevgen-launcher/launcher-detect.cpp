@@ -1,11 +1,33 @@
 // aidevgen launcher v1.2.4: the facts of the PC, pure part (text parsing and decisions; the OS calls are in
-// launcher-main.cpp)
+// launcher-main.cpp). v1.2.5 adds, at the end of the file, the two facts that only Windows can give and the calls
+// that read them
 
 #include "launcher-detect.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#    include <dxgi.h> // types only, also of the next three: every library is loaded at run time
+#    include <pdh.h>
+#    include <pdhmsg.h>
+#    include <psapi.h>
+#endif
 
 // card check messages. plain words; the launcher shows them as they are
 static const char * MSG_NO_ANSWER =
@@ -624,4 +646,272 @@ std::vector<uint64_t> read_test_offsets(uint64_t file_size, uint64_t piece, int 
         out.push_back((i * step % n) * (pieces / n) * piece);
     }
     return out;
+}
+
+//
+// v1.2.5: card memory that other programs hold, and how much memory the system can still promise
+//
+
+// "0x" and 1 to 8 hex digits at `at`, which moves past them
+static bool hex_word(const std::string & s, size_t & at, uint32_t & out) {
+    if (s.compare(at, 2, "0x") != 0) {
+        return false;
+    }
+    at += 2;
+    size_t digits = 0;
+    out           = 0;
+    for (; at < s.size() && std::isxdigit((unsigned char) s[at]) && digits < 9; ++at, ++digits) {
+        const int c = std::tolower((unsigned char) s[at]);
+        out         = out * 16 + (uint32_t) (c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    return digits >= 1 && digits <= 8;
+}
+
+bool parse_card_counter_instance(const std::string & instance, uint64_t & luid, int & part) {
+    size_t     at   = 0;
+    const auto skip = [&](const char * text) {
+        const size_t n = std::strlen(text);
+        if (instance.compare(at, n, text) != 0) {
+            return false;
+        }
+        at += n;
+        return true;
+    };
+    uint32_t high = 0;
+    uint32_t low  = 0;
+    if (!skip("luid_") || !hex_word(instance, at, high) || !skip("_") || !hex_word(instance, at, low) || !skip("_phys_")) {
+        return false;
+    }
+    int    number = 0;
+    size_t digits = 0;
+    for (; at < instance.size() && std::isdigit((unsigned char) instance[at]) && digits < 4; ++at, ++digits) {
+        number = number * 10 + (instance[at] - '0');
+    }
+    if (digits == 0 || at != instance.size()) {
+        return false;
+    }
+    luid = ((uint64_t) high << 32) | low;
+    part = number;
+    return true;
+}
+
+static bool same_card_size(uint64_t card_bytes, uint64_t other_bytes) {
+    const uint64_t off = card_bytes > other_bytes ? card_bytes - other_bytes : other_bytes - card_bytes;
+    return off <= card_bytes / CARD_SIZE_MATCH_PART;
+}
+
+// the counter row of one card, only when the match is certain: one card of this name and size among those of its
+// backend, one adapter of Windows like it, one row for that adapter. nullptr otherwise: the rows carry no name,
+// the engine's list carries no number, and two equal cards cannot be told apart
+static const card_counter_row * counter_row_of(const aidev_plan::card_fact &              card,
+                                               const std::vector<aidev_plan::card_fact> & cards,
+                                               const card_memory_reading &                reading) {
+    const std::string name    = card_name_key(card.description);
+    int               in_list = 0;
+    for (const auto & other : cards) {
+        in_list += other.backend == card.backend && card_name_key(other.description) == name &&
+                   same_card_size(card.mem_total, other.mem_total);
+    }
+    const windows_adapter * adapter  = nullptr;
+    int                     adapters = 0;
+    for (const auto & a : reading.adapters) {
+        if (card_name_key(a.description) == name && same_card_size(card.mem_total, a.dedicated_bytes)) {
+            adapter = &a;
+            ++adapters;
+        }
+    }
+    if (card.mem_total == 0 || in_list != 1 || adapters != 1) {
+        return nullptr;
+    }
+    const card_counter_row * row  = nullptr;
+    int                      rows = 0; // more than one: a card in several parts, or an answer we do not understand
+    for (const auto & r : reading.rows) {
+        uint64_t luid = 0;
+        int      part = 0;
+        if (parse_card_counter_instance(r.instance, luid, part) && luid == adapter->luid) {
+            row = &r;
+            ++rows;
+        }
+    }
+    return rows == 1 ? row : nullptr;
+}
+
+std::vector<std::string> apply_system_memory(aidev_plan::pc_facts & facts, const system_memory & m) {
+    if (m.commit_limit > 0 && m.commit_used <= m.commit_limit) {
+        facts.commit_limit = m.commit_limit;
+        facts.commit_used  = m.commit_used;
+    }
+    std::vector<std::string> log;
+    if (!facts.windows) {
+        return log; // elsewhere the card check's number counts other programs already
+    }
+    for (auto & c : facts.cards) {
+        const card_counter_row * row   = counter_row_of(c, facts.cards, m.cards);
+        const bool               sense = row != nullptr && row->bytes >= 0;
+        if (sense) {
+            // a card with as much in use as it has, or more, is full: 1 MiB free, never 0, which means "not known"
+            const uint64_t used = (uint64_t) row->bytes;
+            const uint64_t left = used < c.mem_total ? c.mem_total - used : 0;
+            const uint64_t real = std::max(left, aidev_plan::MiB);
+            // never more than the card check said: the driver keeps some back that no program is counted for
+            c.mem_free = c.mem_free > 0 ? std::min(c.mem_free, real) : real;
+        }
+        log.push_back("card memory of " + c.dev_name + ": " +
+                      (sense ? std::to_string((uint64_t) row->bytes / aidev_plan::MiB) + " MiB in use by all programs" :
+                               std::string("use by all programs not known")) +
+                      ", free " + std::to_string(c.mem_free / aidev_plan::MiB) + " MiB (read in " +
+                      std::to_string(m.card_read_ms) + " ms)");
+    }
+    return log;
+}
+
+bool read_in_time(const std::function<card_memory_reading()> & read, int limit_ms, card_memory_reading & out) {
+    struct waiting {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    done = false;
+        card_memory_reading     reading;
+    };
+    const auto w = std::make_shared<waiting>(); // the thread may live longer than this call
+    try {
+        std::thread([w, read]() {
+            card_memory_reading r = read();
+            std::lock_guard<std::mutex> lk(w->mutex);
+            w->reading = std::move(r);
+            w->done    = true;
+            w->cv.notify_all();
+        }).detach();
+    } catch (const std::system_error &) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lk(w->mutex);
+    if (!w->cv.wait_for(lk, std::chrono::milliseconds(limit_ms), [&w]() { return w->done; })) {
+        return false;
+    }
+    out = w->reading;
+    return true;
+}
+
+#ifdef _WIN32
+// a function of a Windows library, loaded at run time as nvidia_card_present() does it: the launcher links no
+// library for these reads, and imports only what it imported before
+static void * system_function(HMODULE lib, const char * name) {
+    return lib == nullptr ? nullptr : reinterpret_cast<void *>(GetProcAddress(lib, name));
+}
+
+static std::string utf8_of(const wchar_t * text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr); // with the ending zero
+    if (n <= 1) {
+        return "";
+    }
+    std::string s((size_t) n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, &s[0], n, nullptr, nullptr);
+    s.resize((size_t) n - 1);
+    return s;
+}
+
+// the graphics cards as Windows lists them, each with the number the counter knows it by
+static std::vector<windows_adapter> list_windows_adapters() {
+    std::vector<windows_adapter> out;
+    const HMODULE   lib     = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto      create  = reinterpret_cast<decltype(&CreateDXGIFactory1)>(system_function(lib, "CreateDXGIFactory1"));
+    IDXGIFactory1 * factory = nullptr;
+    if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)))) {
+        return out;
+    }
+    IDXGIAdapter1 * adapter = nullptr;
+    for (UINT i = 0; i < 64 && factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+            windows_adapter a;
+            a.luid            = ((uint64_t) (uint32_t) desc.AdapterLuid.HighPart << 32) | (uint32_t) desc.AdapterLuid.LowPart;
+            a.description     = utf8_of(desc.Description);
+            a.dedicated_bytes = desc.DedicatedVideoMemory;
+            out.push_back(a);
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return out;
+}
+
+// the counter "GPU Adapter Memory \ Dedicated Usage": a row for each card, what all programs hold there. asked by
+// its English name, so it is found on Windows in any language. no other program is started for it
+static std::vector<card_counter_row> read_card_counter() {
+    std::vector<card_counter_row> out;
+    const HMODULE lib         = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto    open_query  = reinterpret_cast<decltype(&PdhOpenQueryW)>(system_function(lib, "PdhOpenQueryW"));
+    const auto    add_counter = reinterpret_cast<decltype(&PdhAddEnglishCounterW)>(system_function(lib, "PdhAddEnglishCounterW"));
+    const auto    collect     = reinterpret_cast<decltype(&PdhCollectQueryData)>(system_function(lib, "PdhCollectQueryData"));
+    const auto    values      = reinterpret_cast<decltype(&PdhGetFormattedCounterArrayW)>(system_function(lib, "PdhGetFormattedCounterArrayW"));
+    const auto    close_query = reinterpret_cast<decltype(&PdhCloseQuery)>(system_function(lib, "PdhCloseQuery"));
+    if (open_query == nullptr || add_counter == nullptr || collect == nullptr || values == nullptr || close_query == nullptr) {
+        return out;
+    }
+    PDH_HQUERY query = nullptr;
+    if (open_query(nullptr, 0, &query) != ERROR_SUCCESS) {
+        return out;
+    }
+    PDH_HCOUNTER counter = nullptr;
+    if (add_counter(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &counter) == ERROR_SUCCESS &&
+        collect(query) == ERROR_SUCCESS) {
+        DWORD bytes = 0;
+        DWORD count = 0;
+        if (values(counter, PDH_FMT_LARGE, &bytes, &count, nullptr) == (PDH_STATUS) PDH_MORE_DATA && bytes > 0) {
+            // the names lie in the same block, behind the items
+            std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items(bytes / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) + 1);
+            if (values(counter, PDH_FMT_LARGE, &bytes, &count, items.data()) == ERROR_SUCCESS) {
+                for (DWORD i = 0; i < count; ++i) {
+                    const DWORD state = items[i].FmtValue.CStatus;
+                    if (state != PDH_CSTATUS_VALID_DATA && state != PDH_CSTATUS_NEW_DATA) {
+                        continue;
+                    }
+                    card_counter_row row;
+                    row.instance = utf8_of(items[i].szName);
+                    row.bytes    = items[i].FmtValue.largeValue;
+                    out.push_back(row);
+                }
+            }
+        }
+    }
+    close_query(query);
+    return out; // the libraries stay loaded: a counter provider can leave work behind
+}
+
+// what the system can promise to all programs together (RAM + page file), and what it has promised
+static void read_commit(uint64_t & limit, uint64_t & used) {
+    typedef BOOL (WINAPI * performance_fn)(PPERFORMANCE_INFORMATION, DWORD);
+    const auto read = reinterpret_cast<performance_fn>(
+        system_function(GetModuleHandleW(L"kernel32.dll"), "K32GetPerformanceInfo"));
+    PERFORMANCE_INFORMATION info = {};
+    info.cb = sizeof(info);
+    if (read != nullptr && read(&info, sizeof(info))) {
+        limit = (uint64_t) info.CommitLimit * info.PageSize;
+        used  = (uint64_t) info.CommitTotal * info.PageSize;
+    }
+}
+#endif
+
+system_memory read_system_memory(bool cards) {
+    system_memory m;
+#ifdef _WIN32
+    read_commit(m.commit_limit, m.commit_used);
+    if (cards) {
+        // the counter service of a PC can be slow or stuck: asked on its own thread, given up after the limit
+        const auto from = std::chrono::steady_clock::now();
+        read_in_time([]() {
+            card_memory_reading r;
+            r.adapters = list_windows_adapters();
+            if (!r.adapters.empty()) {
+                r.rows = read_card_counter();
+            }
+            return r;
+        }, CARD_MEMORY_LIMIT_MS, m.cards);
+        m.card_read_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - from).count();
+    }
+#else
+    (void) cards;
+#endif
+    return m;
 }

@@ -6,9 +6,10 @@ is expected to work but was not measured. **The Linux build has no speed measure
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
 **Which version do I have?** Run `llama-server.exe --version` (Linux: `./llama-server --version`) in the aidevgen folder.
-This guide describes the **current release, v1.2.4**. Anywhere it says "needs v1.2.4", that behavior
-does **not** exist on v1.2.3prod or older; where it says "as of v1.2.2" or "requires v1.2.2", it does
-not exist on a build older than v1.2.2. If `--version` doesn't print `aidevgen: 1.2.4` or newer,
+This guide describes the **current release, v1.2.5**. What it marks "v1.2.5" does **not** exist on v1.2.4
+or older. Anywhere it says "needs v1.2.4", that behavior does not exist on v1.2.3prod or older; where it
+says "as of v1.2.2" or "requires v1.2.2", it does not exist on a build older than v1.2.2. If `--version`
+doesn't print `aidevgen: 1.2.5` or newer,
 download the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.
 On **v1.2.3** (without "prod"), the Kiwi and Durian models could download the small drafter file
 instead of the model; v1.2.3prod and newer fix that.
@@ -66,7 +67,8 @@ Q (quit).
 A model does not have to fit in memory completely. It stays on the drive, and each word needs only a
 small part of it. Memory size decides how fast it runs, not whether it runs. `aidevgen --dothemath`
 (v1.2.4) shows every choice for your PC, with how fast each is expected to be (an estimate); add
-`--details` to see why. The launcher gives one of four answers for a setup: **full speed**, **slower** (part is read from the
+`--details` to see why. From v1.2.5 it also shows the longest chat of each choice, and a speed your PC
+measured itself with `--benchmark` replaces the estimate. The launcher gives one of four answers for a setup: **full speed**, **slower** (part is read from the
 drive), **very slow**, or **cannot run**. The only thing that stops a start is no room on the drive for
 the download. No speed is promised for PCs with little memory.
 
@@ -88,6 +90,7 @@ If something goes wrong:
 |---|---|---|
 | Not enough room on the drive | The drive where the model is saved has no room for the download. This is the only thing that stops a start | Free space on that drive, or pick a smaller model |
 | The AI engine ran out of free memory while it was starting | Often other programs were using the memory | Close other programs (especially games and other AI apps), or restart your computer, then open aidevgen again |
+| The AI engine ran out of memory in the middle of a chat (v1.2.5) | A long chat on the processor grew past the free memory | Close other programs, or start with a shorter `--context` |
 | No internet connection / the download failed | The first-run model download was interrupted | Check your connection and relaunch aidevgen — it resumes the download instead of starting over |
 | Another program is using the ports or the model | Something else has port 8080-8089 or the model file open | Close other AI programs and relaunch |
 
@@ -107,8 +110,9 @@ You can choose four things (leave any out and aidevgen picks it):
   1. Model:        --model NAME     mango, cherry, kiwi, durian, ternberry
   2. Where:        --where PLACE    cpu, gpu, hybrid
   3. Profile:      --profile NAME   exact, exact_fast, high, balanced, fast, faster, turbo, turbo_plus
-  4. Chat length:  --context SIZE   8k, 16k, 32k, 64k, 128k
+  4. Chat length:  --context SIZE   8k, 16k, 32k, 64k, 128k ... 1m, auto
   Chats:           --chats N
+  Chat memory:     --chat-bits N    4, 8, 16
 
 Examples:
   aidevgen --model kiwi
@@ -143,7 +147,7 @@ If the card cannot hold what `--where gpu` needs, aidevgen does not stop: it run
 | Profile | What it means |
 |---|---|
 | `exact` | Identical output. It does not get the new processor speed-up |
-| `exact_fast` | `exact`'s settings with the CPU speed-up: same replies in every test so far, not guaranteed |
+| `exact_fast` | exact's settings with the speed-ups and the small chat memory: replies can differ in wording. `--chat-bits 16` brings them closer to `exact` |
 | `high`, `balanced` | Small quality cost (how much differs per model, see the model's card) |
 | `fast`, `faster`, `turbo` | No passed quality check |
 | `turbo_plus` | No passed quality check, expect some degraded replies |
@@ -151,11 +155,29 @@ If the card cannot hold what `--where gpu` needs, aidevgen does not stop: it run
 The processor speed-up is on with every profile except `exact`. If you leave the profile out, aidevgen
 uses `exact` where an NVIDIA card does the work, and `balanced` otherwise.
 
+From v1.2.5, where only the processor works, the launcher also does not try a guessed word that the engine
+is not sure enough of, with every profile except `exact`. This can change the wording too, so
+`--chat-bits 16` alone does not give the replies of `exact` there. For those, use `exact`.
+
+**Chat memory (v1.2.5).** The chat memory is what the model keeps of the chat so far. `--chat-bits` says how
+precisely it is kept:
+
+| `--chat-bits` | What it means |
+|---|---|
+| `4` | The smallest, so longer chats fit in the same memory. The default with every profile except `exact` |
+| `8` | In between |
+| `16` | The largest, as in v1.2.4. The default with `exact`, and on cards that are not NVIDIA |
+
+A value you type wins. With 4 or 8 bit, replies can differ in wording from 16 bit; no quality loss was measured
+in our tests (chats up to 131k tokens). 4 and 8 bit were not tested on cards that are not NVIDIA.
+`aidevgen --help chat-bits` explains it.
+
 **How much of a chat it remembers.** `--context SIZE` is the length of one chat. Left out, it is 8k
 (8,192 tokens). A token is a piece of a word, and k means 1024 tokens. A plain number of tokens works
-too; the range is 2k to 1m.
+too; the range is 2k to 1m. From v1.2.5 `--context auto` takes the longest chat that fits this PC at full speed
+for the chosen setup.
 
-| Option | About how many words of one chat | Memory for one chat (estimate) |
+| Option | About how many words of one chat | Memory for one chat at 16 bit (estimate) |
 |---|---|---|
 | `--context 8k` | 6,100 (the usual size) | 0.2 GB |
 | `--context 16k` | 12,000 | 0.5 GB |
@@ -163,27 +185,67 @@ too; the range is 2k to 1m.
 | `--context 64k` | 49,000 | 1.9 GB |
 | `--context 128k` | 98,000 | 3.8 GB |
 
+With 4 or 8 bit chat memory (v1.2.5) a chat takes less than this; `aidevgen --dothemath --details` shows the
+numbers for your choice (estimates). The sizes go on to `256k`, `512k` and `1m` (about 790,000 words, the
+limit of the model itself).
+
 A longer chat takes memory where the model runs: on the graphics card, or in the PC's memory when the
 processor does the work. aidevgen keeps the length you asked for; if that needs a smaller setup, it says
 what that costs. With `--chats N` every chat gets this size. When a chat is nearly full, aidevgen says
 so in its window, and again when it is full: start a new chat, or start aidevgen with a larger
 `--context`.
 
+From v1.2.5 on Windows, where the processor does the work, the chat memory is taken as the chat grows and
+not all at the start. If the PC runs out of memory while a chat grows, the engine stops with one plain
+line. Where aidevgen expects that the chat may not fit, it switches this off, so that such a start fails at
+once. On Linux this stays off in this release (the system would end the program without that line);
+`AIDEV_KV_LAZY=1` switches it on.
+
 Two things to know about long chats. A long text is read far more slowly on the processor than on a
 graphics card: a text that fills a 64k chat takes minutes there before the reply starts. And the chat
 itself is never read from the drive, so a chat length that alone needs more memory than the PC has may
-not start; aidevgen says so before it tries.
+not start; aidevgen says so before it tries (from v1.2.5 also as "may not start" in the `--dothemath` table).
+
+**The longest chat (v1.2.5).** `--dothemath` has a column with the longest chat of each choice: the longest of
+8k, 16k and so on up to 1m at which that choice still runs at the same place and with the same answer (full
+speed stays full speed), counted to the end of a reply. `--context auto` starts with it. It does not mean that
+a full chat is as fast as an empty one: a full chat replies more slowly, and `--dothemath` shows that speed
+(an estimate) next to the length. Above 131k tokens nothing was measured by us.
+
+**Small graphics cards (v1.2.5).** When the card cannot hold everything, aidevgen gives things up in a fixed
+order, only as far as needed, and says which:
+
+1. a smaller cache of experts on the card, while it still holds the guessed words;
+2. no words guessed ahead;
+3. reading a long text in smaller pieces, so reading takes longer;
+4. a smaller cache still;
+5. less of the model on the card (the processor and RAM take more);
+6. it says that this chat length does not fit, and, where 4 bit chat memory would make it fit, says that too.
+
+It never lowers the chat-memory precision by itself. Small cards were tried only as stand-ins on one 12 GB
+card, not on real small cards.
 
 **Other options.**
 
 - `--chats N` runs several chats at once.
 - `--dothemath` shows every choice for this PC, with its speed; type a number to start one, or T and a
-  number to measure it first. These speeds are estimates, not measurements. `--dothemath --details`
+  number to measure it first. These speeds are estimates, not measurements, except where it says that your
+  PC measured one (v1.2.5). From v1.2.5 it also shows the longest chat of each choice, the speed with a full
+  chat, the reading speed and what a small card gave up. `--dothemath --details`
   adds the technical reason, the memory numbers and the full command under every choice.
 - `aidevgen --help model` explains one option. The pages are `model`, `where`, `profile`, `context`,
-  `chats`, `threads`, `benchmark`, `dothemath` and `json`.
+  `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`.
 - The older options `--exact`, `--force <plan>` and `--redetect` still work. `--threads N` and
-  `--benchmark` work as before.
+  `--benchmark` work as before. From v1.2.5 what `--benchmark` measures is also saved on your PC, and
+  `--dothemath` uses it: that choice shows the measured speed, and the other estimates are corrected with it.
+
+### What was tested (v1.2.5)
+
+v1.2.5 was tested on one PC (Ryzen 5900X, 64 GB RAM, RTX 3060 12 GB). Small-card and 4-core results are
+stand-ins from that PC. Chats above 131k tokens were started and answered; quality was not measured there.
+Replies of every profile except `exact` can differ in wording from v1.2.4; no quality loss was measured.
+Not tested: any other graphics card, two cards, 4 or 8 bit chat memory on cards that are not NVIDIA (they keep
+16 bit), Mac, a real 4-core PC, a real PC with little RAM. No gain is claimed for `exact`.
 
 ### What was tested (v1.2.4)
 
@@ -226,9 +288,10 @@ measured before v1.2.3 and without `exact_fast`
 [AIDEV_* defaults for qwen4exp models](#aidev_-defaults-for-qwen4exp-models-v122) below for why.
 Setting any of them yourself still works and still overrides the default.
 
-**The two commands below need aidevgen engine v1.2.4 or newer.** They use `--dld-profile exact_fast`:
-the `exact` profile plus the new processor speed-up. It gave the same replies as `exact` in every test
-that was run; that is not a guarantee. On v1.2.3 or older, write `exact` instead.
+**The two commands below need aidevgen engine v1.2.4 or newer.** They use `--dld-profile exact_fast`.
+From v1.2.5 `exact_fast` is exact's settings with the speed-ups and the small chat memory: replies can differ
+in wording. For replies closer to `exact`, add `-ctk f16 -ctv f16` to the command. On v1.2.3 or older,
+write `exact` instead.
 
 Windows — save as `run-cpu.bat` in the aidevgen folder and double-click it:
 
@@ -268,7 +331,9 @@ at load time. When it reads `qwen4exp` — the architecture every model aidevgen
 (Mango, Cherry, Kiwi, Durian, Ternberry) — it turns the `AIDEV_*` speed flags described under
 [Settings that matter](#settings-that-matter) below on by itself, with no `set`/`export` line
 needed. From v1.2.4 that is 14 flags with `--dld-profile exact` or with no `--dld-profile`, and 20
-with any other profile (the six extra ones are the processor speed-up). If you set any of them yourself first (`0` or `1`), your value always wins over the
+with any other profile (the six extra ones are the processor speed-up). From v1.2.5 there are two more for every
+profile and one more for every profile except `exact` (the three switches for long chats below): 16 and 23 on
+Windows. If you set any of them yourself first (`0` or `1`), your value always wins over the
 automatic default — this feature only changes what happens when a flag is left unset. Loading any
 other GGUF (a different architecture), or loading a `qwen4exp` file on an aidevgen build older than
 v1.2.2, behaves exactly as before: nothing is set automatically, and each flag needs its own
@@ -284,6 +349,33 @@ Six of these flags are new in v1.2.4 and speed up processor-only use. They are o
 `--dld-profile` except `exact`. If you suspect one of them, turn it off with `set AIDEV_HEAD_TOP=0`
 (Windows) or `export AIDEV_HEAD_TOP=0` (Linux). `AIDEV_HEAD_SCREEN=0` turns off only the 1-bit copy of
 the output layer and frees about 83 MB of RAM.
+
+#### Chat memory and long chats with `llama-server` (v1.2.5)
+
+With a `--dld-profile` other than `exact`, the engine keeps the chat memory at 4 bit by itself, on the
+processor and on NVIDIA cards. So the processor commands above, with `exact_fast`, use 4 bit. To choose it
+yourself, add:
+
+| Chat memory | Options |
+|---|---|
+| 4 bit | `-ctk q4_0 -ctv q4_0` |
+| 8 bit | `-ctk q8_0 -ctv q8_0` |
+| 16 bit (as in v1.2.4) | `-ctk f16 -ctv f16` |
+
+What you type wins, also `f16`. It stays 16 bit by itself with `--dld-profile exact`, with no `--dld-profile`,
+with `-fa off` and on cards that are not NVIDIA.
+
+Three engine switches are new. `AIDEV_KV_LAZY` (chat memory in RAM is taken as the chat grows) and
+`AIDEV_IDXCACHE_TRIM` (a smaller index, same replies) are on by themselves for the Qwen4 models aidevgen
+ships (`AIDEV_KV_LAZY` on Windows only; on Linux set it to `1`). `AIDEV_CKPT_KEEP_FIRST` (keeps the saved
+state after the system prompt) is on with every `--dld-profile` except `exact`. Set one to `0` to turn it
+off.
+
+If you keep saved chats (`--slot-save-path`): a chat file saved by v1.2.4 with `--dld-profile exact`, or with a
+`-ctk` / `-ctv` you still type, is loaded and goes on as it did in v1.2.4. One saved with another profile was
+kept at 16 bit, and v1.2.5 keeps 4 bit there: the server refuses it with one line that names the options it
+needs (`-ctk f16 -ctv f16`), keeps running, and reads the text again. A chat file is also refused, as before,
+with another number of guessed words (`--spec-draft-n-max`) than it was saved with.
 
 Use the same two commands for any other CPU variant — just change the `-hf` repo name:
 
@@ -397,8 +489,9 @@ separately measured. If you see a GPU speed or quality problem, try `set AIDEV_S
   to swap in an updated speculative-decoding drafter head. `--mtp-override` changes the drafter
   only: speculative decoding's own verification step checks every drafted token against the model.
   `--dld-profile`'s 9 recipes are **not all the same kind of
-  change**: `exact` is lossless everywhere; `exact_fast` (v1.2.4) is `exact` plus the processor
-  speed-up, with the same replies in every test so far, which is not a guarantee;
+  change**: `exact` is lossless everywhere; `exact_fast` (v1.2.4) is exact's settings with the speed-ups
+  and, from v1.2.5, the small chat memory: replies can differ in wording (`-ctk f16 -ctv f16` brings them
+  closer to `exact`);
   `high`/`balanced` carry a real, measured (KL-checked)
   quality cost that differs per model — check the specific model's card, don't assume one model's
   number applies to another; `fast`/`faster`/`turbo`/`turbo_plus` are research-only (real speed, no
@@ -531,7 +624,7 @@ CPU-core-bound the way CPU inference is).
 
 ### For testers
 
-To benchmark your machine's performance, run `aidevgen --benchmark`. Results are written to `aidevgen-benchmark.txt` next to `aidevgen-log.txt`. Send that file with any performance report.
+To benchmark your machine's performance, run `aidevgen --benchmark`. Results are written to `aidevgen-benchmark.txt` next to `aidevgen-log.txt`. Send that file with any performance report. From v1.2.5 the result is also saved on your PC, and `--dothemath` uses it.
 
 **Thread count:** use `--threads N` to override the default thread count (the launcher picks physical core count automatically).
 
@@ -615,6 +708,12 @@ PC:      {"ram_gb":64,"cores":12,"drive":"ssd","cards":[{"name":"NVIDIA GeForce 
           "free_gb":10.9,"backend":"CUDA","usable":true}]}
 drive:   ssd | hdd | removable | unknown
 ```
+
+From v1.2.5 each SETUP has more fields at its end: `chat_bits` (4, 8 or 16), `longest_chat` (tokens; 0 = not
+counted), `speed_estimate_full_chat` and `reading_speed_estimate` (tokens a second; 0.0 = no estimate),
+`gave_up` (a list of short words for what a small card gave up), `may_not_start` and `low_page_file` (true or
+false), and `speed_source` (`estimate`, `measured` or `corrected`; with `measured`, `speed_estimate` is the
+speed this PC measured). `ready` ends with `chat_bits`.
 
 - `aidevgen --dothemath --json` prints exactly one line, `{"event":"choices","pc":PC,"setups":[...]}`,
   and stops with exit code 0. Each entry of `setups` is a SETUP with two more fields: `"n"` (its number,

@@ -3517,6 +3517,16 @@ private:
         return true;
     }
 
+    // AIDEV_CKPT_KEEP_FIRST=1: a full checkpoint list drops its second oldest entry, not the oldest
+    // (unset or 0 = as before; env var read once and cached)
+    static bool ckpt_keep_first() {
+        static const bool on = [] {
+            const char * v = getenv("AIDEV_CKPT_KEEP_FIRST");
+            return v != nullptr && *v != '\0' && strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -3552,12 +3562,18 @@ private:
 
             while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
                 // make room for the new checkpoint, if needed
-                const auto & cur = *slot.prompt.checkpoints.front();
+                // keep-first: the oldest checkpoint is the state after the system prompt, the only one a chat that
+                // was cut short and sent again can start from, so the second oldest goes
+                auto victim = slot.prompt.checkpoints.begin();
+                if (ckpt_keep_first() && slot.prompt.checkpoints.size() >= 2) {
+                    ++victim;
+                }
+                const auto & cur = **victim;
 
                 SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+                slot.prompt.checkpoints.erase(victim);
             }
         } else {
             // aidevgenengine piece O4 (resume): cost-aware pool instead of min-step thinning + FIFO, adapted
@@ -3769,7 +3785,12 @@ private:
             }
             checkpoints.push_back(std::move(ckpt));
             if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                checkpoints.pop_front();
+                // keep-first needs room for two: with --ctx-checkpoints 1 the newest one stays, as without the switch
+                if (ckpt_keep_first() && checkpoints.size() >= 3) {
+                    checkpoints.erase(std::next(checkpoints.begin()));
+                } else {
+                    checkpoints.pop_front();
+                }
             }
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
@@ -5213,9 +5234,7 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
-                    GGML_ABORT("failed to remove sequence %d\n", slot.id);
-                }
+                common_context_dft_seq_rm(ctx_dft, slot.id, ckpt.pos_max + 1, -1);
             }
 
             if (!draft.empty()) {

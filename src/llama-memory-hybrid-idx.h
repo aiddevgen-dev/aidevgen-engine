@@ -43,7 +43,9 @@ public:
     const layer_filter_cb & filter_idx,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                            /* largest ubatch, 0 keeps the raw indexer keys of all cells, see AIDEV_IDXCACHE_TRIM */
+                 uint32_t   n_ubatch = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -118,6 +120,12 @@ public:
         return res;
     }
 
+    // Whether the idx cache has a pooled key per pool and only the latest raw keys, see AIDEV_IDXCACHE_TRIM.
+    bool idx_trimmed() const { return !idx_rings.empty(); }
+
+    // Trimmed idx cache only: the raw keys of these cells are about to be written.
+    bool idx_append(const llama_kv_cache::slot_info & sinfo);
+
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
@@ -131,6 +139,21 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // trimmed idx cache only: the raw keys that are still there, per stream
+    // stream s holds sequence s alone, and cell j is its token j, so the pool of a cell is known without the layout
+    std::vector<llama_kv_ring> idx_rings;
+
+    // false if an edit or a batch would leave a pool without its raw keys, then nothing may be changed
+    bool idx_can_rm    (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+    bool idx_can_append(const std::vector<llama_ubatch> & ubatches, const llama_kv_cache::slot_info_vec_t & sinfos) const;
+
+    // the cells of the stream are the tokens of its sequence in order
+    bool idx_in_order(uint32_t strm) const;
+
+    // the raw keys of the incomplete last pool, for a partial state: the sequence goes on from there later
+    void idx_tail_write(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void idx_tail_read (llama_io_read_i  & io, llama_seq_id seq_id);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

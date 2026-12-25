@@ -35,10 +35,13 @@ struct llama_memory_params {
 // with no_alloc, dummy buffers are attached instead of allocating the tensor data, so the memory use can still be measured
 struct llama_memory_bufs {
     explicit llama_memory_bufs(bool no_alloc) : no_alloc(no_alloc) {}
+    ~llama_memory_bufs();
 
     // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
     // returns the buffer, for logging
-    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+    // lazy_ok: with AIDEV_KV_LAZY=1 a large CPU buffer is only an address range at first, so it uses memory only
+    // where it was written; the caller must then clear it with llama_memory_lazy_clear()
+    ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name, bool lazy_ok = false);
 
     // the memory used by the tensors: the buffer sizes, or the simulated sizes if no_alloc is set
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
@@ -55,8 +58,19 @@ struct llama_memory_bufs {
 
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
+    // the zero-page regions behind some of the buffers (start, size), freed after the buffers
+    std::vector<std::pair<void *, size_t>> lazy;
+
     const bool no_alloc;
 };
+
+// if buf sits on a zero-page region: give its pages back, it reads as zeros again; returns false for any other buffer
+bool llama_memory_lazy_clear(ggml_backend_buffer_t buf);
+
+// To call when a request for memory was refused in the middle of a step (std::bad_alloc). While chat memory grows with
+// the chat (AIDEV_KV_LAZY on Windows), the process ends here with the line and the exit code of llama-memory-lazy.h.
+// Otherwise this returns.
+void llama_memory_out_of_memory();
 
 enum llama_memory_status {
     LLAMA_MEMORY_STATUS_SUCCESS = 0,

@@ -2,7 +2,11 @@
 
 #include "llama-ext.h"
 #include "llama-io.h"
+#include "llama-memory-lazy.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -86,7 +90,101 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
     return buf;
 }
 
-ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
+namespace {
+
+// AIDEV_KV_LAZY=1 turns the lazy regions of llama-memory-lazy.h on (unset or 0 = as before; read once and cached)
+bool lazy_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("AIDEV_KV_LAZY");
+        return v != nullptr && *v != '\0' && strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+const size_t lazy_min_size = 64u * 1024 * 1024; // smaller buffers gain nothing
+
+std::mutex lazy_mutex; // for adding and removing regions
+
+} // namespace
+
+llama_memory_bufs::~llama_memory_bufs() {
+    // the buffers first, they point into the regions
+    bufs.clear();
+    for (auto & [p, size] : lazy) {
+        {
+            std::lock_guard<std::mutex> lock(lazy_mutex);
+            lazy_unregister(p);
+        }
+        lazy_free(p, size);
+    }
+}
+
+bool llama_memory_lazy_clear(ggml_backend_buffer_t buf) {
+    void * base = ggml_backend_buffer_get_base(buf);
+    const size_t size = base != nullptr ? lazy_find(base) : 0;
+    if (size == 0) {
+        return false;
+    }
+    if (!lazy_zero(base, size)) {
+        // should not happen: clear it the usual way
+        return false;
+    }
+    return true;
+}
+
+void llama_memory_out_of_memory() {
+    lazy_other_out_of_memory();
+}
+
+ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name, bool lazy_ok) {
+    if (lazy_ok && !no_alloc && lazy_enabled() && buft == ggml_backend_cpu_buffer_type()) {
+        // same layout rule as a file-backed buffer: every tensor starts on a page
+        size_t size = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr) {
+                size += GGML_PAD(ggml_nbytes(t), lazy_page);
+            }
+        }
+        void * addr = size >= lazy_min_size ? lazy_alloc(size) : nullptr;
+        if (addr != nullptr) {
+            std::lock_guard<std::mutex> lock(lazy_mutex);
+            if (!lazy_register(addr, size)) {
+                lazy_free(addr, size);
+                addr = nullptr;
+            }
+        }
+        if (addr != nullptr) {
+            ggml_backend_buffer_ptr buf(ggml_backend_cpu_buffer_from_ptr(addr, size));
+            if (!buf) {
+                {
+                    std::lock_guard<std::mutex> lock(lazy_mutex);
+                    lazy_unregister(addr);
+                }
+                lazy_free(addr, size);
+                throw std::runtime_error(std::string("failed to allocate buffer for ") + name);
+            }
+            size_t offs = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->view_src == nullptr) {
+                    ggml_backend_tensor_alloc(buf.get(), t, (char *) addr + offs);
+                    offs += GGML_PAD(ggml_nbytes(t), lazy_page);
+                }
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->view_src != nullptr) {
+                    ggml_backend_view_init(t);
+                }
+            }
+            lazy.emplace_back(addr, size);
+
+            // no clear: a page reads as zeros until it is written
+            bufs.emplace_back(std::move(ctx), std::move(buf));
+
+            return bufs.back().second.get();
+        }
+        // too small, or the system refused: the normal buffer below
+    }
+
     ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
 
     // initialize the buffer to avoid NaNs in the padding

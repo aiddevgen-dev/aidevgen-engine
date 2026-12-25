@@ -11,6 +11,7 @@
 #include "launcher-core.h"
 #include "launcher-json.h"
 #include "launcher-memory.h"
+#include "launcher-options.h"
 #include "launcher-ui.h"
 
 #include <algorithm>
@@ -911,6 +912,81 @@ static void test_exit_codes() {
     CHECK(exit_of_engine(1, { download }, true, true) == launcher_exit::other);
 }
 
+// v1.2.5: the engine ends by itself when the PC has no RAM left for a chat that grew (exit code 12 and one line on
+// stderr). a person is told in one sentence what to type next, an app gets the error it knows ("other", exit code 1)
+static void test_chat_memory_stop() {
+    CHECK(CHAT_MEMORY_STOP_CODE == 12);
+    CHECK(std::string(CHAT_MEMORY_STOP_LINE) == "aidev: out of memory: the chat memory could not grow");
+    CHECK(is_chat_memory_stop_line("aidev: out of memory: the chat memory could not grow"));
+    CHECK(is_chat_memory_stop_line("0.12.000.000 E aidev: out of memory: the chat memory could not grow\r"));
+    CHECK(!is_chat_memory_stop_line("ggml: out of memory"));
+    CHECK(!is_chat_memory_stop_line(""));
+
+    aidev_plan::setup s;
+    s.model     = "kiwi";
+    s.profile   = "balanced";
+    s.context   = 65536;
+    s.chat_bits = 16;
+    const std::string start = "The PC ran out of memory in the middle of the chat, so the AI engine stopped; ";
+    const std::string both  = start + "open aidevgen again with --context 32k for a shorter chat, or with --chat-bits 4 "
+                                      "for a smaller chat memory.";
+    CHECK(chat_memory_stop_text(12, true, s, false) == both);
+    CHECK(chat_memory_stop_text(12, false, s, false) == both); // the line got lost: the code says it
+    CHECK(chat_memory_stop_text(1, true, s, false) == both);   // the line says it
+    CHECK(chat_memory_stop_text(0xC0000005ll, true, s, false) == both);
+    // any other end of the engine is not this one
+    CHECK(chat_memory_stop_text(0, false, s, false).empty());
+    CHECK(chat_memory_stop_text(0, true, s, false).empty()); // it ended as asked
+    CHECK(chat_memory_stop_text(1, false, s, false).empty());
+    CHECK(chat_memory_stop_text(3, false, s, false).empty());
+    CHECK(chat_memory_stop_text(139, false, s, false).empty());
+
+    s.chat_bits = 8;
+    CHECK(chat_memory_stop_text(12, true, s, false) == both);
+    s.chat_bits = 4; // nothing smaller to offer
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "open aidevgen again with --context 32k for a shorter chat.");
+
+    // half the chat, never below the shortest, in whole "k"
+    const std::pair<int, const char *> halves[] = { { 1048576, "512k" }, { 8192, "4k" }, { 10000, "4k" }, { 4096, "2k" }, { 3000, "2k" } };
+    for (const auto & h : halves) {
+        s.context = h.first;
+        CHECK(contains(chat_memory_stop_text(12, true, s, false), std::string("--context ") + h.second + " "));
+    }
+    s.context = 2048; // the shortest chat there is
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "close other programs, then open aidevgen again.");
+    s.chat_bits = 16;
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "open aidevgen again with --chat-bits 4 for a smaller chat memory.");
+
+    // a --force start takes neither option
+    s.context = 8192;
+    CHECK(chat_memory_stop_text(12, true, s, true) == start + "close other programs, then open aidevgen again.");
+
+    // a card that is not NVIDIA: 4 bit is not used there, so it is not suggested
+    s.where   = aidev_plan::place::hybrid;
+    s.backend = "Vulkan";
+    s.context = 65536;
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "open aidevgen again with --context 32k for a shorter chat.");
+    s.context = 2048;
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "close other programs, then open aidevgen again.");
+    s.backend = "CUDA"; // an NVIDIA card: it is
+    CHECK(chat_memory_stop_text(12, true, s, false) == start + "open aidevgen again with --chat-bits 4 for a smaller chat memory.");
+
+    // what it says to type is taken
+    const cli_request r = parse_cli({ "--context", "32k", "--chat-bits", "4" });
+    CHECK(!r.bad && r.choice.context == 32768 && r.choice.chat_bits == 4);
+
+    for (const std::string & text : { both, start + "close other programs, then open aidevgen again." }) {
+        CHECK(!contains(text, "\n") && !contains(text, ":\\"));
+        for (unsigned char c : text) {
+            CHECK(c >= 0x20 && c <= 0x7E);
+        }
+    }
+    // for an app: the error it knows, then the last line with exit code 1
+    CHECK(json_error(error_code_name(launcher_exit::other), both) ==
+          "{\"event\":\"error\",\"code\":\"other\",\"message\":\"" + both + "\"}");
+    CHECK(json_stopped((int) launcher_exit::other) == "{\"event\":\"stopped\",\"exit_code\":1}");
+}
+
 static void test_app_messages() {
     CHECK(port_taken_message(8090) == "Port 8090 is in use by another program, so aidevgen did not start. "
                                       "Close that program or give another number with --port.");
@@ -981,6 +1057,11 @@ static std::string json_kiwi(const aidev_plan::setup & s) {
            "\"answer\":\"full_speed\",\"speed_estimate\":31.3,\"downloaded\":true,\"command\":\"" + setup_command(s) + "\"";
 }
 
+// v1.2.5: what follows at the end of SETUP, for a setup the plan said nothing new about
+static const std::string JSON_ADDED =
+    ",\"chat_bits\":16,\"longest_chat\":0,\"speed_estimate_full_chat\":0.0,\"reading_speed_estimate\":0.0,\"gave_up\":[],"
+    "\"may_not_start\":false,\"low_page_file\":false,\"speed_source\":\"estimate\"";
+
 static void test_json_pc_and_setup() {
     aidev_plan::pc_facts pc = json_test_pc();
     CHECK(json_pc(pc) == JSON_PC);
@@ -1005,7 +1086,7 @@ static void test_json_pc_and_setup() {
     }
 
     aidev_plan::setup s = json_test_setup();
-    CHECK(json_setup(s) == "{" + json_kiwi(s) + "}");
+    CHECK(json_setup(s) == "{" + json_kiwi(s) + JSON_ADDED + "}");
     const std::pair<aidev_plan::answer, const char *> answers[] = {
         { aidev_plan::answer::full_speed, "full_speed" }, { aidev_plan::answer::slower, "slower" },
         { aidev_plan::answer::very_slow, "very_slow" }, { aidev_plan::answer::cannot_run, "cannot_run" },
@@ -1040,16 +1121,16 @@ static void test_json_events() {
         events.push_back(event);
         return event == expected;
     };
-    CHECK(same(json_plan(pc, s), "{\"event\":\"plan\",\"pc\":" + JSON_PC + ",\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_plan(pc, s), "{\"event\":\"plan\",\"pc\":" + JSON_PC + ",\"setup\":{" + kiwi + JSON_ADDED + "}}"));
     CHECK(same(json_download("kiwi", 21155090688), "{\"event\":\"download\",\"model\":\"kiwi\",\"bytes_left\":21155090688}"));
     CHECK(same(json_starting("kiwi", 8080), "{\"event\":\"starting\",\"model\":\"kiwi\",\"port\":8080}"));
-    CHECK(same(json_retry(s), "{\"event\":\"retry\",\"reason\":\"did_not_start\",\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_retry(s), "{\"event\":\"retry\",\"reason\":\"did_not_start\",\"setup\":{" + kiwi + JSON_ADDED + "}}"));
     CHECK(same(json_ready(s, 8080), "{\"event\":\"ready\",\"url\":\"http://127.0.0.1:8080\",\"api\":\"http://127.0.0.1:8080/v1\",\"model\":\"kiwi\","
-                                    "\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1}"));
+                                    "\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"chat_bits\":16}"));
     CHECK(same(json_speed(31.2), "{\"event\":\"speed\",\"tokens_per_second\":31.2}"));
     CHECK(same(json_chat_nearly_full(7100, 8192), "{\"event\":\"warning\",\"code\":\"chat_nearly_full\",\"used\":7100,\"limit\":8192}"));
     CHECK(same(json_error("chat_full", "This chat is full."), "{\"event\":\"error\",\"code\":\"chat_full\",\"message\":\"This chat is full.\"}"));
-    CHECK(same(json_benchmark(35.21, json_setup(s)), "{\"event\":\"benchmark\",\"tokens_per_second\":35.2,\"setup\":{" + kiwi + "}}"));
+    CHECK(same(json_benchmark(35.21, json_setup(s)), "{\"event\":\"benchmark\",\"tokens_per_second\":35.2,\"setup\":{" + kiwi + JSON_ADDED + "}}"));
     CHECK(same(json_stopped(0), "{\"event\":\"stopped\",\"exit_code\":0}"));
     CHECK(same(json_stopped(6), "{\"event\":\"stopped\",\"exit_code\":6}"));
 
@@ -1058,12 +1139,12 @@ static void test_json_events() {
     CHECK(same(json_choices(pc, plan, {}), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[]}"));
     plan.setups      = { s, s };
     plan.recommended = 1;
-    CHECK(same(json_choices(pc, plan, { 0, 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":false},{" +
-                                                 kiwi + ",\"n\":2,\"recommended\":true}]}"));
+    CHECK(same(json_choices(pc, plan, { 0, 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":false" + JSON_ADDED + "},{" +
+                                                 kiwi + ",\"n\":2,\"recommended\":true" + JSON_ADDED + "}]}"));
     // the table puts the recommended setup first and leaves a row out: the numbers follow the table, not the plan
-    CHECK(same(json_choices(pc, plan, { 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true}]}"));
-    CHECK(same(json_choices(pc, plan, { 1, 0, 7, -1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true},{" +
-                                                        kiwi + ",\"n\":2,\"recommended\":false}]}"));
+    CHECK(same(json_choices(pc, plan, { 1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true" + JSON_ADDED + "}]}"));
+    CHECK(same(json_choices(pc, plan, { 1, 0, 7, -1 }), "{\"event\":\"choices\",\"pc\":" + JSON_PC + ",\"setups\":[{" + kiwi + ",\"n\":1,\"recommended\":true" + JSON_ADDED + "},{" +
+                                                        kiwi + ",\"n\":2,\"recommended\":false" + JSON_ADDED + "}]}"));
 
     // a sentence of several lines is one line for an app
     CHECK(same(json_error("cannot_run", "Mango cannot run:\n   no room  on the drive.\n"),
@@ -1074,6 +1155,28 @@ static void test_json_events() {
         CHECK(std::all_of(e.begin(), e.end(), [](unsigned char c) { return c >= 0x20 && c < 0x7F; }));
         CHECK(e.front() == '{' && e.back() == '}');
     }
+}
+
+// v1.2.5: a low page file (setup::low_page_file) is one line on the screen and nothing else for an app, which reads
+// the setup's field. no event and no code is new: "chat_nearly_full" stays the only warning there is
+static void test_low_page_file() {
+    aidev_plan::setup s = json_test_setup();
+    CHECK(low_page_file_text(s).empty());
+    s.low_page_file = true;
+    CHECK(low_page_file_text(s) == "Warning: Windows may refuse the memory this needs, because its page file is small.");
+
+    const aidev_plan::pc_facts pc = json_test_pc();
+    aidev_plan::plan_result    plan;
+    plan.setups      = { s };
+    plan.recommended = 0;
+    const std::string events[] = {
+        json_plan(pc, s), json_download("kiwi", 1), json_starting("kiwi", 8080), json_retry(s), json_ready(s, 8080),
+        json_speed(1), json_benchmark(1, json_setup(s)), json_choices(pc, plan, { 0 }), json_stopped(0),
+    };
+    for (const auto & e : events) {
+        CHECK(!contains(e, "\"warning\""));
+    }
+    CHECK(contains(json_chat_nearly_full(1, 2), "{\"event\":\"warning\",\"code\":\"chat_nearly_full\","));
 }
 
 static void test_download_progress() {
@@ -2184,6 +2287,8 @@ int main() {
     test_chat_tokens_in_line();
     test_chat_fill_watch();
     test_exit_codes();
+    test_chat_memory_stop();
+    test_low_page_file();
     test_app_messages();
     test_json_values();
     test_json_pc_and_setup();

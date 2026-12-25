@@ -76,6 +76,58 @@ std::vector<hw_info::gpu> usable_gpus(const std::vector<hw_info::gpu> & gpus,
 aidev_plan::pc_facts make_pc_facts(const hw_info & hw, const card_probe & probe, uint64_t ram_free,
                                    double drive_read_mib_s, uint64_t drive_free, bool windows);
 
+// v1.2.5: what only Windows itself knows about memory. on Windows the free number of the card check leaves out what
+// other programs hold (it said 11.2 GB free while another program held 6 GB); the counter "GPU Adapter Memory \
+// Dedicated Usage" counts every program. on other systems nothing is read and nothing changes
+
+// reading the card memory is given up after this long, and the numbers of the card check stay. measured on the
+// test PC: the read took 243 ms (2026-12-25). the limit itself is an estimate: far more than that, short enough
+// that a stuck counter service does not look like a hang
+constexpr int CARD_MEMORY_LIMIT_MS = 2000;
+
+// a card of the engine's list and an adapter of Windows count as the same size when they differ by at most this
+// part of the card (1/8). measured on the test PC: the engine said 12287 MiB, Windows 12115 MiB. the part is an
+// estimate: two cards of one name that are sold in two sizes differ by a third or more
+constexpr uint64_t CARD_SIZE_MATCH_PART = 8;
+
+// a graphics card as Windows lists it (DXGI)
+struct windows_adapter {
+    uint64_t    luid = 0;            // the number the counter names it by
+    std::string description;         // "NVIDIA GeForce RTX 3060"
+    uint64_t    dedicated_bytes = 0; // its own memory
+};
+// one row of the counter: what all programs together hold on one card
+struct card_counter_row {
+    std::string instance;  // "luid_0x00000000_0x0000CF8C_phys_0"
+    int64_t     bytes = 0;
+};
+struct card_memory_reading {
+    std::vector<windows_adapter>  adapters;
+    std::vector<card_counter_row> rows;
+};
+struct system_memory {
+    uint64_t            commit_limit = 0; // bytes the system can promise to all programs; 0 = not read
+    uint64_t            commit_used  = 0; // bytes it has promised
+    card_memory_reading cards;            // empty: not read
+    int                 card_read_ms = 0; // how long reading the cards took, for the log
+};
+
+// the card (luid) and the part of it that the name of a counter row stands for; false for any other text
+bool parse_card_counter_instance(const std::string & instance, uint64_t & luid, int & part);
+
+// puts it into the facts: commit_limit / commit_used, and in every card that can be matched with certainty
+// mem_free = the smaller of the card check's number and (card total - what all programs hold), 1 MiB for a card
+// that is full. a card that cannot be matched, or with an answer that makes no sense, keeps its number. returns
+// the lines for the log
+std::vector<std::string> apply_system_memory(aidev_plan::pc_facts & facts, const system_memory & m);
+
+// runs `read` on its own thread and waits at most limit_ms. false: no answer in time, `out` is untouched and
+// the thread is left to end by itself
+bool read_in_time(const std::function<card_memory_reading()> & read, int limit_ms, card_memory_reading & out);
+
+// the system calls (empty on systems other than Windows). cards: also read the card memory
+system_memory read_system_memory(bool cards);
+
 // MemTotal / MemAvailable from /proc/meminfo text, in bytes; false when the field is not there
 bool meminfo_bytes(const std::string & meminfo, const std::string & field, uint64_t & bytes);
 

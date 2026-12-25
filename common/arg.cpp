@@ -2646,6 +2646,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
+            params.cache_type_given = true;
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -2659,6 +2660,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_v = kv_cache_type_from_str(value);
+            params.cache_type_given = true;
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -3010,7 +3012,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "it); without this option it is off. An AIDEV_* switch you set wins.\n"
         "Sets --moe-experts-per-layer, the qwen4exp.expert_weights_norm_topk override, and the\n"
         "AIDEV_DLD_SKIP_LAYERS / AIDEV_DLD_HEAD_SHORTLIST env vars for the named recipe; a later\n"
-        "--moe-experts-per-layer or --override-kv on the same command line overrides this profile's own setting",
+        "--moe-experts-per-layer or --override-kv on the same command line overrides this profile's own setting\n"
+        "Also sets the chat memory (-ctk, -ctv): 16 bit for exact, 4 bit for all others. It stays as it is if\n"
+        "-ctk or -ctv is given (before or after this option), with -fa off, and on a card that is not NVIDIA",
         [](common_params & params, const std::string & value) {
             std::string warning_or_error;
             if (!aidev_dld_apply_profile(value, params, warning_or_error)) {

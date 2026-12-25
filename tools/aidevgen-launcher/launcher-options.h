@@ -14,13 +14,15 @@
 #include <utility>
 #include <vector>
 
+struct launch_plan; // launcher-core.h: a --force start
+
 struct option_row {
     std::string name;    // "--model", "--profile", ...
     std::string value;   // "" = no value; else the value's name for the help ("NAME", "N", "<plan>")
     std::string group;   // "Model" | "Where" | "Profile" | "Context" | "More" | "Apps" | "Help" | "Older"
     std::string help;    // one plain line
 };
-// in the order of the help: --model, --where, --profile, --context, then More (--chats, --threads,
+// in the order of the help: --model, --where, --profile, --context, then More (--chats, --chat-bits, --threads,
 // --benchmark, --dothemath, --details), Apps (--json, --no-browser, --port), Help (--help), Older (--exact,
 // --force, --redetect)
 const std::vector<option_row> & launcher_options();
@@ -38,7 +40,7 @@ struct cli_request {
     bool exact     = false;      // the old --exact: same as --profile exact
     std::string force;           // the old --force value; "" = not given
     std::string threads;         // --threads value as typed; "" = not given
-    aidev_plan::user_choice choice; // --model, --where, --profile, --context, --chats (and --exact, --threads)
+    aidev_plan::user_choice choice; // --model, --where, --profile, --context, --chats, --chat-bits (and --exact, --threads)
     bool        bad = false;     // stop: print `message`, wait for Enter, exit code 2
     std::string message;         // for bad: names the closest real option when one is close; never echoes
                                  // the typed text (it can be a dragged-in file path)
@@ -73,5 +75,27 @@ std::vector<std::pair<std::string, std::string>> env_to_set(std::vector<std::pai
 bool card_test_may_be_off(const std::string & backend, const std::vector<std::string> & devices,
                           const std::vector<std::string> & unusable_cuda);
 // the aidevgen command that starts exactly this setup, e.g. "aidevgen --model durian --where hybrid --profile
-// balanced"; with "--context 64k" when the chat length is not the default, and "--chats N" above one chat
+// balanced"; with "--context 64k" when the chat length is not the default, "--chat-bits N" when the user typed it
+// (v1.2.5), and "--chats N" above one chat
 std::string setup_command(const aidev_plan::setup & s);
+
+// v1.2.5: the one line said at a start where a typed --chat-bits does something else than elsewhere: with a profile
+// that keeps 16 bit by itself (exact), and on a graphics card that is not used through CUDA. "" = nothing to say
+std::string chat_bits_note_text(const aidev_plan::setup & s);
+
+// v1.2.5: the engine ends by itself when the PC has no memory left for a chat that grew: its exit code and its line
+// on stderr (the engine's side of this is in the same release)
+constexpr long long    CHAT_MEMORY_STOP_CODE = 12;
+constexpr const char * CHAT_MEMORY_STOP_LINE = "aidev: out of memory: the chat memory could not grow";
+bool is_chat_memory_stop_line(const std::string & line);
+// what a person is told after that stop, one sentence that says what to type next; "" = the engine ended for another
+// reason. s = the setup that ran; forced = a --force start, which takes no other options
+std::string chat_memory_stop_text(long long exit_code, bool line_seen, const aidev_plan::setup & s, bool forced);
+
+// v1.2.5: the precision of the chat memory of a --force start. nothing is passed for it: the engine takes that of
+// its profile, and keeps 16 bit on a card that is not NVIDIA
+int force_chat_bits(const launch_plan & plan);
+
+// v1.2.5: Windows may refuse the memory a start needs (setup::low_page_file): the line a person reads. "" = nothing
+// to say. an app gets no event for it, the setup has the field
+std::string low_page_file_text(const aidev_plan::setup & s);

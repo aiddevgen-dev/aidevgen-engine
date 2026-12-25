@@ -1,4 +1,5 @@
-// aidevgen launcher v1.2.4: the one options list and setup -> llama-server options.
+// aidevgen launcher v1.2.4: the one options list and setup -> llama-server options. v1.2.5 adds --chat-bits,
+// --context auto and the start options of long chats with little memory.
 
 #include "launcher-options.h"
 
@@ -124,16 +125,36 @@ static std::string take_where(parse_state & st, const std::string & value) {
 }
 
 static std::string take_context(parse_state & st, const std::string & value) {
-    int tokens = 0;
-    if (!aidev_plan::parse_context(value, tokens)) {
+    // v1.2.5: "auto" = every setup gets its own longest chat. only this spelling is new, every other word is
+    // refused as before
+    const bool automatic = value == "auto";
+    int        tokens    = 0;
+    if (!automatic && !aidev_plan::parse_context(value, tokens)) {
         return "--context needs a size like 8k, 16k, 32k or 64k (from 2k to 1m).";
     }
-    int & context = st.req.choice.context;
-    if (context > 0 && context != tokens) {
-        return "Choose one chat length: --context " + aidev_plan::context_text(context) + " or --context " +
-               aidev_plan::context_text(tokens) + ", not both.";
+    int &  context = st.req.choice.context;
+    bool & longest = st.req.choice.context_auto;
+    if ((context > 0 || longest) && (context != tokens || longest != automatic)) {
+        return "Choose one chat length: --context " + (longest ? std::string("auto") : aidev_plan::context_text(context)) +
+               " or --context " + (automatic ? std::string("auto") : aidev_plan::context_text(tokens)) + ", not both.";
     }
     context = tokens;
+    longest = automatic;
+    return "";
+}
+
+// v1.2.5: precision of the chat memory
+static std::string take_chat_bits(parse_state & st, const std::string & value) {
+    int bits = 0;
+    if (!whole_number(value, 4, 16, bits) || !aidev_plan::valid_chat_bits(bits)) {
+        return "--chat-bits needs 4, 8 or 16.";
+    }
+    int & chosen = st.req.choice.chat_bits;
+    if (chosen > 0 && chosen != bits) {
+        return "Choose one precision of the chat memory: --chat-bits " + std::to_string(chosen) + " or --chat-bits " +
+               std::to_string(bits) + ", not both.";
+    }
+    chosen = bits;
     return "";
 }
 
@@ -207,6 +228,9 @@ static const std::vector<option_entry> & entries() {
         v.push_back({ { "--profile", "NAME", "Profile", "quality against speed" }, take_profile });
         v.push_back({ { "--context", "SIZE", "Context", "how much of one chat the AI keeps in mind" }, take_context });
         v.push_back({ { "--chats", "N", "More", "N chats at the same time" }, take_chats });
+        // v1.2.5. it stays after --chats: a mistyped name that is as close to both still leads to --chats
+        v.push_back({ { "--chat-bits", "N", "More", "4, 8 or 16 bits for the chat memory; fewer bits take less memory" },
+                      take_chat_bits });
         v.push_back({ { "--threads", "N", "More", "use N processor threads" }, take_threads });
         v.push_back(switch_option("--benchmark", "More", "measure the real speed, write a report, then stop",
                                   &cli_request::benchmark));
@@ -344,9 +368,14 @@ static std::string not_an_option_message(const std::string & typed) {
 static std::string check_together(const parse_state & st) {
     const cli_request & r = st.req;
     if (!r.force.empty() && (!r.choice.model.empty() || r.choice.where != place::any || st.profile_given ||
-                             r.choice.context > 0 || r.choice.chats > 0 || r.dothemath)) {
+                             r.choice.context > 0 || r.choice.context_auto || r.choice.chats > 0 || r.dothemath)) {
         return "--force starts one fixed setup, so it can't be used together with a model, a place, --profile, a chat length, "
                "--chats or --dothemath. Leave --force out to choose them yourself.";
+    }
+    // v1.2.5: its own sentence, the one above stays as it was
+    if (!r.force.empty() && r.choice.chat_bits > 0) {
+        return "--force starts one fixed setup, so it can't be used together with --chat-bits. Leave --force out to "
+               "choose it yourself.";
     }
     if (r.exact && st.profile_given && st.profile_opt != "exact") {
         return "--exact means --profile exact, so it can't be used together with another profile.";
@@ -435,6 +464,10 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
     add({ "-nr" });
     // -c is the room for all chats together: each one gets the chat length of the setup
     add({ "-c", std::to_string(s.context * chats), "-np", std::to_string(chats) });
+    // v1.2.5: the kind of the chat memory is always named, also 16 bit: the engine would else take the profile's
+    // own, which can be another than the plan counted with
+    const std::string chat_type = s.chat_bits == 4 ? "q4_0" : s.chat_bits == 8 ? "q8_0" : "f16";
+    add({ "-ctk", chat_type, "-ctv", chat_type });
     add({ "--jinja" });
     add({ "-t", std::to_string(s.threads) });
 #ifdef _WIN32
@@ -446,13 +479,19 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
     if (!s.cpu_mask_batch.empty()) {
         add({ "-Cb", s.cpu_mask_batch });
     }
-    if (s.model_mapped) {
-        // RAM is short here: one saved state per chat in place of the engine's 32
-        add({ "--ctx-checkpoints", "1" });
+    // RAM is short here: few saved states per chat in place of the engine's 32. the plan says how many (v1.2.5:
+    // the engine keeps the oldest one, which takes 2); a mapped model without a number keeps the one of v1.2.4
+    const int saved_states = s.saved_states > 0 ? s.saved_states : s.model_mapped ? 1 : 0;
+    if (saved_states > 0) {
+        add({ "--ctx-checkpoints", std::to_string(saved_states) });
     }
 
     if (s.every_word_on_card) {
-        add({ "-fa", "on", "-ub", "1024" });
+        // a card with little room reads in smaller pieces
+        add({ "-fa", "on", "-ub", std::to_string(s.read_batch) });
+    } else if (s.chat_bits < 16) {
+        // 4 and 8 bit chat memory were measured with this in every place (design notes 4.1)
+        add({ "-fa", "on" });
     }
     if (s.guess_experts_on_card && s.backend == "CUDA" && !s.devices.empty()) {
         // the first -ot that matches wins, so this stays before -cmoe
@@ -471,7 +510,7 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
         if (!s.every_word_on_card) {
             add({ "--spec-draft-n-min", "0" });
         }
-        add({ "--spec-draft-n-max", std::to_string(s.guesses), "--spec-draft-p-min", "0" });
+        add({ "--spec-draft-n-max", std::to_string(s.guesses), "--spec-draft-p-min", share_text(s.draft_p_min) });
         if (s.every_word_on_card) {
             add({ "--spec-draft-n-ubatch", "32" });
         } else {
@@ -507,6 +546,11 @@ std::vector<std::pair<std::string, std::string>> setup_env(const aidev_plan::set
         env.emplace_back("AIDEV_RAM_TIER", "auto");
         env.emplace_back("AIDEV_EXPERT_PREFETCH", "1");
     }
+    // v1.2.5: the chat may not fit the RAM. all of its memory is then taken at the start, so it fails there and not
+    // in the middle of a chat
+    if (!s.grow_chat_memory) {
+        env.emplace_back("AIDEV_KV_LAZY", "0");
+    }
     // the engine stops at start when the PC has a card older than its build covers, also with "-dev none". a
     // setup that does not use CUDA needs no such test. a CUDA setup keeps it. this could not be tried on a real
     // card of that kind
@@ -541,8 +585,78 @@ std::string setup_command(const aidev_plan::setup & s) {
     if (s.context != aidev_plan::DEFAULT_CONTEXT) {
         cmd += " --context " + aidev_plan::context_text(s.context);
     }
+    if (s.chat_bits_typed) {
+        cmd += " --chat-bits " + std::to_string(s.chat_bits); // the profile's own is not named
+    }
     if (s.chats > 1) {
         cmd += " --chats " + std::to_string(s.chats);
     }
     return cmd;
+}
+
+//
+// v1.2.5: what else belongs to a start
+//
+
+// a card used through Vulkan (not NVIDIA): 4 and 8 bit chat memory were not run there
+static bool card_not_nvidia(const aidev_plan::setup & s) {
+    return s.where != place::cpu && s.backend == "Vulkan";
+}
+
+std::string chat_bits_note_text(const aidev_plan::setup & s) {
+    if (!s.chat_bits_typed) {
+        return "";
+    }
+    const std::string typed = "--chat-bits " + std::to_string(s.chat_bits);
+    // the engine keeps 16 bit on such a card unless the person typed another value
+    if (card_not_nvidia(s)) {
+        const std::string keeps = "This graphics card keeps the chat memory at 16 bit by itself";
+        return keeps + (s.chat_bits == 16 ? ", so " + typed + " changes nothing." : ": " + typed + " was not tested on it.");
+    }
+    const aidev_plan::profile_row * p = aidev_plan::find_profile(s.profile);
+    if (p == nullptr || p->chat_bits != 16) {
+        return "";
+    }
+    const std::string keeps = p->name + " keeps the chat memory at 16 bit by itself";
+    return keeps + (s.chat_bits == 16 ? ", so " + typed + " changes nothing." : ": with " + typed +
+                                                                                " its replies can be worded differently.");
+}
+
+bool is_chat_memory_stop_line(const std::string & line) {
+    return line.find(CHAT_MEMORY_STOP_LINE) != std::string::npos;
+}
+
+std::string chat_memory_stop_text(long long exit_code, bool line_seen, const aidev_plan::setup & s, bool forced) {
+    if (exit_code != CHAT_MEMORY_STOP_CODE && !(line_seen && exit_code != 0)) {
+        return "";
+    }
+    const std::string what = "The PC ran out of memory in the middle of the chat, so the AI engine stopped; ";
+    // what to type: a chat half as long (whole "k", never below the shortest), a smaller chat memory, or both.
+    // a --force start takes neither, and 4 bit is not used on a card that is not NVIDIA
+    const bool shorter = !forced && s.context > aidev_plan::MIN_CONTEXT;
+    const bool smaller = !forced && s.chat_bits != 4 && !card_not_nvidia(s);
+    if (!shorter && !smaller) {
+        return what + "close other programs, then open aidevgen again.";
+    }
+    std::string todo = "open aidevgen again";
+    if (shorter) {
+        const int half = std::max(aidev_plan::MIN_CONTEXT, s.context / 2 / 1024 * 1024);
+        todo += " with --context " + aidev_plan::context_text(half) + " for a shorter chat";
+    }
+    if (smaller) {
+        todo += std::string(shorter ? ", or" : "") + " with --chat-bits 4 for a smaller chat memory";
+    }
+    return what + todo + ".";
+}
+
+int force_chat_bits(const launch_plan & plan) {
+    // the profile is read from the start itself, so this cannot drift from build_args()
+    const std::vector<std::string> args = build_args(plan, 0, "");
+    const auto                     at   = std::find(args.begin(), args.end(), "--dld-profile");
+    const aidev_plan::profile_row * p   = at != args.end() && at + 1 != args.end() ? aidev_plan::find_profile(*(at + 1)) : nullptr;
+    return plan.backend == "Vulkan" || p == nullptr ? 16 : p->chat_bits;
+}
+
+std::string low_page_file_text(const aidev_plan::setup & s) {
+    return s.low_page_file ? "Warning: Windows may refuse the memory this needs, because its page file is small." : "";
 }

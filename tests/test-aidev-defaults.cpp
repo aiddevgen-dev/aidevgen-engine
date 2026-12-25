@@ -39,28 +39,38 @@ static int g_fail = 0;
 // purpose of this test (there is no shared header constant -- the production lists are intentionally
 // private to the .cpp file; this test's own independent copy is what proves the public contract,
 // not an internal implementation detail).
-// 14 for every qwen4exp model:
-static const std::vector<const char *> BASE_14_FLAGS = {
-    "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT",
-    "AIDEV_SKIP_EMPTY", "AIDEV_SMALLFOLDS", "AIDEV_QSAHOIST", "AIDEV_MASK_SKIP",
-    "AIDEV_AUTO_TOPOLOGY", "AIDEV_SPEC_GATE", "AIDEV_EXPERT_CHUNK", "AIDEV_FUSED_GDN",
-    "AIDEV_ROWSPLIT", "AIDEV_GRAPH_PLANS",
-};
-// and 6 more, the CPU speed-up, only with params.dld_cpu_step:
-static const std::vector<const char *> CPU_STEP_6_FLAGS = {
+// 16 for every qwen4exp model where AIDEV_KV_LAZY is on by default (Windows), 15 elsewhere:
+static const std::vector<const char *> BASE_FLAGS = [] {
+    std::vector<const char *> v = {
+        "AIDEV_RANGEKERN", "AIDEV_HC_FAST", "AIDEV_FUSED_GATE", "AIDEV_GDN_STATE_DIRECT",
+        "AIDEV_SKIP_EMPTY", "AIDEV_SMALLFOLDS", "AIDEV_QSAHOIST", "AIDEV_MASK_SKIP",
+        "AIDEV_AUTO_TOPOLOGY", "AIDEV_SPEC_GATE", "AIDEV_EXPERT_CHUNK", "AIDEV_FUSED_GDN",
+        "AIDEV_ROWSPLIT", "AIDEV_GRAPH_PLANS", "AIDEV_IDXCACHE_TRIM",
+    };
+    if (KV_LAZY_DEFAULT) {
+        v.push_back("AIDEV_KV_LAZY");
+    }
+    return v;
+}();
+// and 7 more only with params.dld_cpu_step: the CPU speed-up and the first saved state
+static const std::vector<const char *> NOT_EXACT_FLAGS = {
     "AIDEV_DRAFT_STORE_ONLY", "AIDEV_SAMPLER_COPY_LAZY", "AIDEV_PARTIAL_SORT",
-    "AIDEV_QSA_SHARE_ALL", "AIDEV_HEAD_TOP", "AIDEV_HEAD_SCREEN",
+    "AIDEV_QSA_SHARE_ALL", "AIDEV_HEAD_TOP", "AIDEV_HEAD_SCREEN", "AIDEV_CKPT_KEEP_FIRST",
 };
-static const std::vector<const char *> ALL_20_FLAGS = [] {
-    std::vector<const char *> v = BASE_14_FLAGS;
-    v.insert(v.end(), CPU_STEP_6_FLAGS.begin(), CPU_STEP_6_FLAGS.end());
+static const std::vector<const char *> ALL_FLAGS = [] {
+    std::vector<const char *> v = BASE_FLAGS;
+    v.insert(v.end(), NOT_EXACT_FLAGS.begin(), NOT_EXACT_FLAGS.end());
     return v;
 }();
 
-static void clear_all_20() {
-    for (const char * name : ALL_20_FLAGS) {
+static const int N_BASE = KV_LAZY_DEFAULT ? 16 : 15;
+static const int N_ALL  = N_BASE + 7;
+
+static void clear_all() {
+    for (const char * name : ALL_FLAGS) {
         unsetenv_compat(name);
     }
+    unsetenv_compat("AIDEV_KV_LAZY"); // not in the list where it is off by default
     unsetenv_compat("AIDEV_SPEC_PMIN_NEXT");
 }
 
@@ -94,10 +104,25 @@ static void test_arch_check() {
     CHECK(!aidev_arch_is_qwen4exp(nullptr));
 }
 
-// qwen4exp model, nothing pre-set, no --dld-profile -> the 14 get defaulted to "1", the CPU speed-up
-// stays off, PMIN_NEXT untouched. With dld_cpu_step all 20 get defaulted.
+// The numbers themselves, so that a switch dropped from both lists by mistake is noticed, and the default of
+// AIDEV_KV_LAZY per system: on for Windows, KV_LAZY_DEFAULT_LINUX for Linux, off elsewhere.
+static void test_counts() {
+#if defined(_WIN32)
+    CHECK(KV_LAZY_DEFAULT);
+    CHECK(BASE_FLAGS.size() == 16 && ALL_FLAGS.size() == 23);
+#elif defined(__linux__)
+    CHECK(KV_LAZY_DEFAULT == KV_LAZY_DEFAULT_LINUX);
+#else
+    CHECK(!KV_LAZY_DEFAULT);
+#endif
+    CHECK((int) BASE_FLAGS.size() == N_BASE);
+    CHECK((int) ALL_FLAGS.size() == N_ALL);
+}
+
+// qwen4exp model, nothing pre-set, no --dld-profile -> the base flags get defaulted to "1", those of the other
+// profiles stay off, PMIN_NEXT untouched. With dld_cpu_step all of them get defaulted.
 static void test_qwen4exp_no_prior_env() {
-    clear_all_20();
+    clear_all();
 
     common_params params;
     params.cpuparams.n_threads = 8;
@@ -105,36 +130,37 @@ static void test_qwen4exp_no_prior_env() {
 
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
-    for (const char * name : BASE_14_FLAGS) {
+    for (const char * name : BASE_FLAGS) {
         CHECK(env_is(name, "1"));
     }
-    for (const char * name : CPU_STEP_6_FLAGS) {
+    for (const char * name : NOT_EXACT_FLAGS) {
         CHECK(getenv(name) == nullptr);
     }
+    CHECK((getenv("AIDEV_KV_LAZY") != nullptr) == KV_LAZY_DEFAULT);
     CHECK(getenv("AIDEV_SPEC_PMIN_NEXT") == nullptr); // never touched by this feature
 
-    clear_all_20();
+    clear_all();
     params.dld_cpu_step = true;
 
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
-    for (const char * name : ALL_20_FLAGS) {
+    for (const char * name : ALL_FLAGS) {
         CHECK(env_is(name, "1"));
     }
     CHECK(getenv("AIDEV_SPEC_PMIN_NEXT") == nullptr);
 
-    clear_all_20();
+    clear_all();
 }
 
-// The profile decides: 14 flags for exact and without --dld-profile, 20 for every other profile.
+// The profile decides: the base flags (16) for exact and without --dld-profile, 7 more (23) for every other profile.
 static void test_profile_decides_cpu_step() {
     const struct { const char * profile; int n_flags; } cases[] = {
-        { nullptr, 14 }, { "exact", 14 }, { "exact_fast", 20 }, { "high", 20 }, { "balanced", 20 },
-        { "fast", 20 }, { "faster", 20 }, { "turbo", 20 }, { "turbo_plus", 20 }, { "extra_fast", 20 },
+        { nullptr, N_BASE }, { "exact", N_BASE }, { "exact_fast", N_ALL }, { "high", N_ALL }, { "balanced", N_ALL },
+        { "fast", N_ALL }, { "faster", N_ALL }, { "turbo", N_ALL }, { "turbo_plus", N_ALL }, { "extra_fast", N_ALL },
     };
 
     for (const auto & c : cases) {
-        clear_all_20();
+        clear_all();
 
         common_params params;
         params.cpuparams.n_threads = 8;
@@ -145,25 +171,26 @@ static void test_profile_decides_cpu_step() {
 
         aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
-        if (count_on(ALL_20_FLAGS) != c.n_flags) {
+        if (count_on(ALL_FLAGS) != c.n_flags) {
             fprintf(stderr, "FAIL profile %s: %d flag(s) set, want %d\n",
-                    c.profile ? c.profile : "(none)", count_on(ALL_20_FLAGS), c.n_flags);
+                    c.profile ? c.profile : "(none)", count_on(ALL_FLAGS), c.n_flags);
             g_fail++;
         }
-        CHECK(count_on(BASE_14_FLAGS) == 14);
+        CHECK(count_on(BASE_FLAGS) == N_BASE);
+        CHECK((getenv("AIDEV_CKPT_KEEP_FIRST") != nullptr) == (c.n_flags == N_ALL));
     }
 
-    clear_all_20();
+    clear_all();
     unsetenv_compat("AIDEV_DLD_SKIP_LAYERS");
     unsetenv_compat("AIDEV_DLD_HEAD_SHORTLIST");
 }
 
-// A switch of the CPU speed-up that the user set by hand wins in both directions: "0" stays off
-// where the profile has the speed-up, "1" stays on where it does not.
+// A switch of the second list that the user set by hand wins in both directions: "0" stays off
+// where the profile turns it on, "1" stays on where it does not.
 static void test_hand_set_cpu_step_switch_wins() {
-    for (const char * hand : CPU_STEP_6_FLAGS) {
+    for (const char * hand : NOT_EXACT_FLAGS) {
         for (const bool cpu_step : { true, false }) {
-            clear_all_20();
+            clear_all();
             set_env_to(hand, cpu_step ? "0" : "1");
 
             common_params params;
@@ -173,18 +200,41 @@ static void test_hand_set_cpu_step_switch_wins() {
             aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
             CHECK(env_is(hand, cpu_step ? "0" : "1"));
-            CHECK(count_on(CPU_STEP_6_FLAGS) == (cpu_step ? 5 : 1));
-            CHECK(count_on(BASE_14_FLAGS) == 14);
+            CHECK(count_on(NOT_EXACT_FLAGS) == (cpu_step ? 6 : 1));
+            CHECK(count_on(BASE_FLAGS) == N_BASE);
         }
     }
 
-    clear_all_20();
+    clear_all();
 }
 
-// qwen4exp model, user already set AIDEV_ROWSPLIT=0 explicitly -> stays "0", the other 19 still
+// AIDEV_KV_LAZY and AIDEV_IDXCACHE_TRIM set by hand win too, with and without the speed-up. AIDEV_KV_LAZY=1 also
+// stays on where it is off by default, and any value counts as set by hand.
+static void test_hand_set_memory_switch_wins() {
+    for (const char * hand : { "AIDEV_KV_LAZY", "AIDEV_IDXCACHE_TRIM" }) {
+        for (const char * value : { "0", "1", "2" }) {
+            for (const bool cpu_step : { true, false }) {
+                clear_all();
+                set_env_to(hand, value);
+
+                common_params params;
+                params.cpuparams.n_threads = 8;
+                params.dld_cpu_step = cpu_step;
+
+                aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
+
+                CHECK(env_is(hand, value));
+            }
+        }
+    }
+
+    clear_all();
+}
+
+// qwen4exp model, user already set AIDEV_ROWSPLIT=0 explicitly -> stays "0", all the others still
 // get defaulted. Explicit user intent (including an explicit "off") always wins.
 static void test_explicit_override_wins() {
-    clear_all_20();
+    clear_all();
     set_env_to("AIDEV_ROWSPLIT", "0");
 
     common_params params;
@@ -194,19 +244,19 @@ static void test_explicit_override_wins() {
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/true);
 
     CHECK(env_is("AIDEV_ROWSPLIT", "0")); // untouched, user's explicit "off" preserved
-    for (const char * name : ALL_20_FLAGS) {
+    for (const char * name : ALL_FLAGS) {
         if (std::string(name) == "AIDEV_ROWSPLIT") {
             continue;
         }
         CHECK(env_is(name, "1"));
     }
 
-    clear_all_20();
+    clear_all();
 }
 
 // non-qwen4exp model -> zero env vars touched, regardless of prior state.
 static void test_non_qwen4exp_untouched() {
-    clear_all_20();
+    clear_all();
 
     common_params params;
     params.cpuparams.n_threads = 8;
@@ -214,7 +264,7 @@ static void test_non_qwen4exp_untouched() {
 
     aidev_apply_qwen4exp_env_defaults(params, /*is_qwen4exp=*/false);
 
-    for (const char * name : ALL_20_FLAGS) {
+    for (const char * name : ALL_FLAGS) {
         CHECK(getenv(name) == nullptr);
     }
 }
@@ -224,7 +274,7 @@ static void test_non_qwen4exp_untouched() {
 // set the env var. Confirm the mask-application path actually runs when nothing else has claimed
 // placement, and that it's skipped when the user already gave an explicit --cpu-mask (mask_valid).
 static void test_auto_topology_direct_mask() {
-    clear_all_20();
+    clear_all();
 
     common_params params;
     params.cpuparams.n_threads = 8;
@@ -242,7 +292,7 @@ static void test_auto_topology_direct_mask() {
         CHECK(params.cpuparams.n_threads == 8);
     }
 
-    clear_all_20();
+    clear_all();
 
     // Second run: user already claimed placement explicitly -> the direct-mask path must not run
     // even though AUTO_TOPOLOGY is being defaulted on for the env var itself.
@@ -256,14 +306,16 @@ static void test_auto_topology_direct_mask() {
     CHECK(env_is("AIDEV_AUTO_TOPOLOGY", "1")); // env still defaulted (generic flags loop)
     CHECK(params2.cpuparams.strict_cpu == false); // but direct-mask path did not touch cpuparams
 
-    clear_all_20();
+    clear_all();
 }
 
 int main() {
     test_arch_check();
+    test_counts();
     test_qwen4exp_no_prior_env();
     test_profile_decides_cpu_step();
     test_hand_set_cpu_step_switch_wins();
+    test_hand_set_memory_switch_wins();
     test_explicit_override_wins();
     test_non_qwen4exp_untouched();
     test_auto_topology_direct_mask();

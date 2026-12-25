@@ -1,4 +1,5 @@
 // aidevgen launcher v1.2.4: what people see (see launcher-ui.h). pure text: nothing here reads or prints.
+// v1.2.5: chats up to 1m, --help chat-bits, and --dothemath with the longest chat and what a card gave up.
 // every name, number and option comes from the plan, the two tables and the options list, so the screen,
 // --dothemath, --help and the messages say the same things in the same words.
 // the words: short plain sentences; "graphics card", "processor", "memory", "drive". technical numbers only on
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <utility>
 
 using aidev_plan::answer;
@@ -39,8 +41,15 @@ const char * const KEYS =
 // only for a plan without a single setup, which parse_cli() rules out
 const char * const NOTHING = "aidevgen found nothing it can start with these choices.\n";
 
-// the chat lengths of the C list and of the help; --context takes every size in between too
-const int CONTEXT_SIZES[] = { 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024 };
+// the chat lengths of the C list and of --help context (v1.2.5: up to 1m); --context takes every size in between
+// too. the main help names the first MAIN_HELP_SIZES of them, as before
+const int CONTEXT_SIZES[] = { 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024 };
+constexpr size_t MAIN_HELP_SIZES = 5;
+// longer chats were not measured by us, neither their quality nor their speed (measured up to 131k tokens, which
+// is 128k: v1.2.5 plan section 13)
+constexpr int MEASURED_CONTEXT = 128 * 1024;
+// the precision of the chat memory with every profile but exact (aidev-profiles.inc): the sizes of --help context
+constexpr int USUAL_CHAT_BITS = 4;
 
 // the three places: in the W list (title, note) and in the help
 struct place_text {
@@ -171,8 +180,10 @@ std::string context_words(int tokens) {
     return "about " + number_text(aidev_plan::about_words(tokens)) + " words";
 }
 
-std::string context_gb(int tokens, int chats = 1) {
-    return aidev_plan::context_gb_text(tokens, chats);
+// the chat memory of `chats` chats of this length, as people read it (v1.2.5: by precision and place). every GB
+// that a screen names for a chat comes from here: the plan's own text, so a screen and a setup's sentence agree
+std::string chat_gb(int tokens, int chats, int chat_bits, bool in_card_memory) {
+    return aidev_plan::chat_gb_text(tokens, chats, chat_bits, in_card_memory);
 }
 
 // "Remembers about 49,000 words of a chat (64k)."; "" for the usual length
@@ -268,6 +279,79 @@ std::string speed_words(const setup & s) {
     return s.est_tok_s > 0 ? speed_cell(s) + " tokens a second" : "no speed estimate";
 }
 
+// a speed that a full chat or a long text gives: "about 1,400"; "under 0.1"
+std::string about_speed(double v) {
+    if (v < 0.1) {
+        return "under 0.1";
+    }
+    const std::string t = two_figures(v);
+    return "about " + (t.size() > 3 && t.find('.') == std::string::npos ? number_text(std::atoll(t.c_str())) : t);
+}
+
+// true when this PC ran exactly that setup in its own speed test. every other speed is an estimate
+bool measured_here(const setup & s) {
+    return s.est_tok_s > 0 && s.speed_source == "measured";
+}
+
+// what is said under a row whose speed this PC's speed test has a part in; "" for an untouched estimate
+std::string speed_mark(const setup & s) {
+    if (measured_here(s)) {
+        return "Speed measured on this PC.";
+    }
+    return s.est_tok_s > 0 && s.speed_source == "corrected" ? "Speed corrected by this PC's speed test." : "";
+}
+
+// the chat length in a sentence: "64k", "10000 token"
+std::string chat_size(int tokens) {
+    return aidev_plan::context_text(tokens) + (tokens % 1024 == 0 ? "" : " token");
+}
+
+// the column "longest chat"; "-" when not even 8k fits or the plan did not count it
+std::string longest_cell(const setup & s) {
+    return s.longest_chat > 0 ? aidev_plan::context_text(s.longest_chat) : "-";
+}
+
+// what a full chat and a long text cost with this setup; "" when the plan has neither
+std::string full_chat_text(const setup & s) {
+    if (s.ans == answer::cannot_run) {
+        return "";
+    }
+    std::string t;
+    if (s.est_tok_s_full_chat > 0) {
+        // the measurement is of a short chat only, so this stays an estimate under a measured speed
+        t = "Full " + chat_size(s.context) + " chat: " + about_speed(s.est_tok_s_full_chat) + " tokens a second" +
+            (measured_here(s) ? " (estimate)." : ".");
+    }
+    if (s.est_read_tok_s > 0) {
+        t += std::string(t.empty() ? "" : " ") + "Reading: " + about_speed(s.est_read_tok_s) + " tokens a second.";
+    }
+    return t;
+}
+
+// what a short card gave up (setup::gave_up), one short sentence for each code; a stronger step replaces the
+// weaker one of the same kind. a code this file does not know is never printed
+std::string gave_up_text(const setup & s) {
+    const auto gave = [&s](const char * code) {
+        return std::find(s.gave_up.begin(), s.gave_up.end(), code) != s.gave_up.end();
+    };
+    const struct { const char * code; const char * stronger; const char * sentence; } steps[] = {
+        { "smaller_cache", "smallest_cache", "Less of the model stays on the card." },
+        { "one_guess", "no_guesses", "It guesses only 1 word ahead." },
+        { "no_guesses", "", "It does not guess words ahead." },
+        { "batch_512", "batch_256", "It reads long texts in smaller pieces." },
+        { "batch_256", "", "It reads long texts in small pieces." },
+        { "smallest_cache", "", "Only a small part of the model stays on the card." },
+        { "less_on_card", "", "More of the model runs from the PC's memory." },
+    };
+    std::string t;
+    for (const auto & st : steps) {
+        if (gave(st.code) && !(st.stronger[0] != '\0' && gave(st.stronger))) {
+            t += std::string(" ") + st.sentence;
+        }
+    }
+    return t.empty() ? "" : "The card is short of memory." + t;
+}
+
 // the three answers that are not full speed: the word and its sentence
 const char * answer_word(answer a) {
     return a == answer::slower ? "slower" : a == answer::very_slow ? "very slow" : a == answer::cannot_run ? "cannot run" : "";
@@ -295,6 +379,7 @@ std::string short_command(const pc_facts & pc, const setup & s) {
     c.model   = s.model;
     c.chats   = s.chats;
     c.context = s.context;
+    c.chat_bits = s.chat_bits_typed ? s.chat_bits : 0;
 
     bool hand_threads = false;
     const std::pair<place, std::string> tries[] = {
@@ -329,6 +414,9 @@ std::string short_command(const pc_facts & pc, const setup & s) {
     if (s.context != aidev_plan::DEFAULT_CONTEXT) {
         cmd += " --context " + aidev_plan::context_text(s.context);
     }
+    if (s.chat_bits_typed) {
+        cmd += " --chat-bits " + std::to_string(s.chat_bits); // a typed one is always said, as setup_command() does
+    }
     if (s.chats > 1) {
         cmd += " --chats " + std::to_string(s.chats);
     }
@@ -352,7 +440,14 @@ std::string profile_words(const aidev_plan::profile_row & p, bool in_full) {
     if (!p.cpu_step) {
         return "the model's own output, unchanged";
     }
-    return std::string("like exact, faster on the processor") + (in_full ? "; same replies in every test so far" : "");
+    // v1.2.5: in full, the table's own words (exact_fast now has the small chat memory, so its replies can differ)
+    return in_full ? p.shown_as : "like exact, faster on the processor";
+}
+
+// a row of a list or of a help page: `lead` (option or name), then the words, which go on under themselves when
+// they are too long for one line. `outer` = columns the caller puts in front of the row
+std::string hanging(const std::string & lead, const std::string & words, size_t outer) {
+    return wrap(words, std::string(outer, ' ') + lead, outer + lead.size()).substr(outer);
 }
 
 std::vector<const aidev_plan::profile_row *> offered_profiles() {
@@ -382,7 +477,7 @@ bool is_list(const std::string & key) {
 }
 
 // the rows behind M, W, P and C, without their numbers. row 1 is entry 0 here and in take_pick()
-std::vector<std::string> list_rows(const std::string & key, const pc_facts & pc) {
+std::vector<std::string> list_rows(const std::string & key, const pc_facts & pc, const plan_result & plan) {
     std::vector<std::string> rows;
     if (key == "M") {
         for (const auto & m : aidev_plan::models()) {
@@ -397,25 +492,30 @@ std::vector<std::string> list_rows(const std::string & key, const pc_facts & pc)
         }
     } else if (key == "P") {
         for (const auto * p : offered_profiles()) {
-            rows.push_back(pad(p->name, 14) + profile_words(*p, true));
+            rows.push_back(hanging(pad(p->name, 14), profile_words(*p, true), 5)); // 5: "  2  " of list_text()
         }
     } else {
+        // what a longer chat takes with the setup that would start now: its precision, on the card or in RAM
+        const setup * now  = plan.recommended >= 0 ? &plan.setups[(size_t) plan.recommended] : nullptr;
+        const int     bits = now != nullptr ? now->chat_bits : USUAL_CHAT_BITS;
+        const bool    card = now != nullptr && on_card(*now);
         for (const int size : CONTEXT_SIZES) {
             rows.push_back(pad(aidev_plan::context_text(size), 8) + pad(context_words(size), 22) +
-                           (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size" : "takes about " + context_gb(size) + " of memory"));
+                           (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size"
+                                                                : "takes about " + chat_gb(size, 1, bits, card) + " of memory"));
         }
     }
     return rows;
 }
 
-std::string list_text(const std::string & key, const pc_facts & pc) {
+std::string list_text(const std::string & key, const pc_facts & pc, const plan_result & plan) {
     std::string s = key + "   " + (key == "M" ? "Which AI model?"
                                  : key == "W" ? "Where should it run?"
                                  : key == "P" ? "Quality against speed"
                                               : "How much of a chat should it remember?") + "\n";
     s += "  0  Let aidevgen pick (just press Enter)\n";
     int n = 0;
-    for (const auto & row : list_rows(key, pc)) {
+    for (const auto & row : list_rows(key, pc, plan)) {
         s += rtrim("  " + std::to_string(++n) + "  " + row) + "\n";
     }
     return s + "\nType a number and press Enter.";
@@ -430,7 +530,8 @@ void take_pick(const std::string & key, int n, const pc_facts & pc, user_choice 
     } else if (key == "P") {
         choice.profile = n == 0 ? "" : offered_profiles()[n - 1]->name;
     } else {
-        choice.context = n == 0 ? 0 : CONTEXT_SIZES[n - 1];
+        choice.context      = n == 0 ? 0 : CONTEXT_SIZES[n - 1];
+        choice.context_auto = false; // a length was picked (or "let aidevgen pick", as with no option)
     }
 }
 
@@ -505,10 +606,11 @@ std::string typed(const std::string & line) {
 // the help pages
 //
 
-// every page of `--help <name>`; --details shares the page of --dothemath, --no-browser and --port that of --json
+// every page of `--help <name>`; --details shares the page of --dothemath, --no-browser and --port that of --json.
+// a new page goes at the end, so that a mistyped name finds the page it found before
 const char * const TOPICS[] = {
     "model", "where", "profile", "context", "chats", "threads", "benchmark", "dothemath", "details",
-    "json", "no-browser", "port", "help", "exact", "force", "redetect",
+    "json", "no-browser", "port", "help", "exact", "force", "redetect", "chat-bits",
 };
 
 // one layout for all pages: the option and what it does, its values, then the facts ("Left out:", "Example:")
@@ -560,7 +662,7 @@ std::string where_page() {
 std::string profile_page() {
     std::vector<std::string> values;
     for (const auto * p : offered_profiles()) {
-        values.push_back(pad("--profile " + p->name, 25) + profile_words(*p, true));
+        values.push_back(hanging(pad("--profile " + p->name, 25), profile_words(*p, true), 2)); // 2: help_page()
     }
     std::string cost;
     for (const auto & m : aidev_plan::models()) {
@@ -578,19 +680,50 @@ std::string context_page() {
     std::vector<std::string> values;
     for (const int size : CONTEXT_SIZES) {
         values.push_back(rtrim(pad("--context " + aidev_plan::context_text(size), 19) + pad(context_words(size), 22) +
-                               pad(context_gb(size), 10) + (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size" : "")));
+                               pad(chat_gb(size, 1, USUAL_CHAT_BITS, false), 10) +
+                               (size == aidev_plan::DEFAULT_CONTEXT ? "the usual size" : "")));
     }
+    values.push_back(pad("--context auto", 19) + "the longest chat that fits at full speed on this PC");
     return help_page("--context SIZE     how much of one chat the AI keeps in mind", values, {
         { "Left out:", aidev_plan::context_text(aidev_plan::DEFAULT_CONTEXT) + "." },
         { "Size:", "k means 1024 tokens; a token is a piece of a word. A plain number of tokens works too.\n"
                    "The largest is " + aidev_plan::context_text(aidev_plan::MAX_CONTEXT) + "." },
+        { "auto:", "every setup gets the longest chat, from " + aidev_plan::context_text(aidev_plan::DEFAULT_CONTEXT) +
+                   " to " + aidev_plan::context_text(aidev_plan::MAX_CONTEXT) + ", that fits at full speed on this PC. "
+                   "aidevgen --dothemath shows that length in the column longest chat." },
         { "Memory:", "a longer chat takes memory where the model runs: on the graphics card, or in the PC's memory "
                      "when the processor does the work. The GB are estimates for one chat." },
+        // chat_memory_mib per 8192 tokens: 16 bit 200 (RAM) and 205 (card) against the 76 shown, about 2.6 times
+        { "Chat bits:", "the GB above are for the usual 4 bit chat memory in the PC's memory; a graphics card takes "
+                        "somewhat more. --profile exact keeps 16 bit and takes about 2.6 times as much as shown. See "
+                        "aidevgen --help chat-bits." },
+        { "Above " + aidev_plan::context_text(MEASURED_CONTEXT) + ":",
+          "the quality and speed of chats longer than " + aidev_plan::context_text(MEASURED_CONTEXT) +
+          " were not measured by us." },
         { "Reading:", "a long text is read far more slowly on the processor than on a graphics card. A text that "
                       "fills a 64k chat takes minutes there before the reply starts." },
         { "Chats:", "with --chats N every chat gets this size." },
         { "Full chat:", "aidevgen says so. Start a new chat, or start aidevgen with a larger --context." },
         { "Example:", "aidevgen --model kiwi --context 64k" },
+    });
+}
+
+std::string chat_bits_page() {
+    return help_page("--chat-bits N     how finely the chat memory is stored: 4, 8 or 16 bits", {
+        pad("--chat-bits 4", 19) + "the smallest chat memory",
+        pad("--chat-bits 8", 19) + "in between",
+        pad("--chat-bits 16", 19) + "the largest chat memory; earlier versions always used it",
+    }, {
+        // the default: the profile table (aidev-profiles.inc, chat_bits_of)
+        { "Left out:", "4 for every profile except exact, which keeps 16." },
+        // sizes measured at 4, 8 and 16 bit: 100, 140, 205 MiB per 8192 tokens on the card, 76, 119, 200 in RAM
+        { "Gives:", "less memory for the same chat (4: about half of 16 or less), so a longer chat fits." },
+        { "Costs:", "with 4 or 8 a graphics card is a little slower, and replies can be worded differently.\n"
+                    "We measured no loss of quality." },
+        { "exact:", "with 4 or 8 its replies can differ from the model's own output." },
+        // 4 and 8 bit were never run on another card, so the engine keeps 16 there
+        { "Not NVIDIA:", "a graphics card of another make keeps 16." },
+        { "Example:", "aidevgen --model kiwi --chat-bits 16" },
     });
 }
 
@@ -800,7 +933,8 @@ std::string help_text_from(const std::vector<option_row> & rows) {
     if (context) {
         s += "\n4. How much of a chat it remembers\n";
         std::string longer;
-        for (const int size : CONTEXT_SIZES) {
+        for (size_t i = 0; i < MAIN_HELP_SIZES; ++i) {
+            const int size = CONTEXT_SIZES[i];
             if (size != aidev_plan::DEFAULT_CONTEXT) {
                 longer += (longer.empty() ? "" : " | ") + aidev_plan::context_text(size);
             }
@@ -876,6 +1010,9 @@ std::string help_topic_text(const std::string & topic) {
     }
     if (t == "redetect") {
         return redetect_page();
+    }
+    if (t == "chat-bits") {
+        return chat_bits_page();
     }
     return "";
 }
@@ -1015,8 +1152,10 @@ std::string profile_note_text(const aidev_plan::profile_row & p) {
     return wrap(p.name + ": " + profile_words(p, true) + ". For the model's own output use --profile exact.");
 }
 
-std::string chat_over_ram_text() {
-    return wrap("A chat of this length needs more memory than this PC has, so it may not start. A smaller --context will.");
+std::string chat_over_ram_text(bool card_computes) {
+    return wrap(card_computes ? "A full chat of this length needs more memory than this PC has, so it may stop before it is full. "
+                                "A smaller --context will not." :
+                                "A chat of this length needs more memory than this PC has, so it may not start. A smaller --context will.");
 }
 
 std::string chat_nearly_full_text(int used, int limit) {
@@ -1106,23 +1245,53 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
     if (plan.setups.empty()) {
         return out + "\n" + NOTHING + "Start aidevgen with no options to let it pick.";
     }
-    const setup & any = plan.setups.front(); // the chats and their length are the same in every setup
-    if (any.context != aidev_plan::DEFAULT_CONTEXT) {
+    const setup & any = plan.setups.front(); // the chats are the same in every setup, their length unless --context auto
+    const bool own_length = std::any_of(plan.setups.begin(), plan.setups.end(),
+                                        [&any](const setup & s) { return s.context != any.context; });
+    if (own_length) {
+        out += wrap("Chat length: each setup has its own, the longest that fits at full speed (--context auto).") + "\n";
+    } else if (any.context != aidev_plan::DEFAULT_CONTEXT) {
+        // the GB are those of the best setup; another one may keep its chat memory elsewhere or in another precision
+        const setup & best = plan.recommended >= 0 ? plan.setups[(size_t) plan.recommended] : any;
+        const auto    size = [](const setup & s) { return chat_gb(s.context, s.chats, s.chat_bits, on_card(s)); };
         out += wrap("Chat length: " + aidev_plan::context_text(any.context) + " (" + context_words(any.context) + ")" +
                     (any.chats > 1 ? " for each of " + std::to_string(any.chats) + " chats" : "") + ". It takes about " +
-                    context_gb(any.context, any.chats) + " of memory" +
+                    size(best) + " of memory" +
                     (any.context > aidev_plan::DEFAULT_CONTEXT ? ", so less is left for speed." : ".")) + "\n";
+        for (const int i : table_order(plan)) {
+            if (plan.setups[(size_t) i].ans != answer::cannot_run && size(plan.setups[(size_t) i]) != size(best)) {
+                out += "That is for the first setup below; others can take more or less.\n";
+                break;
+            }
+        }
     }
 
     const std::string indent(5, ' ');
-    // what stands under a row: that it is slower, and a place that had to change
+    // what stands under a row: a full chat and reading, that it is slower, a place that had to change, what a
+    // short card gave up, and what may stop the start
     const auto notes = [&](const setup & s) {
         std::string t;
+        const auto  note = [&](const std::string & text) {
+            t += text.empty() ? "" : wrap(text, indent, indent.size()) + "\n";
+        };
+        note(speed_mark(s));
+        note(full_chat_text(s));
         if (s.ans != answer::full_speed) {
             t += indent + answer_line(s) + "\n";
         }
         if (s.changed_where) {
-            t += wrap(changed_place_text(s), indent, indent.size()) + "\n";
+            note(changed_place_text(s));
+        }
+        note(gave_up_text(s));
+        if (s.fits_at_4_bit) {
+            note("With --chat-bits 4 a " + chat_size(s.context) + " chat fits here.");
+        }
+        if (s.chat_over_ram) {
+            note(s.where == place::cpu ? "May not start: the chat alone needs more memory than this PC has." :
+                                         "May stop before the chat is full: a full chat needs more memory than this PC has.");
+        }
+        if (s.low_page_file) {
+            note("Warning: Windows may refuse the memory this needs, because its page file is small.");
         }
         return t;
     };
@@ -1154,13 +1323,28 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         const std::string number = std::to_string(++n);
         return std::string(number.size() < 3 ? 3 - number.size() : 0, ' ') + number + "  ";
     };
+    const std::vector<int> order = table_order(plan);
+    const auto             shown = [&](const std::function<bool(const setup &)> & is) {
+        return std::any_of(order.begin(), order.end(), [&](int i) { return is(plan.setups[i]); });
+    };
+    // the column "longest chat", only when the plan counted it for a row; it starts behind "uses"
+    const bool   longest        = shown([](const setup & s) { return s.longest_chat > 0; });
+    const size_t LONGEST_COLUMN = 86;
+    const auto   heading        = [&](const std::string & title) {
+        return "\n" + (longest ? pad(title, LONGEST_COLUMN) + "longest chat" : title) + "\n";
+    };
+
     const auto rows = [&](const std::vector<int> & block) {
         for (const int i : block) {
-            const setup &                   s = plan.setups[i];
-            const aidev_plan::model_row *   m = aidev_plan::find_model(s.model);
-            out += lead() + pad(m != nullptr ? model_label(*m) : plain(s.model), 28) +
-                   pad(m != nullptr ? aidev_plan::quality_word(*m) : "", 15) + pad(speed_cell(s), 21) +
-                   (on_card(s) ? "graphics card" : "processor only") + "\n" + notes(s) + numbers(s);
+            const setup &                 s = plan.setups[i];
+            const aidev_plan::model_row * m = aidev_plan::find_model(s.model);
+            std::string row = lead() + pad(m != nullptr ? model_label(*m) : plain(s.model), 28) +
+                              pad(m != nullptr ? aidev_plan::quality_word(*m) : "", 15) + pad(speed_cell(s), 21) +
+                              (on_card(s) ? "graphics card" : "processor only");
+            if (longest) {
+                row = pad(row, LONGEST_COLUMN) + longest_cell(s);
+            }
+            out += row + "\n" + notes(s) + numbers(s);
         }
     };
 
@@ -1171,6 +1355,9 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         out += s.ans == answer::cannot_run ? "\nTHIS ONE CANNOT RUN YET\n" : "\nBEST FOR YOUR PC\n";
         out += flow({ quality_words(s) + " ", speed_words(s), on_card(s) ? "uses the graphics card" : "processor only" },
                     lead() + pad(m != nullptr ? model_label(*m) : plain(s.model), 23), "    ", 28) + "\n";
+        if (s.longest_chat > 0) {
+            out += indent + "Longest chat: " + aidev_plan::context_text(s.longest_chat) + " (" + context_words(s.longest_chat) + ").\n";
+        }
         out += notes(s);
         if (s.ans != answer::cannot_run) {
             out += indent + "To start it, type:  " + short_command(pc, s) + "\n";
@@ -1178,18 +1365,25 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         out += numbers(s);
     }
     if (!t.others.empty()) {
-        out += "\nOTHER AI MODELS YOU CAN RUN      quality        speed on your PC     uses\n";
+        out += heading("OTHER AI MODELS YOU CAN RUN      quality        speed on your PC     uses");
         rows(t.others);
     }
     if (!t.without_card.empty()) {
         // on a PC whose card is too small to help, the processor is not the slower one
-        out += t.best < 0 || on_card(plan.setups[t.best]) ? "\nWITHOUT THE GRAPHICS CARD (slower)\n" : "\nWITHOUT THE GRAPHICS CARD\n";
+        const std::string title = t.best < 0 || on_card(plan.setups[t.best]) ? "WITHOUT THE GRAPHICS CARD (slower)"
+                                                                             : "WITHOUT THE GRAPHICS CARD";
+        // the column's name is on the block above; here only when there is none
+        out += t.others.empty() ? heading(title) : "\n" + title + "\n";
         rows(t.without_card);
     }
 
-    out += "\nSpeeds are estimates. A token is a piece of a word.";
+    out += shown(measured_here) ? "\nSpeeds are estimates unless marked measured on this PC. A token is a piece of a word."
+                                : "\nSpeeds are estimates. A token is a piece of a word.";
     if (any.chats > 1) {
         out += "\nThe speed is for all " + std::to_string(any.chats) + " chats together.";
+    }
+    if (shown([](const setup & s) { return std::max(s.context, s.longest_chat) > MEASURED_CONTEXT; })) {
+        out += "\nChats longer than " + aidev_plan::context_text(MEASURED_CONTEXT) + " are not measured by us.";
     }
     if (!ask) {
         return out;
@@ -1241,7 +1435,7 @@ screen_reply screen_input(const std::string & line, const std::string & pending,
     // under an open list a number picks and another key letter does what it always does. anything else gives a
     // hint and the list stays open, so what was typed for the list can never start or test a setup
     if (is_list(menu) && !is_list(in) && in != "H" && in != "D") {
-        const int last = (int) list_rows(menu, pc).size();
+        const int last = (int) list_rows(menu, pc, plan).size();
         int       n    = 0;
         if ((in.empty() || parse_number(in, n)) && n <= last) {
             take_pick(menu, n, pc, r.choice);
@@ -1254,7 +1448,7 @@ screen_reply screen_input(const std::string & line, const std::string & pending,
 
     if (is_list(in)) {
         r.pending = in;
-        r.text    = list_text(in, pc);
+        r.text    = list_text(in, pc, plan);
         return r;
     }
     if (in == "H") {

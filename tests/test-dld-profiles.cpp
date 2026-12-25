@@ -228,15 +228,17 @@ static bool check_cli_cpu_step() {
 
 // The launcher's own list of profiles (common/aidev-profiles.inc: what the help, the screen and --dothemath show,
 // and what the plan computes with) must describe the engine's table: same names in the same order, the same
-// number of experts per word, the same CPU speed-up column. A profile added to one and not the other fails here.
+// number of experts per word, the same CPU speed-up column, the same precision of the chat memory. A profile added to
+// one and not the other fails here.
 struct aidev_launcher_profile_row {
     const char * name;
     int          experts;
     bool         cpu_step;
+    int          chat_bits;
 };
 
 static const aidev_launcher_profile_row k_launcher_rows[] = {
-#define AIDEV_PROFILE(name_, experts_, cpu_step_, offered_, warn_, shown_as_) { name_, experts_, cpu_step_ },
+#define AIDEV_PROFILE(name_, experts_, cpu_step_, offered_, warn_, shown_as_, chat_bits_) { name_, experts_, cpu_step_, chat_bits_ },
 #include "aidev-profiles.inc"
 #undef AIDEV_PROFILE
 };
@@ -271,8 +273,186 @@ static bool check_launcher_rows() {
             std::fprintf(stderr, "[FAIL] launcher profile '%s' says CPU speed-up %d, engine sets %d\n", r.name, (int) r.cpu_step, (int) params.dld_cpu_step);
             ok = false;
         }
+        if (params.dld_chat_bits != r.chat_bits) {
+            std::fprintf(stderr, "[FAIL] launcher profile '%s' says %d bit chat memory, engine sets %d\n", r.name, r.chat_bits, params.dld_chat_bits);
+            ok = false;
+        }
+        if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16) {
+            std::fprintf(stderr, "[FAIL] profile '%s' changes the precision before all options are read\n", r.name);
+            ok = false;
+        }
     }
     std::printf("[%s] the launcher's profile list equals the engine's table\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// The precision of the chat memory: what the profile sets, and everything that keeps it as it is. Each case runs with
+// the profile first and last on the command line, both must give the same.
+struct aidev_chat_bits_case {
+    const char *             profile;    // nullptr = no --dld-profile
+    std::vector<std::string> others;     // the other options
+    bool                     other_card; // a card that is not NVIDIA takes part
+    bool                     heads_fit;
+    ggml_type                want_k;
+    ggml_type                want_v;
+    const char *             want_line;
+};
+
+static bool check_chat_bits() {
+    const ggml_type f16 = GGML_TYPE_F16;
+    const ggml_type q8  = GGML_TYPE_Q8_0;
+    const ggml_type q4  = GGML_TYPE_Q4_0;
+
+    const std::string given  = "aidev: chat memory as given with -ctk / -ctv, not the 4 bit of --dld-profile balanced ";
+    const std::string kept   = "aidev: chat memory stays at 16 bit, not the 4 bit of --dld-profile balanced: ";
+    const std::string set_4  = "aidev: chat memory at 4 bit, set by --dld-profile balanced (keys q4_0, values q4_0)";
+    const std::string set_16 = "aidev: chat memory at 16 bit, set by --dld-profile exact (keys f16, values f16)";
+
+    const std::string given_f16   = given + "(keys f16, values f16)";
+    const std::string given_q8    = given + "(keys q8_0, values q8_0)";
+    const std::string given_q8_k  = given + "(keys q8_0, values f16)";
+    const std::string given_q8_v  = given + "(keys f16, values q8_0)";
+    const std::string given_exact = "aidev: chat memory as given with -ctk / -ctv, not the 16 bit of --dld-profile exact (keys q4_0, values q4_0)";
+    const std::string fa_off      = kept + "-fa off was given (keys f16, values f16)";
+    const std::string other_card  = kept + "the graphics card is not an NVIDIA card (keys f16, values f16)";
+    const std::string no_fit      = kept + "this model cannot store it smaller (keys f16, values f16)";
+
+    const std::vector<aidev_chat_bits_case> cases = {
+        // the profile alone
+        { "balanced", {},                                    false, true,  q4,  q4,  set_4.c_str()       },
+        { "exact",    {},                                    false, true,  f16, f16, set_16.c_str()      },
+        { "balanced", { "-fa", "on" },                       false, true,  q4,  q4,  set_4.c_str()       },
+        { "balanced", { "-fa", "auto" },                     false, true,  q4,  q4,  set_4.c_str()       },
+        { "balanced", { "-dev", "none", "-ngl", "0" },       false, true,  q4,  q4,  set_4.c_str()       },
+        // given: both stay as they are, f16 counts, and one of the two is enough
+        { "balanced", { "-ctk", "f16" },                     false, true,  f16, f16, given_f16.c_str()   },
+        { "balanced", { "-ctv", "f16" },                     false, true,  f16, f16, given_f16.c_str()   },
+        { "balanced", { "-ctk", "f16", "-ctv", "f16" },      false, true,  f16, f16, given_f16.c_str()   },
+        { "balanced", { "-ctk", "q8_0", "-ctv", "q8_0" },    false, true,  q8,  q8,  given_q8.c_str()    },
+        { "balanced", { "-ctk", "q8_0" },                    false, true,  q8,  f16, given_q8_k.c_str()  },
+        { "balanced", { "-ctv", "q8_0" },                    false, true,  f16, q8,  given_q8_v.c_str()  },
+        { "exact",    { "-ctk", "q4_0", "-ctv", "q4_0" },    false, true,  q4,  q4,  given_exact.c_str() },
+        // given wins on a card that is not NVIDIA too
+        { "balanced", { "-ctk", "q8_0", "-ctv", "q8_0" },    true,  true,  q8,  q8,  given_q8.c_str()    },
+        // flash attention off, another card, a model it does not fit
+        { "balanced", { "-fa", "off" },                      false, true,  f16, f16, fa_off.c_str()      },
+        { "balanced", {},                                    true,  true,  f16, f16, other_card.c_str()  },
+        { "balanced", {},                                    false, false, f16, f16, no_fit.c_str()      },
+        { "exact",    { "-fa", "off" },                      true,  false, f16, f16, set_16.c_str()      },
+        // without a profile nothing happens and nothing is said
+        { nullptr,    {},                                    false, true,  f16, f16, ""                  },
+        { nullptr,    { "-ctk", "q8_0" },                    false, true,  q8,  f16, ""                  },
+        // the drafting context has options of its own, they do not count as given
+        { "balanced", { "-ctkd", "q8_0", "-ctvd", "q8_0" },  false, true,  q4,  q4,  set_4.c_str()       },
+    };
+
+    bool ok = true;
+    for (const auto & c : cases) {
+        for (const bool profile_first : { true, false }) {
+            std::vector<std::string> args = { "test-dld-profiles" };
+            if (!profile_first) {
+                args.insert(args.end(), c.others.begin(), c.others.end());
+            }
+            if (c.profile != nullptr) {
+                args.push_back("--dld-profile");
+                args.push_back(c.profile);
+            }
+            if (profile_first) {
+                args.insert(args.end(), c.others.begin(), c.others.end());
+            }
+            std::string shown;
+            std::vector<char *> argv;
+            for (auto & a : args) {
+                argv.push_back(a.data());
+                shown += (shown.empty() ? "" : " ") + a;
+            }
+
+            common_params params;
+            const bool parsed = common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER);
+            const bool drafts = c.others.size() > 0 && c.others[0] == "-ctkd";
+            const ggml_type want_d = drafts ? q8 : f16;
+
+            // twice: a server that slept loads the model again with the same params
+            for (int round = 0; round < 2; ++round) {
+                const std::string line = aidev_dld_apply_chat_bits(params, c.other_card, c.heads_fit);
+                if (!parsed || params.cache_type_k != c.want_k || params.cache_type_v != c.want_v || line != c.want_line ||
+                        params.speculative.draft.cache_type_k != want_d || params.speculative.draft.cache_type_v != want_d) {
+                    std::fprintf(stderr, "[FAIL] chat-bits: '%s' (other card %d, heads fit %d, round %d): keys %s, values %s, line '%s', "
+                                 "want keys %s, values %s, line '%s'\n", shown.c_str(), (int) c.other_card, (int) c.heads_fit, round,
+                                 ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v), line.c_str(),
+                                 ggml_type_name(c.want_k), ggml_type_name(c.want_v), c.want_line);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // of two profiles the last one decides, in both directions
+    for (const bool exact_last : { true, false }) {
+        std::vector<std::string> args = {
+            "test-dld-profiles", "--dld-profile", exact_last ? "balanced" : "exact", "--dld-profile", exact_last ? "exact" : "balanced",
+        };
+        std::vector<char *> argv;
+        for (auto & a : args) {
+            argv.push_back(a.data());
+        }
+        common_params params;
+        const bool        parsed = common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER);
+        const std::string line   = aidev_dld_apply_chat_bits(params, false, true);
+        if (!parsed || params.cache_type_k != (exact_last ? f16 : q4) || line != (exact_last ? set_16 : set_4)) {
+            std::fprintf(stderr, "[FAIL] chat-bits: two profiles, the last is %s: line '%s'\n", args.back().c_str(), line.c_str());
+            ok = false;
+        }
+    }
+
+    std::printf("[%s] the profile sets the precision of the chat memory, in any order of the options\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Which cards the engine uses, and whether one of them is not NVIDIA.
+static bool check_other_card() {
+    const aidev_dld_card cuda   = { "CUDA",   "0000:01:00.0", false };
+    const aidev_dld_card cuda_v = { "Vulkan", "0000:01:00.0", false }; // the same card, seen by the Vulkan backend
+    const aidev_dld_card amd    = { "Vulkan", "0000:03:00.0", false };
+    const aidev_dld_card igpu   = { "Vulkan", "0000:00:02.0", true  };
+    const aidev_dld_card no_id  = { "Vulkan", "",             false };
+    const aidev_dld_card remote = { "RPC",    "",             false };
+    const aidev_dld_card jetson = { "CUDA",   "0000:00:01.0", true  };
+
+    const struct { const char * what; std::vector<aidev_dld_card> cards; bool named; bool want; } cases[] = {
+        { "no card",                             {},                       false, false },
+        { "-dev none",                           {},                       true,  false },
+        { "NVIDIA",                              { cuda },                 false, false },
+        { "NVIDIA seen twice, integrated card",  { cuda, cuda_v, igpu },   false, false },
+        { "NVIDIA and AMD",                      { cuda, cuda_v, amd },    false, true  },
+        { "NVIDIA and a card without an id",     { cuda, no_id },          false, true  },
+        { "NVIDIA and another PC",               { remote, cuda },         false, true  },
+        { "AMD",                                 { amd },                  false, true  },
+        { "only an integrated card",             { igpu },                 false, true  },
+        { "only an integrated NVIDIA card",      { jetson, igpu },         false, false },
+        { "-dev CUDA0",                          { cuda },                 true,  false },
+        { "-dev Vulkan0, which is the NVIDIA",   { cuda_v },               true,  true  },
+        { "-dev CUDA0,Vulkan1",                  { cuda, amd },            true,  true  },
+        { "-dev with an integrated card",        { cuda, igpu },           true,  true  },
+    };
+
+    bool ok = true;
+    for (const auto & c : cases) {
+        if (aidev_dld_other_card(c.cards, c.named) != c.want) {
+            std::fprintf(stderr, "[FAIL] other-card: %s: got %d, want %d\n", c.what, (int) !c.want, (int) c.want);
+            ok = false;
+        }
+    }
+
+    // the cards of this PC do not matter with -dev none
+    common_params params;
+    params.devices = { nullptr };
+    if (aidev_dld_uses_other_card(params)) {
+        std::fprintf(stderr, "[FAIL] other-card: -dev none uses a card\n");
+        ok = false;
+    }
+
+    std::printf("[%s] a card that is not NVIDIA is recognized\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -285,6 +465,8 @@ int main() {
     all_ok &= check_unknown_name();
     all_ok &= check_cli_precedence();
     all_ok &= check_cli_cpu_step();
+    all_ok &= check_chat_bits();
+    all_ok &= check_other_card();
 
     std::printf("\n%s: all --dld-profile checks %s\n", all_ok ? "PASS" : "FAIL", all_ok ? "passed" : "FAILED");
     return all_ok ? 0 : 1;

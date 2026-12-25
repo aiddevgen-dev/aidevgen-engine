@@ -2468,6 +2468,22 @@ static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llam
     }
 }
 
+void common_context_dft_seq_rm(llama_context * ctx_dft, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p0, p1)) {
+        return;
+    }
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        COM_WRN("the drafting context cannot go back to position %d of sequence %d and starts over from there: "
+                "fewer guesses fit for a while, the replies stay the same (said once)\n", p0, seq_id);
+    }
+
+    // nothing can refuse this one
+    common_context_seq_rm(ctx_dft, seq_id, -1, -1);
+}
+
 static void common_context_seq_cp(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
     llama_memory_seq_cp(mem, seq_id_src, seq_id_dst, p0, p1);
@@ -2486,7 +2502,7 @@ void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
     if (ctx_dft) {
-        common_context_seq_rm(ctx_dft, seq_id, p0, p1);
+        common_context_dft_seq_rm(ctx_dft, seq_id, p0, p1);
     }
 }
 
