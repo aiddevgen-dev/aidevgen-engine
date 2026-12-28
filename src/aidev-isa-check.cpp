@@ -49,10 +49,9 @@
 //    ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp's own `#ifdef _MSC_VER` branch) instead of
 //    colibri's GCC-only __builtin_cpu_supports/__builtin_cpu_init (kept for GCC/clang on
 //    Linux, in the #else branch below). AVX's OS-enabled state is read with xgetbv (the
-//    task's explicit instruction) -- cpu-feats.cpp's own score function does not check this
-//    ("FIXME: this does not check for OS support", line 264) and colibri's
-//    __builtin_cpu_supports already folds OS state into its answer on GCC/clang, so this is
-//    the one piece with no existing in-repo precedent to mirror.
+//    task's explicit instruction), and AVX, FMA, F16C and AVX2 count only when it is on, the same
+//    rule cpu-feats.cpp's own score function uses to choose the library. (colibri's
+//    __builtin_cpu_supports already folds OS state into its answer on GCC/clang.)
 //  - the LOAD_FAIL / SERVE server-mode message (cpu_check.h:139-148) was not ported: left for
 //    a follow-up if the coordinator wants this build's server tool to report it the same way.
 #include "aidev-isa-check.h"
@@ -63,6 +62,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
 #define AIDEV_ISA_CHECK_X86 1
@@ -79,6 +79,7 @@
 namespace {
 
 struct aidev_isa_cpu_features {
+    bool avx     = false;
     bool fma     = false;
     bool f16c    = false;
     bool avx2    = false;
@@ -116,37 +117,46 @@ static unsigned long long aidev_isa_xgetbv(unsigned index) {
 }
 #endif
 
-aidev_isa_cpu_features aidev_isa_read_cpu_features() {
+// decides only by the given bits (CPUID leaf 1 ECX, leaf 7 EBX) and XCR0 (tests/test-aidev-cpu-score.cpp)
+aidev_isa_cpu_features aidev_isa_features_from_bits(unsigned ecx1, unsigned ebx7, unsigned long long xcr0) {
     aidev_isa_cpu_features f;
+    // XCR0: bit1 SSE, bit2 AVX(YMM); AVX/AVX2/FMA/F16C all need the OS to save YMM state.
+    // Without OSXSAVE (leaf 1 ECX bit 27) XCR0 cannot be read and nothing counts as switched on.
+    const bool osxsave = (ecx1 & (1u << 27)) != 0;
+    const bool os_avx = osxsave && (xcr0 & 0x6) == 0x6;
+    // + bit5 opmask, bit6 ZMM_Hi256, bit7 Hi16_ZMM: AVX-512 needs those saved too.
+    const bool os_avx512 = os_avx && (xcr0 & 0xE0) == 0xE0;
+
+    f.avx     = os_avx    && (ecx1 & (1u << 28)) != 0;
+    f.fma     = os_avx    && (ecx1 & (1u << 12)) != 0;
+    f.f16c    = os_avx    && (ecx1 & (1u << 29)) != 0;
+    f.avx2    = os_avx    && (ebx7 & (1u << 5))  != 0;
+    f.avx512f = os_avx512 && (ebx7 & (1u << 16)) != 0;
+    f.bmi2    = (ebx7 & (1u << 8)) != 0; // BMI2 has no XSAVE component
+    return f;
+}
+
+aidev_isa_cpu_features aidev_isa_read_cpu_features() {
     int regs[4] = {0, 0, 0, 0};
     aidev_isa_cpuid(0, 0, regs);
     const int max_leaf = regs[0];
     if (max_leaf < 1) {
-        return f; // no CPUID leaf 1 at all: nothing below applies (not a realistic x86-64 CPU)
+        return {}; // no CPUID leaf 1 at all: nothing below applies (not a realistic x86-64 CPU)
     }
     aidev_isa_cpuid(1, 0, regs);
     const unsigned ecx1 = (unsigned) regs[2];
-    f.fma  = (ecx1 & (1u << 12)) != 0;
-    f.f16c = (ecx1 & (1u << 29)) != 0;
-    const bool osxsave = (ecx1 & (1u << 27)) != 0;
 
     unsigned long long xcr0 = 0;
-    if (osxsave) {
+    if ((ecx1 & (1u << 27)) != 0) { // OSXSAVE: without it xgetbv itself faults
         xcr0 = aidev_isa_xgetbv(0);
     }
-    // XCR0: bit1 SSE, bit2 AVX(YMM); AVX2/FMA/F16C all need the OS to save YMM state.
-    const bool os_avx = (xcr0 & 0x6) == 0x6;
-    // + bit5 opmask, bit6 ZMM_Hi256, bit7 Hi16_ZMM: AVX-512 needs those saved too.
-    const bool os_avx512 = os_avx && (xcr0 & 0xE0) == 0xE0;
 
+    unsigned ebx7 = 0;
     if (max_leaf >= 7) {
         aidev_isa_cpuid(7, 0, regs);
-        const unsigned ebx7 = (unsigned) regs[1];
-        f.avx2    = os_avx    && (ebx7 & (1u << 5))  != 0;
-        f.avx512f = os_avx512 && (ebx7 & (1u << 16)) != 0;
-        f.bmi2    = (ebx7 & (1u << 8)) != 0; // BMI2 has no XSAVE component
+        ebx7 = (unsigned) regs[1];
     }
-    return f;
+    return aidev_isa_features_from_bits(ecx1, ebx7, xcr0);
 }
 
 // aidevgenengine: look up one named feature in the NULL-terminated array
@@ -163,6 +173,26 @@ bool aidev_isa_backend_has_feature(const ggml_backend_feature * features, const 
         }
     }
     return false;
+}
+
+// the instruction sets the loaded CPU backend needs and `have` lacks, separated by spaces
+std::string aidev_isa_missing(const ggml_backend_feature * features, const aidev_isa_cpu_features & have) {
+    struct need_t { bool build; bool cpu; const char * name; };
+    const need_t needs[] = {
+        { aidev_isa_backend_has_feature(features, "AVX"),     have.avx,     "avx"     },
+        { aidev_isa_backend_has_feature(features, "FMA"),     have.fma,     "fma"     },
+        { aidev_isa_backend_has_feature(features, "F16C"),    have.f16c,    "f16c"    },
+        { aidev_isa_backend_has_feature(features, "AVX2"),    have.avx2,    "avx2"    },
+        { aidev_isa_backend_has_feature(features, "AVX512"),  have.avx512f, "avx512f" },
+        { aidev_isa_backend_has_feature(features, "BMI2"),    have.bmi2,    "bmi2"    },
+    };
+    std::string missing;
+    for (const auto & n : needs) {
+        if (n.build && !n.cpu) {
+            missing += (missing.empty() ? "" : " ") + std::string(n.name);
+        }
+    }
+    return missing;
 }
 
 } // namespace
@@ -232,25 +262,8 @@ void aidev_isa_check() {
         fprintf(stderr, "aidevgenengine: release %s\n", AIDEVGEN_VERSION);
     }
 
-    const aidev_isa_cpu_features have = aidev_isa_read_cpu_features();
-    struct need_t { bool build; bool cpu; const char * name; };
-    const need_t needs[] = {
-        { aidev_isa_backend_has_feature(features, "FMA"),     have.fma,     "fma"     },
-        { aidev_isa_backend_has_feature(features, "F16C"),    have.f16c,    "f16c"    },
-        { aidev_isa_backend_has_feature(features, "AVX2"),    have.avx2,    "avx2"    },
-        { aidev_isa_backend_has_feature(features, "AVX512"),  have.avx512f, "avx512f" },
-        { aidev_isa_backend_has_feature(features, "BMI2"),    have.bmi2,    "bmi2"    },
-    };
-    char missing[128] = "";
-    for (const auto & n : needs) {
-        if (n.build && !n.cpu) {
-            if (missing[0]) {
-                strncat(missing, " ", sizeof(missing) - strlen(missing) - 1);
-            }
-            strncat(missing, n.name, sizeof(missing) - strlen(missing) - 1);
-        }
-    }
-    if (missing[0] == 0) {
+    const std::string missing = aidev_isa_missing(features, aidev_isa_read_cpu_features());
+    if (missing.empty()) {
         return; // every instruction set the loaded CPU backend needs is present
     }
     // In a GGML_BACKEND_DL build this should be unreachable (the loader already would not have
@@ -258,12 +271,13 @@ void aidev_isa_check() {
     // it anyway means the loader's own feature detection disagrees with this file's independent
     // cpuid read, which is exactly the "genuinely unusable" case worth failing closed for.
     fprintf(stderr,
-            "aidevgenengine: this processor has no %s, which the loaded CPU backend was built "
-            "assuming (likely a native -march=native / /arch:AVX2-or-similar build run on a "
-            "different, older machine than it was built on); running it here would crash with an "
+            "aidevgenengine: this processor has no %s (or the operating system has not switched "
+            "it on), which the loaded CPU backend was built assuming (likely a native "
+            "-march=native / /arch:AVX2-or-similar build run on a different, older machine than "
+            "it was built on); running it here would crash with an "
             "illegal instruction instead of a useful error. Rebuild for this CPU with a lower "
             "target instruction set, or set AIDEV_ISA_CHECK=0 to skip this check.\n",
-            missing);
+            missing.c_str());
     fflush(stderr);
     exit(1);
 #endif

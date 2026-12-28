@@ -13,6 +13,7 @@
 #include "launcher-ui.h"
 #include "aidev-plan-test.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -477,6 +478,7 @@ static void test_help_pages() {
   Full chat:  aidevgen says so. Start a new chat, or start aidevgen with a larger --context.
   Example:    aidevgen --model kiwi --context 64k
 )");
+    all_later_defaults_off(); // the page with V126_VULKAN_4BIT off, whatever the constant says
     CHECK_EQ_STR(help_topic_text("chat-bits"), R"(--chat-bits N     how finely the chat memory is stored: 4, 8 or 16 bits
 
   --chat-bits 4      the smallest chat memory
@@ -491,6 +493,24 @@ static void test_help_pages() {
   Not NVIDIA: a graphics card of another make keeps 16.
   Example:    aidevgen --model kiwi --chat-bits 16
 )");
+    // v1.2.6, V126_VULKAN_4BIT on: the one row that changes
+    aidev_plan::defaults_in_use().vulkan_4bit = true;
+    CHECK_EQ_STR(help_topic_text("chat-bits"), R"(--chat-bits N     how finely the chat memory is stored: 4, 8 or 16 bits
+
+  --chat-bits 4      the smallest chat memory
+  --chat-bits 8      in between
+  --chat-bits 16     the largest chat memory; earlier versions always used it
+
+  Left out:   4 for every profile except exact, which keeps 16.
+  Gives:      less memory for the same chat (4: about half of 16 or less), so a longer chat fits.
+  Costs:      with 4 or 8 a graphics card is a little slower, and replies can be worded differently.
+              We measured no loss of quality.
+  exact:      with 4 or 8 its replies can differ from the model's own output.
+  Not NVIDIA: a graphics card of another make gets the same default. That was tested on one
+              NVIDIA card driven through Vulkan, not on an AMD or Intel card.
+  Example:    aidevgen --model kiwi --chat-bits 16
+)");
+    all_later_defaults_off();
     CHECK_EQ_STR(help_topic_text("CHAT-BITS"), help_topic_text("chat-bits"));
     CHECK_EQ_STR(help_topic_text("--chat-bits"), help_topic_text("chat-bits"));
     CHECK_EQ_STR(closest_help_topic("chatbits"), "chat-bits");
@@ -513,6 +533,12 @@ static void test_help_pages() {
   No card:    gpu and hybrid run on the processor then. aidevgen says so.
   Example:    aidevgen --model kiwi --where cpu
 )");
+
+    // the profile that aidevgen picks: for a long chat it can be balanced on an NVIDIA card too (make_plan)
+    CHECK(has(help_topic_text("profile"), R"(
+  Left out:   exact when an NVIDIA graphics card does the work, else balanced. A long chat can get
+              balanced there too, when exact has too little room for it.
+)"));
 
     // every option has a page, all in one layout: what it is, "Left out:", "Example:" as the last line
     const std::vector<option_row> rows = hand_rows();
@@ -1069,8 +1095,11 @@ static void test_context() {
 
     CHECK_EQ_STR(chat_nearly_full_text(7100, 8192),
                  "This chat is nearly full (7,100 of 8,192 tokens). Start a new chat soon, or start aidevgen with a larger --context.");
+    // v1.2.6: with several chats open it need not be the one that a person looks at
     CHECK_EQ_STR(chat_full_text(8192),
-                 "This chat is full (8,192 tokens). Start a new chat, or start aidevgen with a larger --context.");
+                 "A chat is full (8,192 tokens) and its reply was cut. With several chats open it may not be the one on screen. "
+                 "Start a new chat there, or start aidevgen with a larger --context.");
+    CHECK(!has(chat_full_text(8192), "This chat"));
     CHECK(has(chat_nearly_full_text(999, 1048576), "(999 of 1,048,576 tokens)"));
     // the sentence of v1.2.4, word for word, where the processor works; a card starts and may stop later
     const auto one_line = [](std::string s) { // the wrapped sentence back on one line
@@ -1925,7 +1954,8 @@ static void test_v125_json() {
     const std::string SPEED = R"({"event":"speed","tokens_per_second":92.7})";
     const std::string NEARLY = R"({"event":"warning","code":"chat_nearly_full","used":1815,"limit":2048})";
     const std::string FULL =
-        R"({"event":"error","code":"chat_full","message":"This chat is full (2,048 tokens). Start a new chat, or start aidevgen with a larger --context."})";
+        // v1.2.6: the sentence is new, the event, its code and its fields are those of v1.2.4
+        R"({"event":"error","code":"chat_full","message":"A chat is full (2,048 tokens) and its reply was cut. With several chats open it may not be the one on screen. Start a new chat there, or start aidevgen with a larger --context."})";
     const std::string STOPPED = R"({"event":"stopped","exit_code":0})";
     const std::string BENCHMARK =
         R"({"event":"benchmark","tokens_per_second":98.2,"setup":{"model":"kiwi","where":"gpu","profile":"exact","context":8192,"chats":1,"quality":"good","answer":"full_speed","speed_estimate":76.1,"downloaded":true,"command":"aidevgen --model kiwi --where gpu --profile exact"}})";
@@ -1948,7 +1978,7 @@ static void test_v125_json() {
     std::vector<std::string> added = added_to(PLAN, json_plan(pc, s));
     CHECK(added == std::vector<std::string>({ "setup:" + SETUP_ADDED }));
     CHECK(added_to(STARTING, json_starting("kiwi", 8133)).empty());
-    CHECK(added_to(READY, json_ready(s, 8133)) == std::vector<std::string>({ ":chat_bits" }));
+    CHECK(added_to(READY, json_ready(s, 8133)) == std::vector<std::string>({ ":chat_bits,chat_store,chat_store_limit_gb" }));
     CHECK(added_to(SPEED, json_speed(92.7)).empty());
     CHECK(added_to(NEARLY, json_chat_nearly_full(1815, 2048)).empty());
     CHECK(added_to(FULL, json_error("chat_full", chat_full_text(2048))).empty());
@@ -1998,10 +2028,202 @@ static void test_v125_json() {
     CHECK(has(json_setup(n), "\"command\":\"" + setup_command(n) + "\",\"chat_bits\":4,\"longest_chat\":524288,"
                              "\"speed_estimate_full_chat\":41.3,\"reading_speed_estimate\":905.0,\"gave_up\":[\"one_guess\",\"batch_512\"],"
                              "\"may_not_start\":true,\"low_page_file\":true,\"speed_source\":\"measured\"}"));
-    CHECK(has(json_ready(n, 8080), "\"chats\":1,\"chat_bits\":4}"));
+    CHECK(has(json_ready(n, 8080), "\"chats\":1,\"chat_bits\":4,\"chat_store\":\"\",\"chat_store_limit_gb\":0.0}"));
     // in "choices" the new fields come after n and recommended, at the end of each setup
     plan_result one = plan_of({ n });
     CHECK(has(json_choices(pc, one, { 0 }), "\",\"n\":1,\"recommended\":true,\"chat_bits\":4,"));
+}
+
+//
+// v1.2.6
+//
+
+static const char * const STORE_DIR = "C:\\models\\models--aidevgen--Kiwi-Qwen4-35B-A3B-1bit-GGUF\\chats";
+
+static void test_v126_help() {
+    // the main help: every line it had is there still, in the same order; four new lines
+    const std::vector<std::string> now = lines_of(help_text_v2());
+    std::vector<option_row>        before;
+    for (const auto & r : launcher_options()) {
+        if (r.name != "--chat-store" && r.name != "--chat-store-size" && r.name != "--self-measure") {
+            before.push_back(r);
+        }
+    }
+    size_t                   at = 0;
+    std::vector<std::string> added;
+    const std::vector<std::string> old = lines_of(help_text_from(before));
+    for (const auto & l : now) {
+        if (at < old.size() && l == old[at]) {
+            ++at;
+        } else {
+            added.push_back(l);
+        }
+    }
+    CHECK(at == old.size());
+    CHECK(added == std::vector<std::string>({
+        "  --chat-store FOLDER  keeps finished chats in this folder; off = not on the drive",
+        "  --chat-store-size N  the most drive space for finished chats, like 20g or 500m",
+        "  --self-measure       with --json, run the short speed check at a first start too",
+    }));
+
+    // the pages of the new options, in the layout of every page
+    for (const std::string topic : { "chat-store", "chat-store-size", "self-measure" }) {
+        const std::string page = help_topic_text(topic);
+        check_text(page);
+        const std::vector<std::string> lines = lines_of(page);
+        CHECK(lines.size() > 4 && lines[1].empty() && lines.back().empty());
+        CHECK(page.rfind("--" + topic, 0) == 0 && has(lines[0], "     "));
+        CHECK(has(page, "\n  Left out:   "));
+        CHECK(lines.size() > 2 && lines[lines.size() - 2].rfind("  Example:    aidevgen --", 0) == 0);
+        for (const auto & word : option_words(page)) {
+            const auto & rows = launcher_options();
+            CHECK(std::any_of(rows.begin(), rows.end(), [&](const option_row & o) { return o.name == word; }));
+        }
+        CHECK_EQ_STR(help_topic_text("--" + topic), page);
+        CHECK_EQ_STR(closest_help_topic(topic), topic);
+    }
+    CHECK_EQ_STR(help_topic_text("chat-store-size"), R"(--chat-store-size N     the most drive space for finished chats
+
+  --chat-store-size 20g    20 GB
+  --chat-store-size 500m   500 MB
+
+  Left out:   what is free on that drive at the start, less 16 GB or a tenth of the drive, whichever
+              is more.
+  One chat:   about 0.3 GB for a full 8k chat and 0.9 GB for a full 64k chat, with the usual 4 bit
+              chat memory. These are estimates.
+  Full:       aidevgen deletes no chat by itself. A chat that finds no room is not written; it is
+              read again when you go on with it. That is slower, and nothing is lost.
+  Folder:     see aidevgen --help chat-store.
+  Example:    aidevgen --model kiwi --chat-store-size 20g
+)");
+    CHECK(has(help_topic_text("chat-store"), "\n  --chat-store off     keeps nothing on the drive\n"));
+    CHECK(has(flat(help_topic_text("chats")), "N a whole number from 1 to 8 auto 2 when this PC has the memory for a second chat"));
+    CHECK(has(flat(help_topic_text("help")), "New pages: chat-store, chat-store-size, self-measure. Pages: model, where,"));
+    // the older names still find their page
+    CHECK_EQ_STR(closest_help_topic("chat"), "chats");
+    CHECK_EQ_STR(closest_help_topic("chatbits"), "chat-bits");
+    CHECK_EQ_STR(closest_help_topic("chatstore"), "chat-store");
+}
+
+static void test_v126_store_on_screen() {
+    plan_result plan = plan_16();
+    const std::string without       = screen_text(pc_16(), plan);
+    const std::string without_table = math_text(pc_16(), plan);
+    const std::string without_start = start_text(plan.setups[0]);
+    CHECK_EQ_STR(chat_store_text(plan.setups[0]), "");
+    CHECK_EQ_STR(chat_store_small_text(plan.setups[0]), "");
+
+    for (auto & s : plan.setups) {
+        s.chat_bits = 4;
+        set_chat_store(s, STORE_DIR, 137932);
+    }
+    const std::string store = std::string("Finished chats are kept on the drive, up to 134.7 GB, in this folder:\n") + STORE_DIR;
+    CHECK_EQ_STR(chat_store_text(plan.setups[0]), store);
+    CHECK_EQ_STR(chat_store_small_text(plan.setups[0]), "");
+    // the start screen: two more lines, everything else as it was
+    std::string screen = screen_text(pc_16(), plan);
+    const std::string on_screen_lines = std::string("   Finished chats are kept on the drive, up to 134.7 GB, in this folder:\n   ") + STORE_DIR + "\n";
+    const size_t at = screen.find(on_screen_lines);
+    CHECK(at != std::string::npos && has(screen, on_screen_lines + "   Same as typing:  "));
+    if (at != std::string::npos) {
+        CHECK_EQ_STR(screen.erase(at, on_screen_lines.size()), without);
+    }
+    CHECK_EQ_STR(start_text(plan.setups[0]), without_start + "\n" + store);
+    // the table names it once, above the rows
+    std::string table = math_text(pc_16(), plan);
+    const size_t row = table.find(store + "\n");
+    CHECK(row != std::string::npos && table.find("Finished chats", row + 1) == std::string::npos);
+    CHECK(!has(table, "every AI model has a folder of its own"));
+    if (row != std::string::npos) {
+        CHECK_EQ_STR(without_command(table.erase(row, store.size() + 1)), without_command(without_table));
+    }
+    set_chat_store(plan.setups[1], "C:\\models\\other\\chats", 137932);
+    CHECK(has(math_text(pc_16(), plan), store + "\nThat is for the first setup below; every AI model has a folder of its own.\n"));
+
+    // a folder with spaces or longer than the window is never cut into lines
+    const std::string deep = "C:\\" + std::string(70, 'a') + " b\\" + std::string(70, 'c') + " d\\chats";
+    set_chat_store(plan.setups[0], deep, 500);
+    CHECK(has(screen_text(pc_16(), plan), "up to 500 MB, in this folder:\n   " + deep + "\n"));
+
+    // no room for one full chat: one sentence
+    setup small     = plan.setups[0];
+    small.context   = 65536;
+    set_chat_store(small, STORE_DIR, 500);
+    CHECK(small.chat_store_small);
+    check_plain(chat_store_small_text(small));
+    CHECK_EQ_STR(flat(chat_store_small_text(small)),
+                 "The drive space for finished chats (500 MB) is smaller than one full chat (about 825 MB), so a long chat is not "
+                 "kept there; free space on the drive, or choose another folder with --chat-store.");
+}
+
+static void test_v126_long_chats_on_screen() {
+    // forgetting: both numbers, in plain words
+    plan_result plan = plan_16();
+    for (auto & s : plan.setups) {
+        s.chat_bits   = 4;
+        s.context     = 1048576;
+        s.chat_memory = 131072;
+        s.chat_length = 1048576;
+    }
+    const std::string both = "Looks back 128k tokens word for word, the chat can go on to 1m.";
+    const std::string screen = screen_text(pc_16(), plan);
+    check_plain(screen);
+    CHECK(has(screen, "\n   " + both + "\n") && !has(screen, "Remembers"));
+    CHECK(has(start_text(plan.setups[0]), "\n" + both));
+    const std::string table = math_text(pc_16(), plan);
+    check_plain(table);
+    CHECK(has(table, "\n     " + both + "\n"));
+    CHECK(has(flat(table), "It takes about 1.2 GB of memory")); // what is kept, not the whole length
+    // everything is kept (also always with exact): the words of v1.2.5
+    for (auto & s : plan.setups) {
+        s.chat_memory = 1048576;
+    }
+    CHECK(!has(screen_text(pc_16(), plan), "Looks back") && has(screen_text(pc_16(), plan), "Remembers about 790,000 words of a chat (1m)."));
+    CHECK(!has(math_text(pc_16(), plan), "Looks back"));
+    setup odd       = plan.setups[0];
+    odd.chat_memory = 100000;
+    CHECK(has(start_text(odd), "Looks back 100,000 tokens word for word, the chat can go on to 1m."));
+}
+
+static void test_v126_places() {
+    // --chats auto: the places that were started are the chats of every text and of "ready"
+    setup s  = plan_16().setups[0];
+    s.places = 2;
+    CHECK(has(screen_text(pc_16(), plan_of({ s })), "\n   2 chats at the same time. The speed is for all of them together.\n"));
+    CHECK(has(screen_text(pc_16(), plan_of({ s })), " --chats 2\n"));
+    CHECK(has(json_ready(s, 8080), "\"context\":8192,\"chats\":2,"));
+    CHECK(has(json_setup(s), "\"context\":8192,\"chats\":2,"));
+    CHECK(has(json_setup(s), " --chats 2\",\"chat_bits\""));
+    setup one  = s;
+    one.places = 1; // A2: the same lines as without --chats
+    setup left = s;
+    left.places = 0;
+    CHECK_EQ_STR(json_setup(one), json_setup(left));
+    CHECK_EQ_STR(json_ready(one, 8080), json_ready(left, 8080));
+    CHECK_EQ_STR(screen_text(pc_16(), plan_of({ one })), screen_text(pc_16(), plan_of({ left })));
+    // a table in which only some setups have a second place says it at those
+    setup other = plan_16().setups[1];
+    other.places = 1;
+    const std::string mixed = math_text(pc_16(), plan_of({ s, other }));
+    check_plain(mixed);
+    CHECK(has(mixed, "\n     2 chats at the same time. The speed is for all of them together.\n"));
+    CHECK(!has(mixed, "The speed is for all 2 chats together."));
+    CHECK(has(math_text(pc_16(), plan_of({ s, s })), "\nThe speed is for all 2 chats together."));
+}
+
+static void test_v126_ready() {
+    setup s = recorded("kiwi", place::gpu, "exact", 2048, 76.1);
+    set_chat_store(s, STORE_DIR, 137932);
+    CHECK(has(json_ready(s, 8133), ",\"chats\":1,\"chat_bits\":16,\"chat_store\":"
+                                   "\"C:\\\\models\\\\models--aidevgen--Kiwi-Qwen4-35B-A3B-1bit-GGUF\\\\chats\",\"chat_store_limit_gb\":134.7}"));
+    // no other event has it, and no other event changes with it
+    setup none = s;
+    set_chat_store(none, "", 0);
+    CHECK_EQ_STR(json_setup(s), json_setup(none));
+    CHECK_EQ_STR(json_plan(pc_recorded(), s), json_plan(pc_recorded(), none));
+    CHECK_EQ_STR(json_retry(s), json_retry(none));
+    set_chat_store(s, "C:/caf\xC3\xA9", 500);
+    CHECK(has(json_ready(s, 8133), "\"chat_store\":\"C:/caf\\u00e9\",\"chat_store_limit_gb\":0.5}"));
 }
 
 int main(int argc, char ** argv) {
@@ -2039,5 +2261,10 @@ int main(int argc, char ** argv) {
     test_v125_math();
     test_v125_screens();
     test_v125_json();
+    test_v126_help();
+    test_v126_store_on_screen();
+    test_v126_long_chats_on_screen();
+    test_v126_places();
+    test_v126_ready();
     return test_summary("test-aidevgen-launcher-ui");
 }

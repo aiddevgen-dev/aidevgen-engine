@@ -105,15 +105,18 @@ static void test_arch_check() {
 }
 
 // The numbers themselves, so that a switch dropped from both lists by mistake is noticed, and the default of
-// AIDEV_KV_LAZY per system: on for Windows, KV_LAZY_DEFAULT_LINUX for Linux, off elsewhere.
+// AIDEV_KV_LAZY per system: on for Windows, V126_LAZY_ON_LINUX for Linux (false = as before v1.2.6), off elsewhere.
 static void test_counts() {
 #if defined(_WIN32)
     CHECK(KV_LAZY_DEFAULT);
     CHECK(BASE_FLAGS.size() == 16 && ALL_FLAGS.size() == 23);
 #elif defined(__linux__)
-    CHECK(KV_LAZY_DEFAULT == KV_LAZY_DEFAULT_LINUX);
+    CHECK(KV_LAZY_DEFAULT == V126_LAZY_ON_LINUX);
+    CHECK((int) BASE_FLAGS.size() == (V126_LAZY_ON_LINUX ? 16 : 15));
+    CHECK((int) ALL_FLAGS.size() == (V126_LAZY_ON_LINUX ? 23 : 22));
 #else
     CHECK(!KV_LAZY_DEFAULT);
+    CHECK(BASE_FLAGS.size() == 15 && ALL_FLAGS.size() == 22);
 #endif
     CHECK((int) BASE_FLAGS.size() == N_BASE);
     CHECK((int) ALL_FLAGS.size() == N_ALL);

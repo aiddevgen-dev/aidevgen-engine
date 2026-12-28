@@ -3,6 +3,7 @@
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
+#include "server-chat-store.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
@@ -800,6 +801,15 @@ struct server_slot {
     mutable bool        had_error = false;
     mutable std::string last_error_msg;
 
+    // forgetting, see server-forget.h: off unless AIDEV_CHAT_LENGTH lets a chat get longer than n_ctx
+    server_forget_limits forget;
+
+    // the task may go on when the chat memory is full. only a text chat: with media, tokens and positions are not the same
+    bool forgets() const {
+        return forget.on() && task && task->tokens.n_media() == 0 &&
+            (task->type == SERVER_TASK_TYPE_COMPLETION || task->type == SERVER_TASK_TYPE_INFILL);
+    }
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -882,9 +892,11 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, forget.chat_max(n_ctx));
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+        } else {
+            forget.refused = false; // another chat has the slot now
         }
 
         return res;
@@ -898,6 +910,9 @@ struct server_slot {
         prompt.clear();
 
         shares_cells = false;
+
+        // a refusal counts for the request that met it (see reset()), and never for another chat
+        forget.refused = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -945,6 +960,10 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+
+        // a refusal of the chat memory counts for the request that met it. the next request in this slot may forget again: it
+        // can be another chat, and not every way to another chat goes through prompt_clear() or prompt_load()
+        forget.refused = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1095,7 +1114,7 @@ struct server_slot {
     }
 
     bool has_budget() const {
-        return n_predict_max == -1 || n_remaining() > 0;
+        return (n_predict_max == -1 || n_remaining() > 0) && !server_forget_reply_full(forget, forgets(), stats.n_gen);
     }
 
     bool is_processing() const {
@@ -1127,10 +1146,16 @@ struct server_slot {
             return 0;
         }
 
+        // aidevgenengine (v1.2.6): this request wants no guesses. the same as a step without room for one: the main model
+        // reads one token, and common_speculative_process() still gives it to the drafting side, whose memory stays in step
+        if (task->params.no_guess) {
+            return 0;
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        int n_draft_max = server_forget_n_free(forget, forgets(), prompt.tokens.hole, n_ctx, prompt.n_tokens()) - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -1419,6 +1444,10 @@ struct server_slot {
             }
         }
 
+        if (forget.on()) {
+            res["forgotten_tokens"] = prompt.tokens.hole.size();
+        }
+
         return res;
     }
 
@@ -1428,6 +1457,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        other.forget.refused = forget.refused; // it is the same chat there
     }
 
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
@@ -1448,6 +1478,8 @@ struct server_slot {
 
         shares_cells       = true;
         other.shares_cells = true;
+
+        other.forget.refused = forget.refused; // it is the start of the same chat there
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1461,6 +1493,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.forget.refused = forget.refused; // it is the same chat there
         other.init_sampler();
     }
 };
@@ -1764,6 +1797,7 @@ private:
     }
 
     void destroy() {
+        chat_store_flush();
         flush_prompt_cache();
 
         spec.reset();
@@ -2214,6 +2248,11 @@ private:
             }
         }
 
+        // forgetting does not shift, but a chat that is shifted needs none
+        auto forget = server_forget_from_env(params_base.dld_profile, !params_base.ctx_shift && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO,
+                n_ctx_slot(), n_ctx_train, llama_n_batch(ctx_tgt), llama_memory_seq_rm_keep_newest(llama_get_memory(ctx_tgt)));
+        server_forget_rule_from_env(forget, ctx_tgt);
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -2223,6 +2262,7 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+            slot.forget  = forget;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2246,6 +2286,10 @@ private:
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
+                }
+                // only noted here: some callers clear the slot after this, update_slots() writes the chat
+                if (slot.task) {
+                    server_chat_store_on_release(slot.id, *slot.task, slot.stats.n_prompt_processed > 0 || slot.stats.n_gen > 0);
                 }
             };
 
@@ -2324,6 +2368,9 @@ private:
             }
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+
+        // v1.2.6: finished chats on the drive, only with AIDEV_CHAT_STORE_DIR
+        server_chat_store_open(params_base, ctx_tgt, ctx_dft, mctx != nullptr);
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
@@ -2511,7 +2558,7 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
+            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.forget.chat_max(slot.n_ctx) };
 
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
@@ -2524,6 +2571,39 @@ private:
             res.push_back(info);
         }
         return res;
+    }
+
+    // what every place works on right now. who reads the reply is not known here, see server_stream_before_defer()
+    std::vector<server_place> get_places() const {
+        std::vector<server_place> res;
+        for (const server_slot & slot : slots) {
+            server_place place;
+            place.id_slot = slot.id;
+            if (slot.is_processing() && slot.task) {
+                const slot_state state = slot.state == SLOT_STATE_PREEMPTED ? slot.preempt_state : slot.state;
+
+                place.busy            = true;
+                place.id              = slot.task->params.oaicompat_cmpl_id;
+                place.stream          = slot.task->params.stream;
+                place.writing         = state == SLOT_STATE_GENERATING;
+                place.tokens_written  = (int64_t) slot.stats.n_gen;
+                place.seconds_running = slot.t_processing_started < 0 ? 0.0 : (ggml_time_us() - slot.t_processing_started) / 1e6;
+                place.max_tokens      = slot.task->params.n_predict;
+            }
+            res.push_back(std::move(place));
+        }
+        return res;
+    }
+
+    // call right before a request is put aside because no place is free
+    // returns true if the request got its answer instead and must not be put aside
+    bool answer_before_defer(const server_task & task) {
+        auto res = server_stream_before_defer(task, queue_tasks.queue_tasks_deferred_size(), [this]() { return get_places(); });
+        if (res == nullptr) {
+            return false;
+        }
+        queue_results.send(std::move(res));
+        return true;
     }
 
     // the tasks that can give or take the start of a prompt
@@ -2613,6 +2693,120 @@ private:
 
             slot.state = SLOT_STATE_STARTED;
         }
+    }
+
+    // v1.2.6: finished chats on the drive (server-chat-store.h). without a store all of these do nothing
+
+    server_chat_place chat_store_place(server_slot & slot) {
+        return { slot.id, ctx_tgt, ctx_dft, spec.get(), slot.prompt };
+    }
+
+    // writes the chat of an idle slot. only when it is on the drive the slot is cleared and its memory given back
+    void chat_store_put(server_slot & slot, bool retry, bool busy = false) {
+        if (server_chat_store_put(chat_store_place(slot), retry, busy)) {
+            slot.prompt_clear();
+            slot.mem.give_back(slot.id);
+        }
+    }
+
+    // a slot is working that must not wait for the drive, only with AIDEV_CHAT_STORE_ASYNC
+    bool chat_store_busy() const {
+        return server_chat_store_get().async() && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); });
+    }
+
+    // writes the chats whose reply has just ended
+    void chat_store_finished(int id_slot_skip = -1) {
+        const bool busy = chat_store_busy();
+        if (server_chat_store_get().enabled()) {
+            for (auto & slot : slots) {
+                if (slot.id != id_slot_skip && !slot.is_processing() && server_chat_store_get().get_place(slot.id).pending) {
+                    chat_store_put(slot, false, busy);
+                }
+            }
+        }
+        // also when the store is off since then: the tasks that waited for the write go on
+        if (server_chat_store_get().async() && server_chat_store_get().job_ended(!busy)) {
+            queue_tasks.pop_deferred_tasks(-1);
+        }
+    }
+
+    // true if the task must wait until a chat is on the drive, the other slots go on meanwhile (AIDEV_CHAT_STORE_ASYNC)
+    bool chat_store_waits(server_slot & slot, const server_task & task) {
+        if (!chat_store_busy() || server_chat_store_goes_on(slot.id, slot.prompt.tokens, task)) {
+            return false;
+        }
+        chat_store_finished();
+        return server_chat_store_waits(slot.id, slot.n_ctx, task) || std::any_of(slots.begin(), slots.end(), [&](const server_slot & cur) {
+            return cur.id != slot.id && !cur.is_processing() && server_chat_store_waits_for(cur.id, cur.prompt, task);
+        });
+    }
+
+    // before the slots are gone: also the chats that found no room until now
+    void chat_store_flush() {
+        server_chat_store_get().job_ended(true);
+        if (!server_chat_store_get().enabled() || ctx_tgt == nullptr) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                chat_store_put(slot, true);
+            }
+        }
+    }
+
+    // call only when the task is sure to launch on the slot
+    // true if the slot has the chat of this task now, the prompt cache is not needed then
+    bool chat_store_take(server_slot & slot, const server_task & task) {
+        auto & store = server_chat_store_get();
+        if (!store.enabled()) {
+            return false;
+        }
+
+        // a waiting task comes here right after the end of a reply, before update_slots() has written that chat
+        chat_store_finished(slot.id);
+
+        if (server_chat_store_goes_on(slot.id, slot.prompt.tokens, task)) {
+            return true;
+        }
+
+        // another chat needs the slot, so the one in it is written now or tried once more
+        chat_store_put(slot, !store.get_place(slot.id).pending);
+
+        const auto lora = get_task_lora(task);
+
+        std::string key;
+        if (task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt && are_lora_equal(lora, store.lora)) {
+            const bool can_cut = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0;
+
+            int n_have = slot.prompt.get_shareable_prefix(task.tokens, !can_cut);
+            if (prompt_cache) {
+                int   n_room = 0;
+                float f_keep = 0.0f;
+                if (prompt_cache->find_better(slot.prompt, task.tokens, lora, n_room, f_keep) != prompt_cache->states.cend()) {
+                    n_have = std::max(n_have, n_room);
+                }
+            }
+            key = store.find(task.tokens, n_have, slot.n_ctx, can_cut, slot.forget.on() ? slot.forget.n_chat : 0);
+        }
+        if (key.empty()) {
+            if (prompt_cache) {
+                store.set_place(slot.id, {}); // the prompt cache can put another chat there
+            }
+            return false;
+        }
+
+        // a chat that still found no room leaves its slot, the prompt cache can keep it
+        if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+        }
+        slot.prompt_clear();
+        store.set_place(slot.id, {});
+
+        if (!server_chat_store_take(chat_store_place(slot), key, task)) {
+            slot.prompt_clear(); // a load that failed can leave a part behind
+            return false;
+        }
+        return true;
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
@@ -2978,7 +3172,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && server_forget_chat_full(slot.forget, slot.forgets(), slot.prompt.tokens.hole, slot.n_ctx, slot.prompt.n_tokens())) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -3131,7 +3325,7 @@ private:
         slot.had_error      = true;
         slot.last_error_msg = error;
 
-        send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
+        send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.forgets() ? slot.forget.n_chat : slot.n_ctx);
     }
 
     void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
@@ -3189,6 +3383,7 @@ private:
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
             res->stats = slot.stats;
+            res->stats.n_forgotten = slot.forget.on() ? slot.prompt.tokens.hole.size() : -1;
         }
 
         queue_results.send(std::move(res));
@@ -3228,6 +3423,7 @@ private:
             res->tokens      = std::move(slot.generated_tokens);
         }
         res->stats           = slot.stats;
+        res->stats.n_forgotten = slot.forget.on() ? slot.prompt.tokens.hole.size() : -1;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
@@ -3494,6 +3690,7 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
+            chat_store_put(*slot, true); // a chat that found no room in the store until now
             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
             }
@@ -3926,6 +4123,12 @@ private:
             return false;
         }
 
+        // too long to stay whole in a chat memory that forgets: neither loaded nor marked for saving
+        if (!server_forget_prefix_file(slot.forget, slot.forgets(), {}, p)) {
+            SLT_TRC(slot, "resume: no prefix file for the first %d tokens, the chat memory keeps at most %d of them\n", p, slot.forget.n_start_max);
+            return false;
+        }
+
         const auto & tokens_full = slot.task->tokens.get_tokens();
         llama_tokens pre(tokens_full.begin(), tokens_full.begin() + p);
         if (std::find(pre.begin(), pre.end(), LLAMA_TOKEN_NULL) != pre.end()) {
@@ -4041,6 +4244,12 @@ private:
         slot.aidev_resume_save_at = -1;
 
         if (p <= 0 || (size_t) p > slot.task->tokens.size()) {
+            return;
+        }
+
+        // a part of the prefix is no longer in the chat memory: the file would be marked as complete all the same
+        if (!server_forget_prefix_file(slot.forget, slot.forgets(), slot.prompt.tokens.hole, p)) {
+            SLT_TRC(slot, "resume: the first %d tokens are not saved, %d of the chat are forgotten\n", p, slot.prompt.tokens.hole.size());
             return;
         }
 
@@ -4252,6 +4461,9 @@ private:
                     //
 
                     if (slot == nullptr) {
+                        if (answer_before_defer(task)) {
+                            break;
+                        }
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -4259,6 +4471,9 @@ private:
                     }
 
                     if (slot->is_processing()) {
+                        if (answer_before_defer(task)) {
+                            break;
+                        }
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -4271,14 +4486,28 @@ private:
                         size_t n_child_tasks = task.child_tasks.size();
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
+                            if (answer_before_defer(task)) {
+                                break;
+                            }
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
                             queue_tasks.defer(std::move(task));
                             break;
                         }
                     }
 
+                    if (chat_store_waits(*slot, task)) {
+                        SRV_DBG("a chat is being written to the drive, defer task, id_task = %d\n", id_task);
+                        queue_tasks.defer(std::move(task));
+                        if (!server_chat_store_get().is_writing()) {
+                            // the write ended while this task was looked at: nothing else would wake the task before another slot is released
+                            queue_tasks.pop_deferred_tasks(-1);
+                        }
+                        break;
+                    }
+
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    const bool has_chat = chat_store_take(*slot, task);
+                    if (plan.update_cache && prompt_cache && !has_chat) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -4536,7 +4765,7 @@ private:
 
                         server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
 
-                        if (restored.size() > (size_t) slot->n_ctx) {
+                        if (restored.size() > (size_t) slot->forget.chat_max(slot->n_ctx)) {
                             throw std::runtime_error("Restored prompt does not fit in the slot context");
                         }
 
@@ -4588,6 +4817,8 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    slot->mem.give_back(slot->id);
+                    server_chat_store_get().set_place(id_slot, {});
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -4837,6 +5068,8 @@ private:
         // AIDEV_SLOT_WATCHDOG_SEC is set - see check_slot_watchdog() above
         check_slot_watchdog();
 
+        chat_store_finished();
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -5044,6 +5277,126 @@ private:
         });
     }
 
+    // forgetting (server-forget.h): when the next batch does not fit the chat memory of the slot, its oldest tokens behind the
+    // protected start leave it. call before the batch is put together
+    // returns true if the context shift has nothing to do with this slot
+    bool forget_make_room(server_slot & slot) {
+        auto & hole = slot.prompt.tokens.hole;
+
+        if (!slot.forgets()) {
+            // a chat with a hole can be longer than n_ctx and still fit, process_token() ends its reply in time
+            return hole.size() > 0;
+        }
+
+        const auto &  lim    = slot.forget;
+        const int32_t n_task = slot.task->n_tokens();
+
+        int32_t n_have = slot.prompt.n_tokens();
+        int32_t n_add  = 0;
+
+        if (slot.state == SLOT_STATE_STARTED) {
+            if (n_task >= lim.n_chat) {
+                return true; // it is refused below, the chat in the slot stays as it is
+            }
+
+            // the prompt goes on at the last token shared with the slot, or at a saved state before it. the tokens after that
+            // point are removed before the batch is read, and going further back never needs more room
+            n_have = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+
+            // a chat from the prompt cache can have a hole: no cell behind it must be shifted (--cache-reuse)
+            slot.shares_cells |= hole.size() > 0;
+        }
+
+        auto kept = hole;
+        kept.cut(n_have);
+
+        switch (slot.state) {
+            case SLOT_STATE_STARTED:
+            case SLOT_STATE_PROCESSING_PROMPT:
+                n_add = server_forget_n_read(lim, kept, n_have, n_task);
+                if (n_add < lim.n_batch && (slot.n_tokens_split == -1 || slot.n_tokens_split > n_have + n_add)) {
+                    slot.n_tokens_split = n_have + n_add; // the batch of the prompt ends here, or at the end of the prompt
+                }
+                break;
+            case SLOT_STATE_PREEMPTED:
+                n_add = std::clamp((int32_t) slot.preempt_tokens.size() - n_have, 0, lim.n_batch);
+                break;
+            case SLOT_STATE_GENERATING:
+                n_add = std::min(1 + std::max((int32_t) slot.spec_draft.size(), common_speculative_n_max(spec.get())), lim.n_read);
+                break;
+            default:
+                return true;
+        }
+
+        const auto & saved = slot.prompt.checkpoints;
+
+        int32_t n_system = -1;
+        for (const auto & span : slot.task->params.message_spans.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                n_system = (int32_t) span.pos;
+                break;
+            }
+        }
+
+        const auto range = (lim.by_picks ? server_forget_plan_by_picks : server_forget_plan)(lim, kept, n_have, n_add,
+                server_forget_start(slot.task->params.n_keep, n_task, saved.empty() ? 0 : (int32_t) saved.front()->n_tokens, n_system));
+
+        if (!range.enough && slot.state == SLOT_STATE_STARTED) {
+            // a chat from a file that was made with a larger chat memory and a longer protected start: read it again
+            slot.prompt_clear();
+            return true;
+        }
+
+        if (range.empty()) {
+            return true;
+        }
+
+        if (lim.by_picks) {
+            const bool enough = server_forget_free_by_picks(ctx_tgt, ctx_dft, slot.id, n_have, range, hole);
+            slot.shares_cells |= hole.size() > 0;
+            if (enough) {
+                return true;
+            }
+            if (slot.state == SLOT_STATE_STARTED) {
+                // too few blocks may go for this request: read the chat again, as the first rule does when a start does not fit
+                slot.prompt_clear();
+                return true;
+            }
+        }
+
+        if (lim.by_picks || !server_forget_free(ctx_tgt, ctx_dft, slot.id, range.p0, range.p1)) {
+            if (lim.by_picks) {
+                SLT_WRN(slot, "the chat memory of this model cannot let %d of its least read tokens go: this reply ends when the chat memory is full, the next request can forget again\n",
+                        range.p1 - range.p0);
+            } else {
+                SLT_WRN(slot, "the chat memory of this model cannot let the tokens %d to %d go: this reply ends when the chat memory is full, the next request can forget again\n",
+                        range.p0, range.p1);
+            }
+            slot.forget.refused = true;
+
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT && n_task >= slot.n_ctx) {
+                // too long for the chat memory alone, it would have been refused at the start
+                send_error(slot,
+                           string_format("request (%d tokens) exceeds the available context size (%d "
+                                         "tokens), try increasing it",
+                                         n_task, slot.n_ctx),
+                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                slot.release();
+            }
+
+            // the reply goes on until the memory is full, as without forgetting
+            return true;
+        }
+
+        hole = range.hole;
+        slot.shares_cells = true;
+
+        SLT_INF(slot, "the chat memory is full: forgot the tokens %d to %d of the chat, %d in all, %d of %d tokens are in the memory\n",
+                range.p0, range.p1, hole.size(), n_have - hole.size(), slot.n_ctx);
+
+        return true;
+    }
+
     void pre_decode() {
         start_waiting_slots();
         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
@@ -5068,6 +5421,9 @@ private:
         iterate(slots, [&](server_slot & slot) {
             if (slot.task && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
+                return;
+            }
+            if (forget_make_room(slot)) {
                 return;
             }
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
@@ -5402,11 +5758,12 @@ private:
                                 return;
                             }
                         } else {
-                            if (slot.task->n_tokens() >= slot.n_ctx) {
+                            const int32_t n_chat_max = slot.forgets() ? slot.forget.n_chat : slot.n_ctx;
+                            if (slot.task->n_tokens() >= n_chat_max) {
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",
-                                                         slot.task->n_tokens(), slot.n_ctx),
+                                                         slot.task->n_tokens(), n_chat_max),
                                            ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                 slot.release();
                                 return;
@@ -6840,10 +7197,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
     auto res = create_response();
     auto completion_id = gen_chatcmplid();
+    server_chat_store_request chat_store_request(req, *res, completion_id);
     auto & rd = res->rd;
     auto & params = this->params;
 
-    res->set_req(&req); // will also set spipe if needed
+    res->set_req(&req, completion_id);
 
     if (!ctx_server.has_cap_chat()) {
         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
@@ -6976,10 +7334,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
+        res->start_session(); // will also set spipe if needed
+        auto first_result = rd.next([&res]() { return res->first_wait_over(); });
         if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
-            return res; // connection is closed
+            GGML_ASSERT(res->first_wait_over());
+            res->content_type = "text/event-stream"; // a stopped reply is an empty stream
+            return res; // connection is closed, or the reply was stopped
         }
 
         if (first_result->is_error()) {
@@ -8634,7 +8994,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 
 std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
     auto res = create_response();
-    res->set_req(&req); // will also set spipe if needed
+    res->set_req(&req);
 
     if (!ctx_server.has_cap_tts()) {
         res->error(format_error_response("this server does not support audio generation", ERROR_TYPE_NOT_SUPPORTED));
@@ -8779,10 +9139,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         res->data         = take_audio(tts_res);
         return res;
     } else {
-        auto first_result = rd.next(req.should_stop);
+        res->start_session(); // will also set spipe if needed
+        auto first_result = rd.next([&res]() { return res->first_wait_over(); });
         if (!first_result) {
-            GGML_ASSERT(req.should_stop());
-            return res; // connection is closed
+            GGML_ASSERT(res->first_wait_over());
+            res->content_type = content_type; // a stopped reply is an empty stream
+            return res; // connection is closed, or the reply was stopped
         }
         if (first_result->is_error()) {
             res->error(first_result->to_json());

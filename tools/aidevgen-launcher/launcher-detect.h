@@ -137,6 +137,23 @@ bool parse_cpu_list(const std::string & text, std::vector<int> & cpus);
 // fast ones the higher `capacity`. false (and `cpus` untouched) unless every cpu is in exactly one list
 bool apply_intel_hybrid(std::vector<linux_cpu_info> & cpus, const std::string & core_list, const std::string & atom_list);
 
+// v1.2.6: what the container (cgroup) that runs the launcher may use. in a container /proc/meminfo, /proc/cpuinfo
+// and /sys show the host
+struct container_limits {
+    uint64_t         mem_bytes  = 0; // 0 = no limit
+    int              quota_cpus = 0; // whole logical processors of the CPU-time limit, at least 1; 0 = no limit
+    std::vector<int> cpus;           // the logical processors it may run on; empty = not known
+};
+// reads the limits in the cgroup folder: the files of cgroup version 2, else those of version 1. a missing or
+// broken file is no limit
+container_limits read_container_limits(const std::string & dir = "/sys/fs/cgroup");
+
+// lowers hw's RAM and core counts to the limits, never raises one. online = the online logical processors,
+// topology = which core each of them is (empty when that could not be read). sets hw.ram_host_bytes and
+// hw.cores_host when the RAM or the cores were lowered
+void apply_container_limits(hw_info & hw, const container_limits & limits, const std::vector<int> & online,
+                            const std::vector<linux_cpu_info> & topology);
+
 // the folder llama-server saves models in (common/hf-cache.cpp get_cache_directory()); "" when not known
 std::string model_cache_dir(const std::function<std::string(const char *)> & getenv, bool windows);
 // "owner/name" -> "models--owner--name"

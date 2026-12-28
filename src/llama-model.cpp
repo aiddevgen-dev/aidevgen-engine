@@ -3861,7 +3861,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_idx        */ std::move(layers.idx),
             /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
             /* filter_attn_mmap  */ std::move(filter_attn_mmap),
-            /* n_ubatch          */ cparams.n_ubatch);
+            /* n_ubatch          */ cparams.n_ubatch,
+            /* pick_log          */ params.ctx_type != LLAMA_CONTEXT_TYPE_MTP); // drafting forgets what the main context forgets
     }
 
     return new llama_memory_hybrid(

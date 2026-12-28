@@ -2,6 +2,7 @@
 // v1.2.5: chat memory by precision, what a short card gives up, the longest chat. the numbers of v1.2.4 that changed
 // with the new chat memory: a 16 bit chat of 8192 tokens takes 37 MiB less on a card and 42 less in RAM, a 4 bit one
 // 142 and 166 less
+// v1.2.6: a chat that goes on past its memory, and the conditions of a second place
 // standalone build (no CMake tree needed), from the repository root:
 //   compile this file together with the plan's .cpp files (common/aidev-plan-*.cpp) and the launcher's pure
 //   .cpp files (tools/aidevgen-launcher/launcher-*.cpp except launcher-main.cpp), with -I common -I tests
@@ -1300,6 +1301,50 @@ static void test_end_of_a_reply() {
     CHECK(s.where == place::hybrid && s.card_cache_mib == 1848 && mib(s.card_for_full_speed) - SCREEN + 1848 + CACHE_SPARE == 8486);
 }
 
+// every expert is on the card, and the saved states of a long chat do not fit the RAM: that is no reason to be slow
+static void test_long_chat_on_a_large_card() {
+    // the smallest case of the sweep over made-up PCs: 8 GB leave 3996, the engine takes 2000 and a full chat 2036
+    pc_facts pc = pc_with(8, { card(16) });
+    const setup s = put(pc, "kiwi", place::gpu, "exact", 1, 131072);
+    CHECK(s.where == place::gpu && s.experts_on_card && s.ans == answer::full_speed && s.chat_over_ram && s.longest_chat == 65536);
+    CHECK_EQ_STR(s.in_memory, "everything");
+    CHECK_EQ_STR(s.reason, "Kiwi fits completely on the graphics card (16 GB). A chat length of 128k takes 3.2 GB of the card. When the chat is full "
+                           "it also takes 2.0 GB of RAM. That is more than this PC can spare, so it may stop before then. A smaller --context will "
+                           "not. Up to 64k fits in the memory of this PC.");
+    // the MiB where the warning ends
+    pc.ram_total = (uint64_t) (WINDOWS + 2000 + 2036) * MiB;
+    CHECK(put(pc, "kiwi", place::gpu, "exact", 1, 131072).ans == answer::full_speed && !put(pc, "kiwi", place::gpu, "exact", 1, 131072).chat_over_ram);
+    pc.ram_total -= MiB;
+    CHECK(put(pc, "kiwi", place::gpu, "exact", 1, 131072).ans == answer::full_speed && put(pc, "kiwi", place::gpu, "exact", 1, 131072).chat_over_ram);
+    // the same with a cache that holds all experts, on the card of another maker, and with two chats
+    const setup h = put(pc_with(8, { card(16) }), "kiwi", place::hybrid, "exact", 1, 131072);
+    CHECK(h.where == place::hybrid && h.card_cache_mib == row("kiwi").experts_mib && h.ans == answer::full_speed && h.chat_over_ram);
+    CHECK(put(pc_with(8, { card(24, 0, "Vulkan") }), "kiwi", place::gpu, "exact", 1, 131072).ans == answer::full_speed);
+    // on a hard disk the lookup table has no room in RAM, so it is slower there with every chat length
+    pc_facts disk = pc_with(8, { card(16) });
+    disk.model_drive = drive_kind::hdd;
+    CHECK(put(disk, "kiwi", place::gpu, "exact").ans == answer::slower);
+    CHECK(put(disk, "kiwi", place::gpu, "exact", 1, 131072).ans == answer::slower && put(disk, "kiwi", place::gpu, "exact", 1, 131072).chat_over_ram);
+    // 4 GB do not even hold the engine's own work space: very slow, as before
+    for (int c : { 8192, 131072 }) {
+        const setup f = put(pc_with(4, { card(24) }), "kiwi", place::gpu, "exact", 1, c);
+        CHECK(f.where == place::gpu && f.ans == answer::very_slow && f.chat_over_ram == (c > 8192));
+    }
+    // between them, where the work space just does not fit: very slow, and a chat that may go on keeps what it kept
+    pc_facts five = pc_with(8, { card(24) });
+    five.ram_total = (uint64_t) (WINDOWS + 1999) * MiB;
+    const setup v = put(five, "kiwi", place::gpu, "balanced", 1, 65536); // 1123 for the chat
+    CHECK(v.ans == answer::very_slow && !v.chat_over_ram && v.longest_chat == 65536);
+    five.ram_total += MiB;
+    CHECK(put(five, "kiwi", place::gpu, "balanced").ans == answer::full_speed);
+    CHECK(put(five, "kiwi", place::gpu, "balanced", 1, 65536).ans == answer::full_speed && put(five, "kiwi", place::gpu, "balanced", 1, 65536).chat_over_ram);
+    // a part of the experts is on the drive: this PC has no RAM for them beside the chat, so it stays very slow
+    const setup part = put(pc_with(8, { card(8) }), "kiwi", place::hybrid, "exact", 1, 131072);
+    CHECK(part.where == place::hybrid && part.card_cache_mib > 0 && part.ans == answer::very_slow);
+    // it is no longer the model to type for something faster: it may stop
+    CHECK(put(pc_with(8, { card(16) }), "durian", place::hybrid, "exact", 1, 131072).next.empty());
+}
+
 // RAM of the saved states of long chats, and how many are kept
 static void test_saved_states() {
     const pc_facts pc = pc_with(64, { card(48) });
@@ -1361,18 +1406,19 @@ static void test_saved_states() {
     const pc_facts eight = pc_with(8, { card(24) });
     const setup g64 = put(eight, "kiwi", place::gpu, "balanced", 1, 65536); // 1123 MiB
     CHECK(g64.ans == answer::full_speed && !g64.model_mapped && g64.saved_states == 2 && !g64.chat_over_ram);
+    // the card holds every expert, so a reply is as fast as with a short chat. what does not fit is a warning: it may stop
     const setup g128 = put(eight, "kiwi", place::gpu, "balanced", 1, 131072); // 2106
-    CHECK(g128.where == place::gpu && g128.ans == answer::very_slow && !g128.chat_over_ram && g128.longest_chat >= 131072);
+    CHECK(g128.where == place::gpu && g128.ans == answer::full_speed && g128.chat_over_ram && g128.longest_chat == 65536);
     CHECK(put(eight, "kiwi", place::gpu, "balanced", 1, 262144).chat_over_ram); // 4072
     const setup g1m = put(eight, "kiwi", place::gpu, "balanced", 1, MAX_CONTEXT);
-    CHECK(g1m.where == place::gpu && g1m.ans == answer::very_slow && g1m.chat_over_ram && !g1m.fits_at_4_bit && g1m.longest_chat == 131072);
-    CHECK_EQ_STR(g1m.reason, "Kiwi runs fully with 24 GB of RAM. This PC has 8 GB, too little even for the part that every word needs and the chat, "
-                             "so it is very slow here. A chat length of 1m takes 12.5 GB of the card. When the chat is full it also takes 15.5 GB of "
-                             "RAM. That is more than this PC can spare, so it may stop before then. A smaller --context will not. Up to 64k fits in "
-                             "the memory of this PC.");
+    CHECK(g1m.where == place::gpu && g1m.ans == answer::full_speed && g1m.chat_over_ram && !g1m.fits_at_4_bit && g1m.longest_chat == 65536);
+    CHECK_EQ_STR(g1m.reason, "Kiwi fits completely on the graphics card (24 GB). A chat length of 1m takes 12.5 GB of the card. When the chat is full "
+                             "it also takes 15.5 GB of RAM. That is more than this PC can spare, so it may stop before then. A smaller --context will "
+                             "not. Up to 64k fits in the memory of this PC.");
     CHECK(put(pc_with(8, { card(12) }), "durian", place::hybrid, "balanced", 1, 65536).ans == answer::slower);
     CHECK(put(pc_with(8, { card(12) }), "durian", place::hybrid, "balanced", 1, 131072).ans == answer::very_slow);
-    CHECK(put(pc_with(8, { card(24) }), "kiwi", place::gpu, "balanced", 2, 65536).ans == answer::very_slow); // two chats: 2246
+    const setup two64 = put(pc_with(8, { card(24) }), "kiwi", place::gpu, "balanced", 2, 65536); // two chats: 2246
+    CHECK(two64.ans == answer::full_speed && two64.chat_over_ram);
     CHECK(has(put(eight, "kiwi", place::gpu, "balanced", 2, 262144).reason, " When the chats are full they also take 8.0 GB of RAM. That is more"));
     CHECK(put(eight, "kiwi", place::gpu).ans == answer::full_speed);
     pc_facts unknown = eight;
@@ -1517,7 +1563,230 @@ static void test_fits_at_4_bit() {
     CHECK(!put(pc_with(8), "kiwi", place::cpu, "exact", 1, MAX_CONTEXT).fits_at_4_bit);
 }
 
+//
+// v1.2.6: a chat that goes on past its memory (M = what stays, N = how long it may get), and a second place
+//
+
+// a and b differ only in what a longer N changes: the three numbers of the chat, the sentences and `tested_kind`
+static bool same_sizes(setup a, const setup & b) {
+    a.context       = b.context;
+    a.chat_memory   = b.chat_memory;
+    a.chat_length   = b.chat_length;
+    a.reason        = b.reason;
+    a.next          = b.next;
+    a.tested_kind   = b.tested_kind;
+    a.fits_at_4_bit = b.fits_at_4_bit;
+    return same_setup(a, b) && a.low_page_file == b.low_page_file;
+}
+
+static void test_chat_memory_for() {
+    const auto memory = [](const pc_facts & pc, const char * id, place w, const char * profile, int length, int bits = 0, int chats = 1) {
+        return chat_memory_for(pc, row(id), prof(profile), put(pc, id, w, profile, chats, DEFAULT_CONTEXT, bits), length);
+    };
+    const pc_facts big = pc_with(64, { card(12) });
+    // all of it fits: the length itself, also when it is no step of the ladder
+    for (int n : { 2048, 8192, 10000, 16384, 32768 }) {
+        CHECK(memory(big, "kiwi", place::gpu, "balanced", n) == n);
+    }
+    // it does not: the longest step that does. everything on the card: 9772 + 100 n in 10342 (n = length / 8192)
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", 46000) == 46000); // n = 5.6
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", 50000) == 32768); // n = 6.1
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", 65536) == 32768);
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", MAX_CONTEXT) == 32768);
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", MAX_CONTEXT, 16) == 16384);
+    CHECK(memory(big, "kiwi", place::gpu, "balanced", MAX_CONTEXT, 0, 2) == 16384); // each of two chats: 9830 + 200 n
+    CHECK(memory(big, "durian", place::hybrid, "balanced", MAX_CONTEXT) == 524288);
+    CHECK(memory(pc_with(16), "kiwi", place::cpu, "balanced", MAX_CONTEXT) == 131072);
+    CHECK(memory(pc_with(8, { card(24) }), "kiwi", place::gpu, "balanced", 131072) == 65536); // the RAM of the saved states
+    // nothing starts without room on the drive
+    pc_facts full = big;
+    full.downloads_known = true;
+    full.drive_free      = 1 * GiB;
+    CHECK(memory(full, "mango", place::cpu, "balanced", 65536) == 0);
+
+    // the same measure as longest_chat, everywhere
+    for (double ram : { 8, 16, 32, 64 }) {
+        for (const auto & cards : std::vector<std::vector<card_fact>>{ {}, { card(6) }, { card(12) }, { card(24) }, { card(12, 0, "Vulkan") } }) {
+            const pc_facts pc = pc_with(ram, cards);
+            for (place w : possible_places(pc)) {
+                const setup usual = put(pc, "durian", w);
+                for (int n : LENGTHS) {
+                    CHECK(chat_memory_for(pc, row("durian"), prof("balanced"), usual, n) ==
+                          (n == DEFAULT_CONTEXT ? n : std::min(n, usual.longest_chat)));
+                }
+            }
+        }
+    }
+}
+
+static void test_place_forgetting() {
+    const pc_facts big = pc_with(64, { card(12) });
+    // it is the setup of a chat of M tokens in every size, and carries N as its chat length
+    struct line { pc_facts pc; const char * id; place w; int memory; int chats; int bits; };
+    const std::vector<line> table = {
+        { big,                                    "kiwi",   place::gpu,    32768,  1, 0 },
+        { big,                                    "kiwi",   place::gpu,    16384,  1, 16 },
+        { big,                                    "durian", place::hybrid, 524288, 1, 0 },
+        { big,                                    "durian", place::gpu,    524288, 1, 0 }, // hybrid, as with a short chat
+        { big,                                    "mango",  place::hybrid, 131072, 2, 0 },
+        { pc_with(16),                            "kiwi",   place::cpu,    131072, 1, 0 },
+        { pc_with(24),                            "mango",  place::cpu,    65536,  1, 0 },
+        { pc_with(64, { card(8), card(12, 0, "CUDA", 1) }), "kiwi", place::gpu, 262144, 1, 0 },
+    };
+    for (const auto & t : table) {
+        const setup s = place_forgetting(t.pc, row(t.id), prof("balanced"), t.w, t.chats, t.memory, MAX_CONTEXT, t.bits);
+        const setup m = put(t.pc, t.id, t.w, "balanced", t.chats, t.memory, t.bits);
+        CHECK(s.context == MAX_CONTEXT && s.chat_length == MAX_CONTEXT && s.chat_memory == t.memory && tokens_kept(s) == t.memory);
+        CHECK(m.chat_length == 0 && m.chat_memory == 0 && tokens_kept(m) == t.memory);
+        CHECK(same_sizes(m, s) && !s.tested_kind && !s.chat_over_ram && ascii(s.reason));
+        CHECK(s.next.empty() || has(s.next, " --context 1m"));
+        CHECK(has(s.reason, t.chats == 1 ? " A chat length of 1m is more than there is room for here, so " :
+                                           " 2 chats of 1m each are more than there is room for here, so "));
+        CHECK(has(s.reason, chat_gb_text(t.memory, t.chats, s.chat_bits, t.w != place::cpu) + " of "));
+    }
+    CHECK_EQ_STR(place_forgetting(big, row("kiwi"), prof("balanced"), place::gpu, 1, 32768, 65536).reason,
+                 "Kiwi fits completely on the graphics card (12 GB). A chat length of 64k is more than there is room for here, so 32k of it "
+                 "stay word for word: the start and the newest part (0.4 GB of the card). What is between them is forgotten.");
+    CHECK(has(place_forgetting(pc_with(16), row("kiwi"), prof("balanced"), place::cpu, 2, 65536, 100000).reason,
+              " 2 chats of 100000 tokens each are more than there is room for here, so 64k of each stay word for word: the start and the "
+              "newest part (1.2 GB of RAM). What is between them is forgotten."));
+    CHECK(has(place_forgetting(big, row("durian"), prof("balanced"), place::gpu, 1, 524288, MAX_CONTEXT).reason,
+              "With 512k of a chat in memory, Durian needs a graphics card with "));
+
+    // 4 bit is named only when all of the chat would stay with it
+    const setup k16 = place_forgetting(big, row("kiwi"), prof("balanced"), place::gpu, 1, 16384, 32768, 16);
+    CHECK(k16.chat_bits == 16 && k16.fits_at_4_bit && has(k16.reason, " With 4 bit chat memory all of it would stay."));
+    CHECK(!place_forgetting(big, row("kiwi"), prof("balanced"), place::gpu, 1, 16384, 65536, 16).fits_at_4_bit);
+    CHECK(!place_forgetting(big, row("kiwi"), prof("balanced"), place::gpu, 1, 32768, 65536).fits_at_4_bit); // it is 4 bit
+
+    // after a failed start the chat keeps both numbers, and the sizes are those of M
+    const pc_facts eight = pc_with(64, { card(8) });
+    for (const setup & failed : { place_forgetting(big, row("kiwi"), prof("balanced"), place::gpu, 1, 32768, 65536),
+                                  place_forgetting(big, row("durian"), prof("balanced"), place::hybrid, 1, 524288, MAX_CONTEXT),
+                                  place_forgetting(pc_with(16), row("kiwi"), prof("balanced"), place::cpu, 1, 131072, MAX_CONTEXT) }) {
+        const pc_facts & pc = failed.where == place::cpu ? pc_with(16) : big;
+        const auto steps = step_down(pc, *find_model(failed.model), prof("balanced"), failed);
+        CHECK(!steps.empty() && steps.back().where == place::cpu);
+        setup whole = failed; // the same start of a chat of M tokens, as v1.2.5 steps down from it
+        whole.context = failed.chat_memory;
+        whole.chat_memory = whole.chat_length = 0;
+        const auto as_before = step_down(pc, *find_model(failed.model), prof("balanced"), whole);
+        CHECK(as_before.size() == steps.size());
+        for (size_t i = 0; i < std::min(steps.size(), as_before.size()); ++i) {
+            CHECK(steps[i].context == failed.context && steps[i].chat_memory == failed.chat_memory && steps[i].chat_length == failed.chat_length);
+            CHECK(same_sizes(as_before[i], steps[i]) && as_before[i].chat_length == 0 && steps[i].places == 0);
+            CHECK(has(steps[i].reason, " is forgotten."));
+        }
+    }
+    // --chats auto had room for a second place, and the start failed: the lower steps have one place
+    setup two = put(eight, "durian", place::hybrid, "balanced", 2);
+    two.places = 2;
+    setup one = put(eight, "durian", place::hybrid, "balanced", 1);
+    const auto from_two = step_down(eight, row("durian"), prof("balanced"), two);
+    CHECK(from_two.size() == step_down(eight, row("durian"), prof("balanced"), one).size());
+    for (const auto & s : from_two) {
+        CHECK(s.places == 1 && s.chats == 1);
+    }
+    two.places = 0; // --chats 2 typed: as in v1.2.5
+    for (const auto & s : step_down(eight, row("durian"), prof("balanced"), two)) {
+        CHECK(s.places == 0 && s.chats == 2);
+    }
+}
+
+// each condition of a second place fails alone
+static void test_second_place() {
+    setup one = put(pc_with(64, { card(12) }), "durian", place::hybrid);
+    one.guesses = 3;
+    setup two = one;
+    two.chats = 2;
+    CHECK(second_place_fits(one, two));
+    const auto fails = [&](void (*change)(setup &)) {
+        setup t = two;
+        change(t);
+        return !second_place_fits(one, t);
+    };
+    // (a) the same place, parts and cache
+    CHECK(fails([](setup & t) { t.where = place::cpu; }));
+    CHECK(fails([](setup & t) { t.backend = "Vulkan"; }));
+    CHECK(fails([](setup & t) { t.devices.push_back("CUDA1"); }));
+    CHECK(fails([](setup & t) { t.every_word_on_card = false; }));
+    CHECK(fails([](setup & t) { t.guess_experts_on_card = false; }));
+    CHECK(fails([](setup & t) { t.experts_on_card = true; }));
+    CHECK(fails([](setup & t) { t.card_cache_mib -= 1; }));
+    // (b) nothing more given up
+    CHECK(fails([](setup & t) { t.gave_up.push_back("smaller_cache"); }));
+    // (c) the answer
+    CHECK(fails([](setup & t) { t.ans = answer::slower; }));
+    // (d) no warning about memory
+    CHECK(fails([](setup & t) { t.chat_over_ram = true; }));
+    CHECK(fails([](setup & t) { t.low_page_file = true; }));
+    // (e) the guesses of one chat
+    CHECK(fails([](setup & t) { t.guesses = 1; }));
+    // (f) full speed with both places: the same lower answer for one and for two is not enough
+    for (answer slow : { answer::slower, answer::very_slow, answer::cannot_run }) {
+        setup a = one;
+        setup b = two;
+        a.ans = b.ans = slow;
+        CHECK(!second_place_fits(a, b));
+    }
+    // a warning that one place has already: stay at one
+    for (bool setup::* w : { &setup::chat_over_ram, &setup::low_page_file }) {
+        setup a = one;
+        setup b = two;
+        a.*w = b.*w = true;
+        CHECK(!second_place_fits(a, b));
+    }
+}
+
+// v1.2.6, V126_VULKAN_4BIT. off: a card that is not NVIDIA keeps 16 bit (test_chat_bits). on: the precision of the
+// profile, as an NVIDIA card gets it, and nothing else in the plan moves where that is 16 bit or no card computes
+static void test_other_card_4_bit() {
+    const pc_facts amd = pc_with(64, { card(16, 0, "Vulkan") });
+    for (const auto & p : profiles()) {
+        for (place w : { place::hybrid, place::gpu }) {
+            all_later_defaults_off();
+            const setup off = put(amd, "durian", w, p.name.c_str());
+            CHECK(off.chat_bits == 16);
+            defaults_in_use().vulkan_4bit = true;
+            const setup on = put(amd, "durian", w, p.name.c_str());
+            CHECK(on.backend == "Vulkan" && on.chat_bits == p.chat_bits && !on.chat_bits_typed);
+            CHECK(p.chat_bits != 16 || same_setup(on, off)); // never with exact
+            CHECK(on.longest_chat >= off.longest_chat);
+            // what was typed stays
+            for (const int bits : { 4, 8, 16 }) {
+                CHECK(put(amd, "durian", w, p.name.c_str(), 1, DEFAULT_CONTEXT, bits).chat_bits == bits);
+            }
+        }
+        // the processor alone and an NVIDIA card: the same with and without
+        for (const auto & pc : { pc_with(64), pc_with(64, { card(12) }) }) {
+            for (place w : { place::cpu, place::hybrid }) {
+                all_later_defaults_off();
+                const setup off = put(pc, "kiwi", w, p.name.c_str(), 1, 65536);
+                defaults_in_use().vulkan_4bit = true;
+                CHECK(same_setup(put(pc, "kiwi", w, p.name.c_str(), 1, 65536), off));
+            }
+        }
+    }
+    // a chat that only 4 bit holds is now pointed out on such a card too
+    const auto pointed_out = []() {
+        for (const int gb : { 6, 8, 12, 16 }) {
+            for (const int n : { 16384, 32768, 65536, 131072 }) {
+                if (put(pc_with(64, { card(gb, 0, "Vulkan") }), "kiwi", place::gpu, "exact", 1, n).fits_at_4_bit) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    all_later_defaults_off();
+    CHECK(!pointed_out());
+    defaults_in_use().vulkan_4bit = true;
+    CHECK(pointed_out());
+    all_later_defaults_off();
+}
+
 int main(int argc, char **) {
+    all_later_defaults_off();
     test_usual_chat_length();
     test_chat_length();
     test_chat_memory();
@@ -1529,9 +1798,13 @@ int main(int argc, char **) {
     test_reference_ram();
     test_end_of_a_reply();
     test_saved_states();
+    test_long_chat_on_a_large_card();
     test_page_file();
     test_longest_chat();
     test_fits_at_4_bit();
+    test_chat_memory_for();
+    test_place_forgetting();
+    test_second_place();
     test_need_table();
     test_card_steps();
     test_ram_steps();
@@ -1546,6 +1819,7 @@ int main(int argc, char **) {
     test_two_makers();
     test_tested_kind();
     test_small_card_sentence();
+    test_other_card_4_bit();
     if (argc > 1) {
         print_examples();
     }

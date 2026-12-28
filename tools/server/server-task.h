@@ -105,6 +105,10 @@ struct task_params {
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 
+    // aidevgenengine (v1.2.6): this reply is written without any guessed word (request field aidev_no_guess). not part of
+    // to_json(): what a request without the field is told stays the same
+    bool no_guess            = false;
+
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 

@@ -1,10 +1,12 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "llama-idx-picks.h"
 
 #include <array>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 //
@@ -45,7 +47,9 @@ public:
                const char * attn_mmap_dir = nullptr,
     const layer_filter_cb & filter_attn_mmap = nullptr,
                             /* largest ubatch, 0 keeps the raw indexer keys of all cells, see AIDEV_IDXCACHE_TRIM */
-                 uint32_t   n_ubatch = 0);
+                 uint32_t   n_ubatch = 0,
+                            /* keep a pick log when AIDEV_FORGET_RULE=B asks for one */
+                     bool   pick_log = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -81,6 +85,13 @@ public:
     //
     // llama_memory_hybrid_idx specific API
     //
+
+    // v1.2.6: the state of one sequence in parts, see llama_state_seq_rows_write() in llama.h
+    uint32_t state_parts_tokens(llama_seq_id seq_id) const;
+    std::vector<llama_kv_cache::state_rows_t> state_rows(llama_seq_id seq_id, uint32_t n0, uint32_t n1, uint32_t n_use) const;
+    void state_rest_write(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_rest_read (llama_io_read_i  & io, llama_seq_id seq_id);
+    void state_parts_drop(llama_seq_id seq_id) { state_drop(seq_id); }
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
@@ -126,8 +137,15 @@ public:
     // Trimmed idx cache only: the raw keys of these cells are about to be written.
     bool idx_append(const llama_kv_cache::slot_info & sinfo);
 
+    // Trimmed idx cache only: the rows of a stream that lost blocks in the middle, empty for all others.
+    const llama_idx_blocks & idx_blocks_get(uint32_t strm) const { return idx_blocks[strm]; }
+
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+
+    // the pick log of forgetting, one per sequence (llama-idx-picks.h). empty unless AIDEV_FORGET_RULE=B
+    bool              picks_on() const { return !idx_picks.empty(); }
+    llama_idx_picks & picks_get(llama_seq_id seq_id) { return idx_picks.at(seq_id); }
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -143,6 +161,16 @@ private:
     // trimmed idx cache only: the raw keys that are still there, per stream
     // stream s holds sequence s alone, and cell j is its token j, so the pool of a cell is known without the layout
     std::vector<llama_kv_ring> idx_rings;
+
+    // trimmed idx cache only: a stream that lost whole pools in the middle has its cells in any order, and its rows listed here
+    std::vector<llama_idx_blocks> idx_blocks;
+
+    // trimmed idx cache only: the stream came from a saved chat, which can have lost pools before it was saved although its cells are
+    // in order now. Only an older checkpoint of that chat needs to know, see idx_tail_read
+    std::vector<uint8_t> idx_loaded;
+
+    // the places [first, second) in the sequence of the tokens at the positions [p0, p1)
+    std::pair<uint32_t, uint32_t> idx_places(uint32_t strm, llama_pos p0, llama_pos p1) const;
 
     // false if an edit or a batch would leave a pool without its raw keys, then nothing may be changed
     bool idx_can_rm    (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
@@ -171,6 +199,26 @@ private:
 
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
+
+    std::vector<llama_idx_picks> idx_picks;
+
+    // after the tokens at [p0, p1) left the caches
+    void picks_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
+    // the counts in a saved chat, after everything else
+    void picks_write(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void picks_read (llama_io_read_i  & io, llama_seq_id seq_id);
+
+public:
+    // llama_memory_i: also the place in the indexer cache
+    size_t give_back(llama_seq_id seq_id) override;
+
+    // llama_memory_i: forgetting by the pick log
+    int32_t seq_forget_auto(llama_seq_id seq_id, int32_t n_tokens, llama_pos p_keep_start, int32_t n_keep_newest) override;
+    int32_t seq_gaps       (llama_seq_id seq_id, llama_pos * gaps, int32_t n_max) const override;
+
+    // llama_memory_i: a trimmed indexer cache holds on to the tokens whose raw keys are in its ring, see idx_can_rm()
+    int32_t seq_rm_keep_newest() const override;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -180,6 +228,9 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+
+        // the rows that gather_pooled() reads, as they are stored: see llama-idx-scan.h
+        ggml_tensor * stored_pooled() const { return pooled; }
 
         // aidevgenengine multiadd: true when the cache rows live in host memory, i.e. the ops reading them run on
         // the CPU backend (a CPU-only op such as ggml_multi_add then adds no backend split)
@@ -203,6 +254,20 @@ public:
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
+
+    // The indexer cache's own context. It differs from its base only for a trimmed cache that lost pools in the middle of a
+    // sequence: there the cells do not say where the raw keys of the ubatch go, so this set_input_k_idxs() hides the base's.
+    class idx_context : public llama_kv_cache_context {
+    public:
+        template <typename... Args>
+        idx_context(const llama_memory_hybrid_idx_context * owner, Args &&... args) :
+            llama_kv_cache_context(std::forward<Args>(args)...), owner(owner) {}
+
+        void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    private:
+        const llama_memory_hybrid_idx_context * owner;
+    };
 
     // used for errors
     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
@@ -238,8 +303,8 @@ public:
     // llama_memory_hybrid_idx_context specific API
     //
 
-    // nullptr with no indexer
-    const llama_kv_cache_context * get_idx() const;
+    // nullptr with no indexer, not for an update context
+    const idx_context * get_idx() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -253,6 +318,12 @@ public:
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+
+    // whether the memory keeps a pick log, then the graph gives out what the index picked, see llm_graph_result::t_idx_picks
+    bool picks_on() const { return mem != nullptr && mem->picks_on(); }
+
+    // counts the picks of the current ubatch, after its graph has run
+    void picks_count(const std::vector<std::pair<ggml_tensor *, uint32_t>> & picks, ggml_backend_sched_t sched);
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

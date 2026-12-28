@@ -32,6 +32,7 @@
 #    include <windows.h>
 #else
 #    include <sys/mman.h>
+#    include <unistd.h>
 #endif
 
 // the launcher looks for exactly this line and this exit code, do not change one without the other
@@ -243,4 +244,55 @@ inline bool lazy_zero(void * p, size_t size) {
 #    endif
     return mmap(p, size, PROT_READ | PROT_WRITE, flags, -1, 0) != MAP_FAILED;
 #endif
+}
+
+// the page size of this system, which can be larger than lazy_page
+inline size_t lazy_system_page() {
+#if defined(_WIN32)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : lazy_page;
+#endif
+}
+
+// how many bytes of a range inside a region have memory now, p and size are whole pages
+// not counted on the systems other than Windows: there this is the length of the range, the most that it can be
+inline size_t lazy_in_use(void * p, size_t size) {
+#if defined(_WIN32)
+    size_t res = 0;
+    const uintptr_t end = (uintptr_t) p + size;
+    for (uintptr_t at = (uintptr_t) p; at < end; ) {
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery((void *) at, &info, sizeof(info)) == 0) {
+            break;
+        }
+        const uintptr_t next = std::min(end, (uintptr_t) info.BaseAddress + info.RegionSize);
+        if (info.State == MEM_COMMIT) {
+            res += next - at;
+        }
+        at = next;
+    }
+    return res;
+#else
+    (void) p;
+    return size;
+#endif
+}
+
+// Gives back the pages that lie completely inside [p, p + size) and returns how many bytes that were, see lazy_in_use().
+// Always rounded inward: the page at each end also holds bytes of what lies next to the range, for the chat memory that is
+// the place of another chat. Those would read as zeros from then on: wrong replies with no error.
+// So up to a page at each end keeps its memory and its old bytes.
+inline size_t lazy_zero_inside(void * p, size_t size) {
+    const size_t    page = lazy_system_page();
+    const uintptr_t from = ((uintptr_t) p + page - 1) / page * page; // up
+    const uintptr_t to   = ((uintptr_t) p + size)     / page * page; // down
+    if (from >= to) {
+        return 0;
+    }
+    const size_t res = lazy_in_use((void *) from, to - from);
+    return res > 0 && lazy_zero((void *) from, to - from) ? res : 0;
 }

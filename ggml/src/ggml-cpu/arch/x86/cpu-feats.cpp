@@ -6,6 +6,7 @@
 #include <intrin.h>
 #endif
 
+#include <cstdint>
 #include <cstring>
 #include <vector>
 #include <bitset>
@@ -14,11 +15,16 @@
 
 // ref: https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf
 struct cpuid_x86 {
+    // the wide registers can be used only if the OS saves and restores them, else the first instruction faults
+    bool OS_AVX(void) { return OSXSAVE() && (xcr0 & 0x6) == 0x6; }         // XMM, YMM
+    bool OS_AVX512(void) { return OS_AVX() && (xcr0 & 0xe0) == 0xe0; }     // opmask, ZMM0-15 upper halves, ZMM16-31
+    bool OS_AMX(void) { return OSXSAVE() && (xcr0 & 0x60000) == 0x60000; } // tile configuration, tile data
+
     bool SSE3(void) { return f_1_ecx[0]; }
     bool PCLMULQDQ(void) { return f_1_ecx[1]; }
     bool MONITOR(void) { return f_1_ecx[3]; }
     bool SSSE3(void) { return f_1_ecx[9]; }
-    bool FMA(void) { return f_1_ecx[12]; }
+    bool FMA(void) { return OS_AVX() && f_1_ecx[12]; }
     bool CMPXCHG16B(void) { return f_1_ecx[13]; }
     bool SSE41(void) { return f_1_ecx[19]; }
     bool SSE42(void) { return f_1_ecx[20]; }
@@ -27,8 +33,8 @@ struct cpuid_x86 {
     bool AES(void) { return f_1_ecx[25]; }
     bool XSAVE(void) { return f_1_ecx[26]; }
     bool OSXSAVE(void) { return f_1_ecx[27]; }
-    bool AVX(void) { return f_1_ecx[28]; }
-    bool F16C(void) { return f_1_ecx[29]; }
+    bool AVX(void) { return OS_AVX() && f_1_ecx[28]; }
+    bool F16C(void) { return OS_AVX() && f_1_ecx[29]; }
     bool RDRAND(void) { return f_1_ecx[30]; }
 
     bool MSR(void) { return f_1_edx[5]; }
@@ -44,20 +50,20 @@ struct cpuid_x86 {
     bool FSGSBASE(void) { return f_7_ebx[0]; }
     bool BMI1(void) { return f_7_ebx[3]; }
     bool HLE(void) { return is_intel && f_7_ebx[4]; }
-    bool AVX2(void) { return f_7_ebx[5]; }
+    bool AVX2(void) { return OS_AVX() && f_7_ebx[5]; }
     bool BMI2(void) { return f_7_ebx[8]; }
     bool ERMS(void) { return f_7_ebx[9]; }
     bool INVPCID(void) { return f_7_ebx[10]; }
     bool RTM(void) { return is_intel && f_7_ebx[11]; }
-    bool AVX512F(void) { return f_7_ebx[16]; }
-    bool AVX512DQ(void) { return f_7_ebx[17]; }
+    bool AVX512F(void) { return OS_AVX512() && f_7_ebx[16]; }
+    bool AVX512DQ(void) { return OS_AVX512() && f_7_ebx[17]; }
     bool RDSEED(void) { return f_7_ebx[18]; }
     bool ADX(void) { return f_7_ebx[19]; }
-    bool AVX512PF(void) { return f_7_ebx[26]; }
-    bool AVX512ER(void) { return f_7_ebx[27]; }
-    bool AVX512CD(void) { return f_7_ebx[28]; }
-    bool AVX512BW(void) { return f_7_ebx[30]; }
-    bool AVX512VL(void) { return f_7_ebx[31]; }
+    bool AVX512PF(void) { return OS_AVX512() && f_7_ebx[26]; }
+    bool AVX512ER(void) { return OS_AVX512() && f_7_ebx[27]; }
+    bool AVX512CD(void) { return OS_AVX512() && f_7_ebx[28]; }
+    bool AVX512BW(void) { return OS_AVX512() && f_7_ebx[30]; }
+    bool AVX512VL(void) { return OS_AVX512() && f_7_ebx[31]; }
 
     bool SHA(void) { return f_7_ebx[29]; }
 
@@ -67,7 +73,7 @@ struct cpuid_x86 {
     bool LZCNT(void) { return is_intel && f_81_ecx[5]; }
     bool ABM(void) { return is_amd && f_81_ecx[5]; }
     bool SSE4a(void) { return is_amd && f_81_ecx[6]; }
-    bool XOP(void) { return is_amd && f_81_ecx[11]; }
+    bool XOP(void) { return OS_AVX() && is_amd && f_81_ecx[11]; }
     bool TBM(void) { return is_amd && f_81_ecx[21]; }
 
     bool SYSCALL(void) { return is_intel && f_81_edx[11]; }
@@ -76,16 +82,16 @@ struct cpuid_x86 {
     bool _3DNOWEXT(void) { return is_amd && f_81_edx[30]; }
     bool _3DNOW(void) { return is_amd && f_81_edx[31]; }
 
-    bool AVX512_VBMI(void) { return f_7_ecx[1]; }
-    bool AVX512_VNNI(void) { return f_7_ecx[11]; }
-    bool AVX512_FP16(void) { return f_7_edx[23]; }
-    bool AVX512_BF16(void) { return f_7_1_eax[5]; }
-    bool AVX_VNNI(void) { return f_7_1_eax[4]; }
+    bool AVX512_VBMI(void) { return OS_AVX512() && f_7_ecx[1]; }
+    bool AVX512_VNNI(void) { return OS_AVX512() && f_7_ecx[11]; }
+    bool AVX512_FP16(void) { return OS_AVX512() && f_7_edx[23]; }
+    bool AVX512_BF16(void) { return OS_AVX512() && f_7_1_eax[5]; }
+    bool AVX_VNNI(void) { return OS_AVX() && f_7_1_eax[4]; }
 
-    bool AMX_TILE(void) { return f_7_edx[24]; }
-    bool AMX_INT8(void) { return f_7_edx[25]; }
-    bool AMX_FP16(void) { return f_7_1_eax[21]; }
-    bool AMX_BF16(void) { return f_7_edx[22]; }
+    bool AMX_TILE(void) { return OS_AMX() && f_7_edx[24]; }
+    bool AMX_INT8(void) { return OS_AMX() && f_7_edx[25]; }
+    bool AMX_FP16(void) { return OS_AMX() && f_7_1_eax[21]; }
+    bool AMX_BF16(void) { return OS_AMX() && f_7_edx[22]; }
 
 #ifdef _MSC_VER
     static void cpuid(int cpu_info[4], int eax) {
@@ -108,6 +114,18 @@ struct cpuid_x86 {
             : "a"(eax), "c"(ecx));
     }
 #endif
+
+    // XCR0: the register sets that the OS saves and restores. The instruction faults if OSXSAVE is not set
+    static uint64_t xgetbv0() {
+#ifdef _MSC_VER
+        return _xgetbv(0);
+#else
+        uint32_t eax;
+        uint32_t edx;
+        __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+        return ((uint64_t) edx << 32) | eax;
+#endif
+    }
 
     cpuid_x86() {
         std::array<int, 4> cpui;
@@ -139,6 +157,10 @@ struct cpuid_x86 {
         if (n_ids >= 1) {
             f_1_ecx = data[1][2];
             f_1_edx = data[1][3];
+        }
+
+        if (OSXSAVE()) {
+            xcr0 = xgetbv0();
         }
 
         // load bitset with flags for function 0x00000007
@@ -189,6 +211,7 @@ struct cpuid_x86 {
     std::bitset<32> f_7_1_eax;
     std::bitset<32> f_81_ecx;
     std::bitset<32> f_81_edx;
+    uint64_t xcr0 = 0;
 };
 
 #if 0
@@ -260,11 +283,11 @@ void test_x86_is() {
 }
 #endif
 
-static int ggml_backend_cpu_x86_score() {
-    // FIXME: this does not check for OS support
+// decides only by the feature bits and the XCR0 value in `is` (tests/test-aidev-cpu-score.cpp passes made-up processors)
+static int ggml_backend_cpu_x86_score(cpuid_x86 & is) {
+    (void) is; // the x64 library asks for nothing
 
     int score = 1;
-    cpuid_x86 is;
 
 #ifdef GGML_FMA
     if (!is.FMA()) { return 0; }
@@ -320,6 +343,11 @@ static int ggml_backend_cpu_x86_score() {
 #endif
 
     return score;
+}
+
+static int ggml_backend_cpu_x86_score() {
+    cpuid_x86 is;
+    return ggml_backend_cpu_x86_score(is);
 }
 
 GGML_BACKEND_DL_SCORE_IMPL(ggml_backend_cpu_x86_score)

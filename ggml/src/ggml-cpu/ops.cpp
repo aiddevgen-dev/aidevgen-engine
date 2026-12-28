@@ -5,6 +5,7 @@
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
+#include "idx-scan.h"
 #include "simd-gemm.h"
 #include "ggml.h"
 #include "unary-ops.h"
@@ -13820,6 +13821,8 @@ static const struct {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
     { "ggml_internal_head_top",   ggml_compute_forward_head_top       },
+    { "ggml_internal_idx_scan",   ggml_compute_forward_idx_scan       },
+    { "ggml_internal_idx_top",    ggml_compute_forward_idx_top        },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -13844,6 +13847,9 @@ bool ggml_cpu_internal_op_supported(const ggml_tensor * node) {
         return false; // no kernel for the 1-bit copy
     }
 #endif
+    if (strcmp(id, "ggml_internal_idx_scan") == 0) {
+        return ggml_idx_scan_supported(node);
+    }
     return ggml_internal_op_find(id) != nullptr;
 }
 
@@ -13851,6 +13857,12 @@ size_t ggml_cpu_internal_op_work_size(const ggml_tensor * node, int n_tasks) {
     const char * id = ggml_internal_op_id(node);
     if (id != nullptr && strcmp(id, "ggml_internal_head_top") == 0) {
         return head_top_work(node, n_tasks).size;
+    }
+    if (id != nullptr && strcmp(id, "ggml_internal_idx_scan") == 0) {
+        return ggml_idx_scan_work_size(node, n_tasks);
+    }
+    if (id != nullptr && strcmp(id, "ggml_internal_idx_top") == 0) {
+        return ggml_idx_top_work_size(node, n_tasks);
     }
     return 0;
 }

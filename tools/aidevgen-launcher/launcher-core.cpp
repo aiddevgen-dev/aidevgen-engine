@@ -35,6 +35,7 @@ static const int      PORT_FIRST      = 8080;
 static const int      PORT_LAST       = 8089;
 static const int      PORT_HAND_FIRST = 1024;  // what --port takes (launcher-options.cpp)
 static const int      PORT_HAND_LAST  = 65535;
+static const int      SYSTEM_MEMORY_SIGNAL = 9; // SIGKILL, what Linux ends a process with when the memory runs out
 
 // plain ASCII only in user-facing text (constraints.md): these used to be U+2192/U+2026/U+2014
 static const char * ARROW    = "->";
@@ -1273,6 +1274,15 @@ static exit_reason classify_exit(long long exit_code, const std::vector<std::str
                                     "download failed after", "download failed for model" })) {
         return exit_reason::download;
     }
+    // a first start that gets no model has none of those: the engine only warns, and then loads a model with an empty
+    // name. with -hf that means it ended up with no model file (a file that is there is named in the line), see
+    // common/common.cpp and tools/server/server-context.cpp. a failed download, except when the engine got the
+    // version from the address and could not note it in the model folder (common/hf-cache.cpp): then it is the drive.
+    // with the model on a drive that cannot be written that line is harmless, so it counts only here
+    if (any_line_has(error_lines, { "failed to load model ''", "failed to load model, ''" })) {
+        return any_line_has(error_lines, { "get_repo_commit: error: failed to write file" }) ? exit_reason::disk
+                                                                                            : exit_reason::download;
+    }
     if (any_line_has(error_lines, { "out of memory", "failed to allocate", "unable to allocate", "bad_alloc",
                                     "outofdevicememory", "outofhostmemory" })) {
         return exit_reason::memory;
@@ -1345,6 +1355,15 @@ launcher_exit exit_of_engine(long long exit_code, const std::vector<std::string>
         case exit_reason::other:    break;
     }
     return launcher_exit::did_not_start;
+}
+
+bool engine_ended_for_memory(int end_signal, bool stopped_by_us) {
+    return V126_SYSTEM_MEMORY_STOP && !stopped_by_us && end_signal == SYSTEM_MEMORY_SIGNAL;
+}
+
+std::string system_memory_stop_text() {
+    return "The system ended the engine because this PC ran out of memory. Start again with a shorter --context or "
+           "fewer --chats. Run aidevgen --dothemath to see what fits.";
 }
 
 std::string port_busy_message() {

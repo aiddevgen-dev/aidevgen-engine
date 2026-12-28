@@ -4,7 +4,8 @@
 // starts aidevgen and reads its output. pure text, no I/O: launcher-main.cpp prints the lines, the tests are in
 // tests/test-aidevgen-launcher.cpp.
 // the names of the events and fields are a promise to the writers of those apps (`aidevgen --help json`): a field
-// may be added, none may be renamed or removed. v1.2.5 added fields at the END of SETUP and of "ready".
+// may be added, none may be renamed or removed. v1.2.5 added fields at the END of SETUP and of "ready", v1.2.6 two
+// at the end of "ready".
 // plain ASCII: every other character is written as \uXXXX, so no app has to know an encoding.
 
 #include "aidev-plan.h"
@@ -101,7 +102,8 @@ inline const char * json_answer(aidev_plan::answer a) {
 // PC and SETUP
 //
 
-// free_gb 0.0 = not known. `cards` is also empty when nobody looked (a start on the processor only)
+// free_gb 0.0 = not known. `cards` is also empty when nobody looked (a start on the processor only).
+// ram_host_gb and cores_host (v1.2.6) are there only when a container limit lowered ram_gb or cores
 inline std::string json_pc(const aidev_plan::pc_facts & pc) {
     std::string cards;
     for (const auto & c : pc.cards) {
@@ -110,14 +112,17 @@ inline std::string json_pc(const aidev_plan::pc_facts & pc) {
                  ",\"free_gb\":" + json_number((double) c.mem_free / (double) aidev_plan::GiB) +
                  ",\"backend\":" + json_string(c.backend) + ",\"usable\":" + json_bool(c.usable) + "}";
     }
+    const std::string host = pc.ram_host == 0 ? std::string() :
+        ",\"ram_host_gb\":" + std::to_string(aidev_plan::ram_size_gb(pc.ram_host)) + ",\"cores_host\":" + std::to_string(pc.cores_host);
     return "{\"ram_gb\":" + std::to_string(aidev_plan::ram_size_gb(pc.ram_total)) + ",\"cores\":" + std::to_string(pc.cores) +
-           ",\"drive\":\"" + json_drive(pc.model_drive) + "\",\"cards\":[" + cards + "]}";
+           ",\"drive\":\"" + json_drive(pc.model_drive) + "\",\"cards\":[" + cards + "]" + host + "}";
 }
 
-// what a setup is: the part that "ready" and SETUP share. no braces around it
+// what a setup is: the part that "ready" and SETUP share. no braces around it. chats = the places that the engine
+// gets, also with --chats auto (v1.2.6)
 inline std::string json_identity(const aidev_plan::setup & s) {
     return "\"model\":" + json_string(s.model) + ",\"where\":\"" + aidev_plan::place_word(s.where) + "\",\"profile\":" +
-           json_string(s.profile) + ",\"context\":" + std::to_string(s.context) + ",\"chats\":" + std::to_string(s.chats);
+           json_string(s.profile) + ",\"context\":" + std::to_string(s.context) + ",\"chats\":" + std::to_string(chats_started(s));
 }
 
 // no braces around it either: "choices" adds two fields. speed_estimate 0.0 = no estimate; downloaded is false
@@ -191,10 +196,12 @@ inline std::string json_retry(const aidev_plan::setup & next) {
     return "{\"event\":\"retry\",\"reason\":\"did_not_start\",\"setup\":" + json_setup(next) + "}";
 }
 
+// chat_store: the full path of the folder for finished chats, "" = they are not kept; its limit in GB (v1.2.6)
 inline std::string json_ready(const aidev_plan::setup & s, int port) {
     const std::string url = "http://127.0.0.1:" + std::to_string(port);
     return "{\"event\":\"ready\",\"url\":\"" + url + "\",\"api\":\"" + url + "/v1\"," + json_identity(s) +
-           ",\"chat_bits\":" + std::to_string(s.chat_bits) + "}";
+           ",\"chat_bits\":" + std::to_string(s.chat_bits) + ",\"chat_store\":" + json_string(s.chat_store_dir) +
+           ",\"chat_store_limit_gb\":" + json_number((double) s.chat_store_limit_mb / 1024) + "}";
 }
 
 inline std::string json_speed(double tokens_per_second) {

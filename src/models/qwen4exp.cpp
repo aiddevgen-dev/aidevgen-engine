@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-idx-scan.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -766,6 +767,17 @@ static bool aidev_layer_on_cpu(const llama_model & model, int il) {
     return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
+// no card takes part in the graph. With a card a layer on the CPU does not say enough: the scheduler can still give its work to the card
+static bool aidev_no_card(ggml_backend_sched_t sched) {
+    for (int i = 0; sched != nullptr && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        const auto type = ggml_backend_dev_type(ggml_backend_get_device(ggml_backend_sched_get_backend(sched, i)));
+        if (type != GGML_BACKEND_DEVICE_TYPE_CPU && type != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            return false;
+        }
+    }
+    return sched != nullptr;
+}
+
 // AIDEV_DRAFT_STORE_ONLY=1: a draft pass without outputs only fills the caches of the MTP block, so its graph ends after the cache writes
 static bool aidev_draft_store_only() {
     static const bool v = [] { const char * e = getenv("AIDEV_DRAFT_STORE_ONLY"); return e && atoi(e) != 0; }();
@@ -1108,6 +1120,7 @@ public:
     // the selection of every visible block, shared by the QSA layers, see aidev_qsa_share_all
     ggml_tensor * sel_all      = nullptr;
     ggml_tensor * sel_rows_all = nullptr;
+    size_t        i_picks_all  = 0; // their picks in llm_graph_result::t_idx_picks, only with a pick log
 };
 
 // AIDEV_QSA_SHARE_ALL=1: while every block fits in the top blocks, the scores cannot change the selection
@@ -1357,6 +1370,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (store_only) {
         return nullptr;
     }
+    // AIDEV_IDX_SCAN4: a very long chat on the processor is scored on the stored keys themselves
+    if (llama_idx_scan4(cparams.n_ctx_seq) && aidev_no_card(sched) && kpool_cache.is_host()) {
+        llama_idx_scan4_log_once();
+        return build_qsa_mask(inp_kpool, kpool_cache.stored_pooled(), cur, inp_pos, sel_rows, il, true);
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1401,23 +1419,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
 }
 
 // score the pooled keys [idx_dim, 1, n_pool], keep the top blocks and the tail
+// stored: pooled are all rows of the cache instead, the blocks are in the rows pool_cells, see llama-idx-scan.h
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         llm_graph_input_kpool * inp_kpool,
         ggml_tensor *           pooled,
         ggml_tensor *           cur,
         ggml_tensor *           inp_pos,
         ggml_tensor **          sel_rows,
-        int                     il) {
+        int                     il,
+        bool                    stored) {
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = pooled->ne[2];
+    const int64_t n_pool  = stored ? inp_kpool->pool_cells->ne[0] : pooled->ne[2];
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
     const bool share_all = aidev_qsa_share_all() && aidev_layer_on_cpu(model, il) && n_top_pool == n_pool && (inp_kpool->n_group > 0 || cparams.fused_top_k_mask);
     if (share_all && inp_kpool->sel_all != nullptr) {
         if (sel_rows != nullptr) {
             *sel_rows = inp_kpool->sel_rows_all;
+        }
+        if (inp_kpool->mctx != nullptr && inp_kpool->mctx->picks_on()) {
+            res->t_idx_picks[inp_kpool->i_picks_all].second++;
         }
         return inp_kpool->sel_all;
     }
@@ -1438,12 +1461,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         // (same shape/value) when hoisted; nullptr (flag off) falls back to the original per-layer fill
         ggml_tensor * weights = inp_kpool->idx_weights ? inp_kpool->idx_weights
             : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
+        score = stored ? llama_idx_scan4_score(ctx0, q, pooled, inp_kpool->pool_cells, weights, inp_kpool->pool_mask)
+                       : ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
     }
     cb(score, "indexer_score", il);
 
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    ggml_tensor * top_k = stored && !share_all ? llama_idx_scan4_top_k(ctx0, score, n_top_pool)
+                                               : ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+
+    // the pick log of forgetting (AIDEV_FORGET_RULE=B) reads them after the step
+    if (inp_kpool->mctx != nullptr && inp_kpool->mctx->picks_on()) {
+        ggml_set_output(top_k);
+        inp_kpool->i_picks_all = share_all ? res->t_idx_picks.size() : inp_kpool->i_picks_all;
+        res->t_idx_picks.emplace_back(top_k, 1);
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;

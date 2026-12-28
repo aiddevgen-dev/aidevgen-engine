@@ -1,11 +1,14 @@
 // v1.2.4 tests: the options list, old and new names, setup -> llama-server options (tools/aidevgen-launcher/launcher-options.cpp)
 // v1.2.5: --chat-bits, --context auto, the new start options, and every v1.2.4 command still giving its v1.2.4 answer
+// v1.2.6: --chats auto, --chat-store, --chat-store-size, --self-measure, the folder for finished chats and its limit,
+// and the engine options of a setup with and without the new fields
 // standalone build (no CMake tree needed), from the repository root:
 //   compile this file together with the plan's .cpp files (common/aidev-plan-*.cpp) and the launcher's pure
 //   .cpp files (tools/aidevgen-launcher/launcher-*.cpp except launcher-main.cpp), with -I common -I tests
 
 #include "aidev-plan.h"
 #include "launcher-core.h"
+#include "launcher-detect.h"
 #include "launcher-options.h"
 #include "aidev-plan-test.h"
 
@@ -69,6 +72,8 @@ static void test_every_row_is_accepted() {
                                   r.name == "--profile" ? "balanced" :
                                   r.name == "--context" ? "16k" :
                                   r.name == "--chat-bits" ? "8" :
+                                  r.name == "--chat-store" ? "off" :
+                                  r.name == "--chat-store-size" ? "20g" :
                                   r.name == "--port"    ? "8090" :
                                   r.name == "--force"   ? "cpu-kiwi" : "2";
         words spaced = value.empty() ? words{ r.name } : words{ r.name, value };
@@ -98,9 +103,10 @@ static void test_rows_in_order() {
     }
     const words want = {
         "Model: --model NAME", "Where: --where PLACE", "Profile: --profile NAME", "Context: --context SIZE",
-        "More: --chats N", "More: --chat-bits N", "More: --threads N", "More: --benchmark", "More: --dothemath",
+        "More: --chats N", "More: --chat-bits N", "More: --chat-store FOLDER", "More: --chat-store-size N",
+        "More: --threads N", "More: --benchmark", "More: --dothemath",
         "More: --details",
-        "Apps: --json", "Apps: --no-browser", "Apps: --port N",
+        "Apps: --json", "Apps: --no-browser", "Apps: --port N", "Apps: --self-measure",
         "Help: --help",
         "Older: --exact", "Older: --force <plan>", "Older: --redetect",
     };
@@ -490,6 +496,118 @@ static void test_new_name_keeps_old_answers() {
     CHECK_EQ_STR(closest_option("--chat-bit"), "--chat-bits");
     CHECK_EQ_STR(closest_option("--chatbits"), "--chat-bits");
     check_says({ "--chat-bit" }, did_you_mean("--chat-bits"));
+}
+
+//
+// v1.2.6: what is new to type
+//
+
+static void test_chats_auto() {
+    for (const words & args : { words{ "--chats", "auto" }, words{ "--chats=auto" }, words{ "--chats", "auto", "--chats=auto" } }) {
+        const cli_request r = parse_cli(args);
+        CHECK(!r.bad && r.message.empty() && r.choice.chats_auto && r.choice.chats == 0);
+    }
+    // left out, or a number: exactly as before
+    CHECK(!parse_cli({}).choice.chats_auto && parse_cli({}).choice.chats == 0);
+    for (int n = 1; n <= 8; ++n) {
+        const cli_request r = parse_cli({ "--chats", std::to_string(n) });
+        CHECK(!r.bad && !r.choice.chats_auto && r.choice.chats == n);
+    }
+    CHECK(!parse_cli({ "--chats", "auto", "--context", "auto", "--model", "kiwi", "--where", "cpu", "--json" }).bad);
+    CHECK(!parse_cli({ "--dothemath", "--chats", "auto" }).bad);
+
+    // together with a number, in both orders
+    check_says({ "--chats", "auto", "--chats", "3" }, "Choose one number of chats: --chats auto or --chats 3, not both.");
+    check_says({ "--chats=3", "--chats=auto" }, "Choose one number of chats: --chats 3 or --chats auto, not both.");
+    check_says({ "--chats", "1", "--chats", "auto", "--json" }, "Choose one number of chats: --chats 1 or --chats auto, not both.");
+
+    // only this one new word: every other one is refused as before, letter for letter
+    for (const char * n : { "AUTO", "Auto", "auto ", " auto", "autos", "0", "9", "max", "2auto", "" }) {
+        check_says({ "--chats", n }, "--chats needs a whole number from 1 to 8.");
+    }
+    // it is a number of chats, so --force refuses it with the sentence it always had
+    check_says({ "--force", "cpu-kiwi", "--chats", "auto" },
+               "--force starts one fixed setup, so it can't be used together with a model, a place, --profile, a chat length, "
+               "--chats or --dothemath. Leave --force out to choose them yourself.");
+}
+
+static void test_chat_store_options() {
+    CHECK(parse_cli({}).choice.chat_store.empty() && parse_cli({}).choice.chat_store_size_mb == 0);
+    for (const char * folder : { "C:\\my chats", "C:/chats", "/home/me/chats", "chats", "..\\chats", "\\\\server\\share\\chats", "off-line" }) {
+        for (const words & args : { words{ "--chat-store", folder }, words{ std::string("--chat-store=") + folder },
+                                    words{ "--chat-store", folder, "--chat-store", folder } }) {
+            const cli_request r = parse_cli(args);
+            CHECK(!r.bad && r.message.empty());
+            CHECK_EQ_STR(r.choice.chat_store, folder); // as typed: the program makes the whole path of it
+        }
+    }
+    for (const char * off : { "off", "OFF", "Off" }) {
+        CHECK_EQ_STR(parse_cli({ "--chat-store", off }).choice.chat_store, "off");
+    }
+    // a forgotten folder never takes the next option for one, and a quote is a sign of a cut line of Windows
+    const std::string wrong = "--chat-store needs a folder, or off.";
+    for (const char * value : { "", "--model", "-np", "C:\\my chats\" --json", "a\nb" }) {
+        check_says({ "--chat-store", value }, wrong);
+        check_says({ std::string("--chat-store=") + value }, wrong);
+    }
+    check_says({ "--chat-store" }, "--chat-store needs a value after it. Run aidevgen --help to see all options.");
+    CHECK(parse_cli({ "--chat-store", "--json" }).json && parse_cli({ "--chat-store", "--json" }).bad);
+    CHECK(parse_cli({ "--chat-store", "--help" }).help);
+    // two folders: refused, and neither is repeated
+    const std::string twice = "Choose one folder for finished chats: --chat-store is there twice, with two different values.";
+    check_says({ "--chat-store", "C:/Users/someone/a", "--chat-store", "C:/Users/someone/b" }, twice);
+    check_says({ "--chat-store", "C:/a", "--chat-store=off" }, twice);
+    check_says({ "--chat-store=off", "--chat-store", "C:/a" }, twice);
+
+    // the size: a whole number with g or m
+    const std::pair<const char *, long long> sizes[] = {
+        { "20g", 20480 }, { "20G", 20480 }, { "1g", 1024 }, { "500m", 500 }, { "500M", 500 }, { "1m", 1 }, { "2048m", 2048 },
+        { "9999999g", 9999999ll * 1024 },
+    };
+    for (const auto & v : sizes) {
+        for (const words & args : { words{ "--chat-store-size", v.first }, words{ std::string("--chat-store-size=") + v.first } }) {
+            const cli_request r = parse_cli(args);
+            CHECK(!r.bad && r.choice.chat_store_size_mb == v.second && r.choice.chat_store.empty());
+        }
+    }
+    const std::string wrong_size = "--chat-store-size needs a size with g or m, like 20g or 500m.";
+    for (const char * n : { "", "g", "m", "0g", "0m", "20", "20k", "20gb", "1.5g", "-1g", " 1g", "1 g", "1t", "auto", "off",
+                            "10000000g", "99999999999999999999g", "C:/Users/someone/x" }) {
+        check_says({ "--chat-store-size", n }, wrong_size);
+        check_says({ std::string("--chat-store-size=") + n }, wrong_size);
+    }
+    CHECK(!parse_cli({ "--chat-store-size", "1g", "--chat-store-size", "1024m" }).bad); // the same said twice
+    check_says({ "--chat-store-size", "20g", "--chat-store-size", "500m" },
+               "Choose one size for finished chats: --chat-store-size 20g or --chat-store-size 500m, not both.");
+
+    const std::string forced = "--force starts one fixed setup, so it can't be used together with --chat-store or --chat-store-size. "
+                               "Leave --force out to choose them yourself.";
+    check_says({ "--force", "cpu-kiwi", "--chat-store", "off" }, forced);
+    check_says({ "--chat-store-size=1g", "--force=cuda-cherry" }, forced);
+    const cli_request all = parse_cli({ "--model", "kiwi", "--chat-store", "C:/chats", "--chat-store-size", "2g", "--chats", "auto", "--json" });
+    CHECK(!all.bad && all.json && all.choice.chat_store == "C:/chats" && all.choice.chat_store_size_mb == 2048 && all.choice.chats_auto);
+}
+
+static void test_self_measure() {
+    CHECK(!parse_cli({}).self_measure);
+    CHECK(parse_cli({ "--self-measure" }).self_measure && !parse_cli({ "--self-measure" }).bad);
+    CHECK(parse_cli({ "--json", "--self-measure", "--model", "kiwi" }).self_measure);
+    check_bad({ "--self-measure=1" }, "without a value");
+}
+
+// the names of v1.2.6 must not take over an answer that an older name had
+static void test_v126_names_keep_old_answers() {
+    const std::pair<const char *, const char *> old[] = {
+        { "--chat", "--chats" }, { "--chatz", "--chats" }, { "--chat-ts", "--chats" }, { "--chat-bit", "--chat-bits" },
+        { "--chatbits", "--chat-bits" }, { "--chat-bots", "--chat-bits" },
+    };
+    for (const auto & o : old) {
+        CHECK_EQ_STR(closest_option(o.first), o.second);
+    }
+    CHECK_EQ_STR(closest_option("--chatstore"), "--chat-store");
+    CHECK_EQ_STR(closest_option("--chat-stor"), "--chat-store");
+    CHECK_EQ_STR(closest_option("--chat-storesize"), "--chat-store-size");
+    CHECK_EQ_STR(closest_option("--selfmeasure"), "--self-measure");
 }
 
 static void test_port() {
@@ -1143,7 +1261,394 @@ static void test_setup_command() {
     }
 }
 
+//
+// v1.2.6: the engine options of a setup with the new fields, the folder for finished chats
+//
+
+static std::string env_text(const std::vector<std::pair<std::string, std::string>> & env) {
+    std::string s;
+    for (const auto & kv : env) {
+        s += (s.empty() ? "" : " ") + kv.first + "=" + kv.second;
+    }
+    return s;
+}
+
+static void test_places_and_chat_memory() {
+    for (place where : { place::cpu, place::hybrid, place::gpu }) {
+        // the recorded line of v1.2.5 for a processor start; every new field at its default changes nothing
+        const auto s     = a_setup("kiwi", where, "balanced", 1, 1);
+        const auto usual = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+        const auto env   = setup_env(s);
+        CHECK(chats_started(s) == 1 && chat_tokens_kept(s) == 8192 && chat_tokens_limit(s) == 8192);
+        CHECK(!has(env_text(env), "CHAT") && !has(env_text(env), "GIVE_BACK") && !has(env_text(env), "AIDEV_ASK") &&
+              !has(env_text(env), "UNREAD"));
+
+        // only -c and -np change, whatever the plan says
+        const auto with = [&](int memory, int length, int places, int chats) {
+            auto n        = s;
+            n.chat_memory = memory;
+            n.chat_length = length;
+            n.places      = places;
+            n.chats       = chats;
+            return n;
+        };
+        const struct { int memory, length, places, chats; const char * c; const char * np; } rows[] = {
+            { 0, 0, 0, 1, "8192", "1" },                    // as v1.2.5
+            { 0, 0, 0, 3, "24576", "3" },
+            { 0, 0, 1, 1, "8192", "1" },                    // --chats auto, one place (A2)
+            { 0, 0, 2, 1, "16384", "2" },                   // --chats auto, two places (A1)
+            { 0, 0, 2, 2, "16384", "2" },
+            { 131072, 1048576, 0, 1, "131072", "1" },       // a chat longer than its memory
+            { 131072, 1048576, 2, 1, "262144", "2" },
+            { 131072, 1048576, 0, 2, "262144", "2" },
+            { 8192, 8192, 1, 1, "8192", "1" },              // everything fits: nothing is ever forgotten
+        };
+        for (const auto & r : rows) {
+            const auto n    = with(r.memory, r.length, r.places, r.chats);
+            auto       args = setup_args(n, model("kiwi"), 8080, "C:/x", "");
+            CHECK(has_pair(args, "-c", r.c) && has_pair(args, "-np", r.np));
+            CHECK(count_token(args, "-c") == 1 && count_token(args, "-np") == 1);
+            for (const auto & kv : { std::make_pair("-c", "8192"), std::make_pair("-np", "1") }) {
+                const auto at = std::find(args.begin(), args.end(), kv.first);
+                if (at != args.end() && at + 1 != args.end()) {
+                    *(at + 1) = kv.second;
+                }
+            }
+            CHECK_EQ_STR(line(args), line(usual));
+            auto want = env;
+            if (r.length > 0) {
+                want.emplace_back("AIDEV_CHAT_LENGTH", std::to_string(r.length));
+            }
+            CHECK_EQ_STR(env_text(setup_env(n)), env_text(want));
+            CHECK(chat_tokens_limit(n) == (r.length > 0 ? r.length : 8192));
+        }
+    }
+    // the command names the places that were started
+    auto two   = a_setup("kiwi", place::cpu, "balanced", 1, 0);
+    two.places = 2;
+    CHECK_EQ_STR(setup_command(two), "aidevgen --model kiwi --where cpu --profile balanced --chats 2");
+    two.places = 1;
+    CHECK_EQ_STR(setup_command(two), "aidevgen --model kiwi --where cpu --profile balanced");
+}
+
+static void test_chat_store_env() {
+    auto       s     = a_setup("kiwi", place::cpu, "balanced", 1, 1);
+    const auto usual = setup_env(s);
+    const auto args  = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+    set_chat_store(s, "C:\\models\\chats", 137932);
+    auto want = usual;
+    want.emplace_back("AIDEV_CHAT_STORE_DIR", "C:\\models\\chats");
+    want.emplace_back("AIDEV_CHAT_STORE_MAX_MB", "137932");
+    CHECK_EQ_STR(env_text(setup_env(s)), env_text(want));
+    CHECK(setup_args(s, model("kiwi"), 8080, "C:/x", "") == args); // no option, so an older engine is not disturbed
+    // no room at all: still a number above 0
+    set_chat_store(s, "C:\\models\\chats", 0);
+    CHECK(has(env_text(setup_env(s)), "AIDEV_CHAT_STORE_MAX_MB=1") && s.chat_store_small);
+    // no store: nothing is passed and nothing is left over
+    set_chat_store(s, "", 500);
+    CHECK(s.chat_store_dir.empty() && s.chat_store_limit_mb == 0 && !s.chat_store_small);
+    CHECK(setup_env(s) == usual);
+
+    s.give_back = false;
+    want = usual;
+    want.emplace_back("AIDEV_KV_GIVE_BACK", "0");
+    CHECK(setup_env(s) == want);
+}
+
+// the table at the top of launcher-options.cpp: a part that is off is off in every engine
+static void test_parts_off() {
+    auto s = a_setup("kiwi", place::cpu, "balanced", 1, 1);
+    set_chat_store(s, "C:/chats", 1000);
+    const auto env = setup_env(s);
+    CHECK(with_parts_off(env, v126_parts()) == env); // everything on: nothing is added
+    const std::vector<std::pair<std::string, std::string>> none;
+    CHECK(with_parts_off(none, v126_parts()).empty());
+
+    v126_parts on;
+    on.store = false;
+    CHECK(!has(env_text(with_parts_off(env, on)), "AIDEV_CHAT_STORE") && with_parts_off(env, on).size() == env.size() - 2);
+    CHECK_EQ_STR(chat_store_folder(aidev_plan::user_choice(), "C:/hub", model("kiwi"), on), "");
+    on           = v126_parts();
+    on.give_back = false;
+    CHECK_EQ_STR(env_text(with_parts_off(none, on)), "AIDEV_KV_GIVE_BACK=0");
+    s.give_back = false; // said once, not twice
+    CHECK(with_parts_off(setup_env(s), on) == setup_env(s));
+    on     = v126_parts();
+    on.ask = false;
+    CHECK_EQ_STR(env_text(with_parts_off(none, on)), "AIDEV_ASK=0");
+    on        = v126_parts();
+    on.unread = false;
+    CHECK_EQ_STR(env_text(with_parts_off(none, on)), "AIDEV_UNREAD_GRACE=0");
+}
+
+static void test_chat_store_folder() {
+    const v126_parts        on;
+    aidev_plan::user_choice c;
+    // beside the model's files in the download folder, and nowhere else
+    CHECK_EQ_STR(chat_store_folder(c, "C:/hub", model("kiwi"), on), "C:/hub/models--aidevgen--Kiwi-Qwen4-35B-A3B-1bit-GGUF/chats");
+    for (const auto & m : aidev_plan::models()) {
+        CHECK_EQ_STR(chat_store_folder(c, "/hub", m, on), join_path(join_path("/hub", hf_repo_folder(m.hf_repo)), "chats"));
+    }
+    CHECK_EQ_STR(chat_store_folder(c, "", model("kiwi"), on), ""); // no download folder is known: no store
+    c.chat_store = "off";
+    CHECK_EQ_STR(chat_store_folder(c, "C:/hub", model("kiwi"), on), "");
+    c.chat_store = "E:/my chats";
+    CHECK_EQ_STR(chat_store_folder(c, "C:/hub", model("kiwi"), on), "E:/my chats");
+    CHECK_EQ_STR(chat_store_folder(c, "", model("mango"), on), "E:/my chats");
+}
+
+// the two variables of the store set by hand: what aidevgen shows, what "ready" says and what the engine gets agree
+static void test_chat_store_by_hand() {
+    const v126_parts        on;
+    aidev_plan::user_choice typed;
+    typed.chat_store         = "E:/typed";
+    typed.chat_store_size_mb = 500;
+    // nothing by hand: the options stay
+    auto c = chat_store_by_hand(typed, false, "", "");
+    CHECK(c.chat_store == "E:/typed" && c.chat_store_size_mb == 500);
+    c = chat_store_by_hand(aidev_plan::user_choice(), false, "", "");
+    CHECK(c.chat_store.empty() && c.chat_store_size_mb == 0);
+    // by hand: it wins, and each one alone
+    c = chat_store_by_hand(typed, true, "my chats", "2048");
+    CHECK(c.chat_store == "my chats" && c.chat_store_size_mb == 2048);
+    c = chat_store_by_hand(typed, false, "", "2048");
+    CHECK(c.chat_store == "E:/typed" && c.chat_store_size_mb == 2048);
+    c = chat_store_by_hand(typed, true, "my chats", "");
+    CHECK(c.chat_store == "my chats" && c.chat_store_size_mb == 500);
+    // there, but empty, or off: no store
+    for (const char * none : { "", "off", "OFF" }) {
+        c = chat_store_by_hand(typed, true, none, "");
+        CHECK_EQ_STR(chat_store_folder(c, "C:/hub", model("kiwi"), on), "");
+    }
+    // a limit that is not above 0 is none: the engine would take 0 as "no limit"
+    for (const char * none : { "0", "-5", "many", " " }) {
+        CHECK(chat_store_by_hand(typed, false, "", none).chat_store_size_mb == 500);
+        CHECK(chat_store_by_hand(aidev_plan::user_choice(), false, "", none).chat_store_size_mb == 0);
+    }
+    const long long most = chat_store_by_hand(typed, false, "", "99999999999999999999999").chat_store_size_mb;
+    CHECK(most > 0 && (uint64_t) most < UINT64_MAX / aidev_plan::MiB); // no overflow in bytes
+
+    // the engine gets the folder and the limit of the setup, whatever is set by hand
+    const auto by_hand = [](const std::string &) { return true; };
+    const auto nothing = [](const std::string &) { return false; };
+    auto       s       = a_setup("kiwi", place::cpu, "balanced", 1, 1);
+    const auto usual   = setup_env(s);
+    set_chat_store(s, "C:/full/my chats", 2048);
+    const auto env = setup_env(s);
+    CHECK(with_store_cleared(env, by_hand) == env && with_store_cleared(env, nothing) == env);
+    CHECK_EQ_STR(env_text(env_to_set(with_store_cleared(env, by_hand), by_hand)),
+                 "AIDEV_CHAT_STORE_DIR=C:/full/my chats AIDEV_CHAT_STORE_MAX_MB=2048");
+    CHECK(env_to_set(env, nothing) == env);
+    // a start without a store: a value set by hand does not reach the engine, and without one nothing is passed
+    CHECK(with_store_cleared(usual, nothing) == usual);
+    const auto cleared = env_to_set(with_store_cleared(usual, by_hand), by_hand);
+    CHECK(cleared.size() == 2 && cleared[0].first == CHAT_STORE_DIR_SWITCH && cleared[0].second.empty() &&
+          cleared[1].first == CHAT_STORE_MAX_SWITCH && cleared[1].second.empty());
+    // also when the store ships switched off
+    v126_parts off;
+    off.store = false;
+    CHECK(env_to_set(with_store_cleared(with_parts_off(env, off), by_hand), by_hand) == cleared);
+
+    CHECK(is_chat_store_switch("AIDEV_CHAT_STORE_DIR") && is_chat_store_switch("AIDEV_CHAT_STORE_MAX_MB"));
+    CHECK(!is_chat_store_switch("AIDEV_CHAT_LENGTH") && !is_chat_store_switch(""));
+}
+
+// only what the engine writes counts as stored: --chat-store may name a folder with other files in it
+static void test_stored_chat_names() {
+    CHECK(is_stored_chat("0123456789abcdef.chat") && is_stored_chat("0123456789abcdef.draft"));
+    for (const char * other : { "", ".chat", ".draft", "film.mp4", "0123456789abcdef.chat.tmp", "chat", "a.chats", "a.chat " }) {
+        CHECK(!is_stored_chat(other));
+    }
+}
+
+// SPEC of v1.2.6, test D3
+static void test_chat_store_limit() {
+    const auto gib = [](uint64_t size, uint64_t free_gib, uint64_t stored = 0) {
+        return (double) chat_store_limit(size * GiB, free_gib * GiB, stored * GiB) / 1024.0;
+    };
+    const auto near_to = [](double a, double b) { return a > b - 0.05 && a < b + 0.05; };
+    CHECK(near_to(gib(953, 230), 134.7));
+    CHECK(near_to(gib(256, 60), 34.4));
+    CHECK(near_to(gib(128, 20), 4.0));
+    CHECK(chat_store_limit(128 * GiB, 16 * GiB, 0) == 0); // only the reserve is left
+    CHECK(chat_store_limit(953 * GiB, 10 * GiB, 0) == 0);
+    CHECK(chat_store_limit(0, 0, 0) == 0);
+    // what the store holds already does not make its limit smaller at the next start
+    CHECK(near_to(gib(953, 230 - 100, 100), 134.7));
+
+    // the size of one chat with its two saved states (measured at 4 bit: 0.24 GB at 2,048 tokens, 0.54 GB at 32,768;
+    // calculated: 0.87 GB at 65,536; 16 bit from one older file: 2.07 GB at 65,536)
+    const auto gb = [](int tokens, int bits) { return (double) chat_file_bytes(tokens, bits) / 1e9; };
+    CHECK(near_to(gb(2048, 4), 0.24) && near_to(gb(32768, 4), 0.54));
+    CHECK(near_to(gb(65536, 4), 0.87) && near_to(gb(65536, 16), 2.07));
+    CHECK(gb(65536, 8) > gb(65536, 4) && gb(65536, 8) < gb(65536, 16));
+    CHECK(chat_file_bytes(1048576, 16) > 29ull * 1000 * 1000 * 1000); // no overflow
+
+    // too small for one full chat of the setup
+    auto s      = a_setup("kiwi", place::cpu, "balanced", 1, 0);
+    s.chat_bits = 4;
+    s.context   = 65536;
+    set_chat_store(s, "C:/chats", 826); // the file: 865,943,960 bytes, 825.8 MiB
+    CHECK(!s.chat_store_small);
+    set_chat_store(s, "C:/chats", 825);
+    CHECK(s.chat_store_small);
+    s.context = 1048576; // a chat that goes on past its memory: the file holds what the memory holds
+    set_chat_store(s, "C:/chats", 1000);
+    CHECK(s.chat_store_small);
+    s.chat_memory = 65536;
+    s.chat_length = 1048576;
+    set_chat_store(s, "C:/chats", 1000);
+    CHECK(!s.chat_store_small);
+}
+
+//
+// v1.2.6: the defaults that our speed and quality tests decide (V126_* in aidev-plan.h). off, the command and the
+// switches are those of the version as first built (all the checks above); on, exactly these are added
+//
+
+// `with` is `without` with these words put in at one place
+static bool only_adds(const words & with, const words & without, const words & added) {
+    if (with.size() != without.size() + added.size()) {
+        return false;
+    }
+    const auto at = std::search(with.begin(), with.end(), added.begin(), added.end());
+    if (at == with.end()) {
+        return false;
+    }
+    words rest(with.begin(), at);
+    rest.insert(rest.end(), at + (std::ptrdiff_t) added.size(), with.end());
+    return rest == without;
+}
+
+static void test_later_draft_chat_memory() {
+    using aidev_plan::later_defaults;
+    const std::pair<place, bool later_defaults::*> each[] = {
+        { place::cpu, &later_defaults::draft_kv_4bit_cpu },
+        { place::gpu, &later_defaults::draft_kv_4bit_card },
+        { place::hybrid, &later_defaults::draft_kv_4bit_hybrid },
+    };
+    for (const auto & on : each) {
+        for (place where : { place::cpu, place::gpu, place::hybrid }) {
+            for (const auto & p : aidev_plan::profiles()) {
+                for (const int bits : { 4, 8, 16 }) {
+                    for (const int guesses : { 0, 3 }) {
+                        auto s      = a_setup("durian", where, p.name, 1, guesses);
+                        s.chat_bits = bits;
+                        all_later_defaults_off();
+                        const words without = setup_args(s, model("durian"), 8080, "C:/x", "");
+                        const auto  env     = setup_env(s);
+                        CHECK(!has_token(without, "-ctkd") && !has_token(without, "-ctvd"));
+                        aidev_plan::defaults_in_use().*on.second = true;
+                        const words with = setup_args(s, model("durian"), 8080, "C:/x", "");
+                        // its own place, something to guess with, and a 4 bit chat memory: else nothing changes
+                        if (where == on.first && guesses > 0 && bits == 4) {
+                            CHECK(only_adds(with, without, { "-ctkd", "q4_0", "-ctvd", "q4_0" }));
+                        } else {
+                            CHECK(with == without);
+                        }
+                        CHECK(setup_env(s) == env);
+                    }
+                }
+            }
+        }
+    }
+    all_later_defaults_off();
+}
+
+static void test_later_fast_blocks() {
+    for (place where : { place::cpu, place::gpu, place::hybrid }) {
+        for (const auto & p : aidev_plan::profiles()) {
+            const auto s = a_setup("kiwi", where, p.name, 1, 3);
+            all_later_defaults_off();
+            const words without = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+            CHECK(!has_token(without, "--override-kv"));
+            aidev_plan::defaults_in_use().fast_blocks_256 = true;
+            const words with  = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+            const bool  fewer = where == place::cpu &&
+                                (p.name == "fast" || p.name == "faster" || p.name == "turbo" || p.name == "turbo_plus");
+            if (fewer) {
+                CHECK(only_adds(with, without, { "--override-kv", "qwen4exp.attention.indexer.top_k=int:1024" }));
+            } else {
+                CHECK(with == without);
+            }
+        }
+    }
+    all_later_defaults_off();
+}
+
+static void test_later_ssd_repairs() {
+    typedef std::vector<std::pair<std::string, std::string>> vars;
+    const vars repairs = { { "AIDEV_RAM_TIER_IDS", "1" }, { "AIDEV_EXPERT_PREFETCH_REUSE", "1" }, { "AIDEV_EXPERT_PREFETCH_LIST", "1" } };
+    for (place where : { place::cpu, place::hybrid }) {
+        for (const bool short_of_ram : { false, true }) {
+            auto s         = a_setup("kiwi", where, "balanced", 1, 1);
+            s.model_mapped = short_of_ram;
+            s.ram_tier     = short_of_ram;
+            all_later_defaults_off();
+            const vars  without = setup_env(s);
+            const words args    = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+            for (const auto & one : repairs) {
+                CHECK(std::none_of(without.begin(), without.end(), [&](const std::pair<std::string, std::string> & kv) { return kv.first == one.first; }));
+            }
+            aidev_plan::defaults_in_use().ssd_repairs = true;
+            const vars with = setup_env(s);
+            CHECK(setup_args(s, model("kiwi"), 8080, "C:/x", "") == args);
+            if (!short_of_ram) {
+                CHECK(with == without);
+                continue;
+            }
+            vars expected = without;
+            const auto at = std::find(expected.begin(), expected.end(), std::make_pair(std::string("AIDEV_EXPERT_PREFETCH"), std::string("1")));
+            CHECK(at != expected.end());
+            if (at != expected.end()) {
+                expected.insert(at + 1, repairs.begin(), repairs.end());
+            }
+            CHECK(with == expected);
+            // set by hand, it stays the person's
+            for (const auto & one : repairs) {
+                const vars kept = env_to_set(with, [&](const std::string & name) { return name == one.first; });
+                CHECK(kept.size() == with.size() - 1 && std::count(kept.begin(), kept.end(), one) == 0);
+            }
+        }
+    }
+    all_later_defaults_off();
+}
+
+// a card that is not NVIDIA: with the switch on, what is said about it is what is said about an NVIDIA card. and the
+// command a person can type never changes with any of the switches
+static void test_later_other_card() {
+    for (const auto & p : aidev_plan::profiles()) {
+        for (place where : { place::hybrid, place::gpu }) {
+            auto nvidia            = a_setup("kiwi", where, p.name, 1, 1);
+            nvidia.chat_bits_typed = true;
+            for (const int bits : { 4, 8, 16 }) {
+                nvidia.chat_bits = bits;
+                auto other       = nvidia;
+                other.backend    = "Vulkan";
+                other.devices    = { "Vulkan0" };
+                all_later_defaults_off();
+                CHECK(chat_bits_note_text(other) != chat_bits_note_text(nvidia));
+                const words  without = setup_args(other, model("kiwi"), 8080, "C:/x", "");
+                const std::string command = setup_command(other);
+                aidev_plan::defaults_in_use().vulkan_4bit = true;
+                CHECK_EQ_STR(chat_bits_note_text(other), chat_bits_note_text(nvidia));
+                CHECK_EQ_STR(chat_memory_stop_text(12, true, other, false), chat_memory_stop_text(12, true, nvidia, false));
+                CHECK(setup_args(other, model("kiwi"), 8080, "C:/x", "") == without); // the plan decides the number
+                CHECK_EQ_STR(setup_command(other), command);
+            }
+        }
+    }
+    auto s    = a_setup("kiwi", place::hybrid, "balanced", 1, 1);
+    s.backend = "Vulkan";
+    all_later_defaults_off();
+    CHECK(!has(chat_memory_stop_text(12, true, s, false), "--chat-bits"));
+    aidev_plan::defaults_in_use().vulkan_4bit = true;
+    CHECK(has(chat_memory_stop_text(12, true, s, false), "--chat-bits 4"));
+    all_later_defaults_off();
+}
+
 int main() {
+    all_later_defaults_off();
     test_every_row_is_accepted();
     test_rows_in_order();
     test_new_options();
@@ -1155,6 +1660,10 @@ int main() {
     test_v124_commands();
     test_v124_context_values();
     test_new_name_keeps_old_answers();
+    test_chats_auto();
+    test_chat_store_options();
+    test_self_measure();
+    test_v126_names_keep_old_answers();
     test_port();
     test_errors();
     test_removed_forms();
@@ -1171,5 +1680,16 @@ int main() {
     test_chat_bits_note();
     test_card_test_switch();
     test_setup_command();
+    test_places_and_chat_memory();
+    test_chat_store_env();
+    test_parts_off();
+    test_chat_store_folder();
+    test_chat_store_by_hand();
+    test_stored_chat_names();
+    test_chat_store_limit();
+    test_later_draft_chat_memory();
+    test_later_fast_blocks();
+    test_later_ssd_repairs();
+    test_later_other_card();
     return test_summary("test-aidevgen-launcher-options");
 }

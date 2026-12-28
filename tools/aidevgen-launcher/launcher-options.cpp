@@ -1,20 +1,75 @@
 // aidevgen launcher v1.2.4: the one options list and setup -> llama-server options. v1.2.5 adds --chat-bits,
-// --context auto and the start options of long chats with little memory.
+// --context auto and the start options of long chats with little memory. v1.2.6 adds --chats auto, --chat-store,
+// --chat-store-size, --self-measure, and what an engine needs for chats that go on past their memory and for finished
+// chats on the drive.
 
 #include "launcher-options.h"
 
 #include "launcher-core.h"
+#include "launcher-detect.h" // hf_repo_folder
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 
 using aidev_plan::place;
 
+// v1.2.6: the parts of this version that can ship switched off. false = the launcher starts every engine with that
+// part off, and the engine then works as in v1.2.5:
+//   V126_STORE      finished chats go to the drive. off: no folder and no limit is given to the engine
+//   V126_GIVE_BACK  a place that is free gives its chat memory back. off: AIDEV_KV_GIVE_BACK=0
+//   V126_ASK        an app is told to ask when every place is taken. off: AIDEV_ASK=0
+//   V126_UNREAD     a reply that nobody reads ends by itself. off: AIDEV_UNREAD_GRACE=0
+static constexpr bool V126_STORE     = true;
+static constexpr bool V126_GIVE_BACK = true;
+static constexpr bool V126_ASK       = true;
+static constexpr bool V126_UNREAD    = true;
+
+// the room that finished chats leave free on their drive: the larger of 16 GiB and a tenth of the drive. a choice of
+// the project (SPEC of v1.2.6, section 4), not measured
+static constexpr uint64_t STORE_RESERVE_MIN  = 16 * aidev_plan::GiB;
+static constexpr uint64_t STORE_RESERVE_PART = 10;
+// the size of one stored chat: a fixed part, its saved states, and so many bytes for each token. measured with Durian
+// at 4 bit, 3 guesses, eight files (2026-12-25): 69.9 MiB + 69.84 MiB for each saved state + 9,860 bytes for each
+// token (7,250 chat memory, 2,610 guess state). a stored chat keeps two saved states. 16 bit comes from one older file
+// (65,536 tokens, four saved states); 8 bit is an estimate between the two by the size of the numbers (4.5, 8.5 and 16
+// bits each). other models were not measured
+static constexpr uint64_t CHAT_FILE_STATE     = 73232000;                          // 69.84 MiB
+static constexpr uint64_t CHAT_FILE_FIXED     = 73295000 + 2 * CHAT_FILE_STATE;    // 69.9 MiB and two saved states
+static constexpr uint64_t CHAT_FILE_TOKEN_4   = 9860;
+static constexpr uint64_t CHAT_FILE_TOKEN_8   = 16270;
+static constexpr uint64_t CHAT_FILE_TOKEN_16  = 28290;
+
 // from the user's rule "chats x (1 + guesses) is at most 8 words in a step": more chats than words make no sense
 static const int MAX_CHATS    = aidev_plan::MAX_WORDS_PER_STEP;
+
+// v1.2.6, what the defaults of aidev-plan.h (V126_DRAFT_KV_4BIT_*, V126_FAST_BLOCKS_256, V126_SSD_REPAIRS) pass
+// to the engine when they are on:
+// the kind of the drafting block's chat memory (test E of 2026-12-25 ran with these two)
+static const char * const DRAFT_CHAT_TYPE = "q4_0";
+// the chat is searched in blocks of 4 tokens: 1024 tokens = 256 blocks, the models' own number is 2048 = 512
+static const char * const FAST_BLOCKS_OVERRIDE = "qwen4exp.attention.indexer.top_k=int:1024";
+// the profiles that may lose a little quality for speed (design notes 4.6): exact, exact_fast, high and balanced keep 512
+static const char * const FAST_BLOCKS_PROFILES[] = { "fast", "faster", "turbo", "turbo_plus" };
+// the engine's three repairs of reading ahead from the drive, all off by itself (src/aidev-ramtier.h)
+static const char * const SSD_REPAIR_SWITCHES[] = { "AIDEV_RAM_TIER_IDS", "AIDEV_EXPERT_PREFETCH_REUSE", "AIDEV_EXPERT_PREFETCH_LIST" };
+
+// true: this setup's drafting block keeps its chat memory at 4 bit. only beside a 4 bit chat memory, so what a person
+// typed with --chat-bits stays
+static bool draft_kv_4bit(const aidev_plan::setup & s) {
+    const aidev_plan::later_defaults & d = aidev_plan::defaults_in_use();
+    const bool here = s.where == place::cpu ? d.draft_kv_4bit_cpu : s.where == place::gpu ? d.draft_kv_4bit_card : d.draft_kv_4bit_hybrid;
+    return here && s.chat_bits == 4;
+}
+
+static bool reads_fewer_blocks(const aidev_plan::setup & s) {
+    // on a card the search costs nothing that shows: only where the processor computes
+    return aidev_plan::defaults_in_use().fast_blocks_256 && s.where == place::cpu &&
+           std::find(std::begin(FAST_BLOCKS_PROFILES), std::end(FAST_BLOCKS_PROFILES), s.profile) != std::end(FAST_BLOCKS_PROFILES);
+}
 
 //
 // the options list
@@ -192,9 +247,69 @@ static std::string take_profile(parse_state & st, const std::string & value) {
 }
 
 static std::string take_chats(parse_state & st, const std::string & value) {
-    if (!whole_number(value, 1, MAX_CHATS, st.req.choice.chats)) {
+    int &  chats   = st.req.choice.chats;
+    bool & by_plan = st.req.choice.chats_auto;
+    // v1.2.6: "auto" = one or two, the plan decides. only this spelling is new, every other word is refused as before
+    if (value == "auto") {
+        if (chats > 0) {
+            return "Choose one number of chats: --chats " + std::to_string(chats) + " or --chats auto, not both.";
+        }
+        by_plan = true;
+        return "";
+    }
+    int n = 0;
+    if (!whole_number(value, 1, MAX_CHATS, n)) {
         return "--chats needs a whole number from 1 to " + std::to_string(MAX_CHATS) + ".";
     }
+    if (by_plan) {
+        return "Choose one number of chats: --chats auto or --chats " + std::to_string(n) + ", not both.";
+    }
+    chats = n; // of two numbers the last one counts, as before
+    return "";
+}
+
+// v1.2.6: where finished chats are kept. the folder is never repeated in a sentence: it can hold a user's name
+static std::string take_chat_store(parse_state & st, const std::string & value) {
+    // an option in the place of the folder means that the folder was forgotten. a quote is what the shell of Windows
+    // leaves of "C:\my chats\", together with everything typed behind it
+    if (value.empty() || value[0] == '-' || value.find_first_of("\"\r\n") != std::string::npos) {
+        return "--chat-store needs a folder, or off.";
+    }
+    const std::string folder = lower(value) == "off" ? "off" : value;
+    std::string &     chosen = st.req.choice.chat_store;
+    if (!chosen.empty() && chosen != folder) {
+        return "Choose one folder for finished chats: --chat-store is there twice, with two different values.";
+    }
+    chosen = folder;
+    return "";
+}
+
+// v1.2.6: "20g", "500m" -> MiB. the letter is needed: a plain number would leave open what it counts
+static bool parse_store_size(const std::string & text, long long & mib) {
+    const char unit = text.empty() ? '\0' : (char) std::tolower((unsigned char) text.back());
+    int        n    = 0;
+    if ((unit != 'g' && unit != 'm') || text.size() > 8 || !whole_number(text.substr(0, text.size() - 1), 1, 9999999, n)) {
+        return false;
+    }
+    mib = unit == 'g' ? n * 1024ll : n;
+    return true;
+}
+
+static std::string store_size_text(long long mib) {
+    return mib % 1024 == 0 ? std::to_string(mib / 1024) + "g" : std::to_string(mib) + "m";
+}
+
+static std::string take_chat_store_size(parse_state & st, const std::string & value) {
+    long long mib = 0;
+    if (!parse_store_size(value, mib)) {
+        return "--chat-store-size needs a size with g or m, like 20g or 500m.";
+    }
+    long long & chosen = st.req.choice.chat_store_size_mb;
+    if (chosen > 0 && chosen != mib) {
+        return "Choose one size for finished chats: --chat-store-size " + store_size_text(chosen) + " or --chat-store-size " +
+               store_size_text(mib) + ", not both.";
+    }
+    chosen = mib;
     return "";
 }
 
@@ -231,6 +346,11 @@ static const std::vector<option_entry> & entries() {
         // v1.2.5. it stays after --chats: a mistyped name that is as close to both still leads to --chats
         v.push_back({ { "--chat-bits", "N", "More", "4, 8 or 16 bits for the chat memory; fewer bits take less memory" },
                       take_chat_bits });
+        // v1.2.6. both stay behind the older names for the same reason
+        v.push_back({ { "--chat-store", "FOLDER", "More", "keeps finished chats in this folder; off = not on the drive" },
+                      take_chat_store });
+        v.push_back({ { "--chat-store-size", "N", "More", "the most drive space for finished chats, like 20g or 500m" },
+                      take_chat_store_size });
         v.push_back({ { "--threads", "N", "More", "use N processor threads" }, take_threads });
         v.push_back(switch_option("--benchmark", "More", "measure the real speed, write a report, then stop",
                                   &cli_request::benchmark));
@@ -242,6 +362,8 @@ static const std::vector<option_entry> & entries() {
                                   &cli_request::json));
         v.push_back(switch_option("--no-browser", "Apps", "does not open the chat page", &cli_request::no_browser));
         v.push_back({ { "--port", "N", "Apps", "uses this port for the chat API" }, take_port });
+        v.push_back(switch_option("--self-measure", "Apps", "with --json, run the short speed check at a first start too",
+                                  &cli_request::self_measure));
         // the one option whose value may be left out (parse_cli)
         v.push_back({ { "--help", "", "Help", "shows the help, or the help on one option" }, take_help });
         v.push_back(switch_option("--exact", "Older", "the same as --profile exact", &cli_request::exact));
@@ -368,7 +490,8 @@ static std::string not_an_option_message(const std::string & typed) {
 static std::string check_together(const parse_state & st) {
     const cli_request & r = st.req;
     if (!r.force.empty() && (!r.choice.model.empty() || r.choice.where != place::any || st.profile_given ||
-                             r.choice.context > 0 || r.choice.context_auto || r.choice.chats > 0 || r.dothemath)) {
+                             r.choice.context > 0 || r.choice.context_auto || r.choice.chats > 0 || r.choice.chats_auto ||
+                             r.dothemath)) {
         return "--force starts one fixed setup, so it can't be used together with a model, a place, --profile, a chat length, "
                "--chats or --dothemath. Leave --force out to choose them yourself.";
     }
@@ -376,6 +499,11 @@ static std::string check_together(const parse_state & st) {
     if (!r.force.empty() && r.choice.chat_bits > 0) {
         return "--force starts one fixed setup, so it can't be used together with --chat-bits. Leave --force out to "
                "choose it yourself.";
+    }
+    // v1.2.6: a fixed setup starts as it always did, without a folder for finished chats
+    if (!r.force.empty() && (!r.choice.chat_store.empty() || r.choice.chat_store_size_mb > 0)) {
+        return "--force starts one fixed setup, so it can't be used together with --chat-store or --chat-store-size. "
+               "Leave --force out to choose them yourself.";
     }
     if (r.exact && st.profile_given && st.profile_opt != "exact") {
         return "--exact means --profile exact, so it can't be used together with another profile.";
@@ -438,6 +566,18 @@ cli_request parse_cli(const std::vector<std::string> & args) {
 // a setup -> llama-server
 //
 
+int chats_started(const aidev_plan::setup & s) {
+    return s.places > 0 ? s.places : s.chats;
+}
+
+int chat_tokens_kept(const aidev_plan::setup & s) {
+    return s.chat_memory > 0 ? s.chat_memory : s.context;
+}
+
+int chat_tokens_limit(const aidev_plan::setup & s) {
+    return s.chat_length > 0 ? s.chat_length : s.context;
+}
+
 static std::string share_text(double share) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%g", share); // 0 -> "0", 0.25 -> "0.25"
@@ -448,7 +588,7 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
                                     const std::string & bindir, const std::string & helper_path) {
     // the options and their order are those of the measured setups (build_args in launcher-core.cpp); a unit
     // test compares the two. why each fixed option is there is written in build_args
-    const int  chats    = std::max(1, s.chats);
+    const int  chats    = std::max(1, chats_started(s));
     const bool guessing = s.guesses > 0 && !s.spec_type.empty();
 
     std::vector<std::string> args;
@@ -462,8 +602,9 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
     add({ "-lm", s.model_mapped ? "mmap" : "none" });
     add({ "--lazy-mode", s.lazy_lookup ? "on" : "off" });
     add({ "-nr" });
-    // -c is the room for all chats together: each one gets the chat length of the setup
-    add({ "-c", std::to_string(s.context * chats), "-np", std::to_string(chats) });
+    // -c is the room for all chats together: each one gets the chat length of the setup. v1.2.6: or what the plan
+    // keeps word for word of a chat that can go on past its memory (setup_env passes how long it may get)
+    add({ "-c", std::to_string(chat_tokens_kept(s) * chats), "-np", std::to_string(chats) });
     // v1.2.5: the kind of the chat memory is always named, also 16 bit: the engine would else take the profile's
     // own, which can be another than the plan counted with
     const std::string chat_type = s.chat_bits == 4 ? "q4_0" : s.chat_bits == 8 ? "q8_0" : "f16";
@@ -516,6 +657,9 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
         } else {
             add({ "--spec-draft-vocab", "draft_vocab_65536.txt" });
         }
+        if (draft_kv_4bit(s)) {
+            add({ "-ctkd", DRAFT_CHAT_TYPE, "-ctvd", DRAFT_CHAT_TYPE });
+        }
     }
     if (s.poll0) {
         add({ "--poll", "0" });
@@ -531,6 +675,9 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
 
     add({ "--cache-ram", std::to_string(s.prompt_cache_mib) });
     add({ "--dld-profile", s.profile });
+    if (reads_fewer_blocks(s)) {
+        add({ "--override-kv", FAST_BLOCKS_OVERRIDE });
+    }
     add({ "--port", std::to_string(port), "--host", "127.0.0.1", "--cors-origins", "localhost" });
     return args;
 }
@@ -545,6 +692,11 @@ std::vector<std::pair<std::string, std::string>> setup_env(const aidev_plan::set
     if (s.ram_tier) {
         env.emplace_back("AIDEV_RAM_TIER", "auto");
         env.emplace_back("AIDEV_EXPERT_PREFETCH", "1");
+        if (aidev_plan::defaults_in_use().ssd_repairs) {
+            for (const char * name : SSD_REPAIR_SWITCHES) {
+                env.emplace_back(name, "1");
+            }
+        }
     }
     // v1.2.5: the chat may not fit the RAM. all of its memory is then taken at the start, so it fails there and not
     // in the middle of a chat
@@ -557,13 +709,130 @@ std::vector<std::pair<std::string, std::string>> setup_env(const aidev_plan::set
     if (s.backend != "CUDA") {
         env.emplace_back(CARD_TEST_SWITCH, "0");
     }
+    // v1.2.6: how long one chat may get when that is more than its memory holds, and the folder for finished chats
+    if (s.chat_length > 0) {
+        env.emplace_back("AIDEV_CHAT_LENGTH", std::to_string(s.chat_length));
+    }
+    if (!s.chat_store_dir.empty()) {
+        env.emplace_back(CHAT_STORE_DIR_SWITCH, s.chat_store_dir);
+        // never 0, which could be read as "no limit": 1 MiB is less than any chat, so nothing is stored then
+        env.emplace_back(CHAT_STORE_MAX_SWITCH, std::to_string(std::max(1ll, s.chat_store_limit_mb)));
+    }
+    if (!s.give_back) {
+        env.emplace_back("AIDEV_KV_GIVE_BACK", "0");
+    }
     return env;
+}
+
+v126_parts v126_built() {
+    v126_parts on;
+    on.store     = V126_STORE;
+    on.give_back = V126_GIVE_BACK;
+    on.ask       = V126_ASK;
+    on.unread    = V126_UNREAD;
+    return on;
+}
+
+std::vector<std::pair<std::string, std::string>> with_parts_off(std::vector<std::pair<std::string, std::string>> env,
+                                                                const v126_parts & on) {
+    const auto off = [&env](const char * name) {
+        if (std::none_of(env.begin(), env.end(), [&](const std::pair<std::string, std::string> & kv) { return kv.first == name; })) {
+            env.emplace_back(name, "0");
+        }
+    };
+    if (!on.store) {
+        env.erase(std::remove_if(env.begin(), env.end(), [](const std::pair<std::string, std::string> & kv) {
+            return is_chat_store_switch(kv.first);
+        }), env.end());
+    }
+    if (!on.give_back) {
+        off("AIDEV_KV_GIVE_BACK");
+    }
+    if (!on.ask) {
+        off("AIDEV_ASK");
+    }
+    if (!on.unread) {
+        off("AIDEV_UNREAD_GRACE");
+    }
+    return env;
+}
+
+//
+// v1.2.6: the folder for finished chats
+//
+
+std::string chat_store_folder(const aidev_plan::user_choice & choice, const std::string & cache_dir,
+                              const aidev_plan::model_row & m, const v126_parts & on) {
+    if (!on.store || choice.chat_store == "off") {
+        return "";
+    }
+    if (!choice.chat_store.empty()) {
+        return choice.chat_store;
+    }
+    // the model's own folder in the download folder, which holds the model file. not the folder of one version of the
+    // file inside it: that one is not known before the first download, and an update would leave the chats behind
+    return cache_dir.empty() ? "" : join_path(join_path(cache_dir, hf_repo_folder(m.hf_repo)), "chats");
+}
+
+aidev_plan::user_choice chat_store_by_hand(aidev_plan::user_choice choice, bool dir_set, const std::string & dir,
+                                           const std::string & max_mb) {
+    if (dir_set) {
+        choice.chat_store = dir.empty() || lower(dir) == "off" ? "off" : dir;
+    }
+    const long long mib = std::strtoll(max_mb.c_str(), nullptr, 10); // 0 also when it is no number
+    if (mib > 0) {
+        choice.chat_store_size_mb = std::min(mib, 9999999 * 1024ll); // the most that --chat-store-size takes
+    }
+    return choice;
+}
+
+bool is_chat_store_switch(const std::string & name) {
+    return name == CHAT_STORE_DIR_SWITCH || name == CHAT_STORE_MAX_SWITCH;
+}
+
+std::vector<std::pair<std::string, std::string>> with_store_cleared(std::vector<std::pair<std::string, std::string>> env,
+                                                                    const std::function<bool(const std::string &)> & set_by_hand) {
+    for (const char * name : { CHAT_STORE_DIR_SWITCH, CHAT_STORE_MAX_SWITCH }) {
+        if (set_by_hand(name) &&
+            std::none_of(env.begin(), env.end(), [&](const std::pair<std::string, std::string> & kv) { return kv.first == name; })) {
+            env.emplace_back(name, "");
+        }
+    }
+    return env;
+}
+
+bool is_stored_chat(const std::string & file_name) {
+    for (const std::string end : { ".chat", ".draft" }) {
+        if (file_name.size() > end.size() && file_name.compare(file_name.size() - end.size(), end.size(), end) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+long long chat_store_limit(uint64_t drive_size, uint64_t drive_free, uint64_t stored) {
+    const uint64_t reserve = std::max(STORE_RESERVE_MIN, drive_size / STORE_RESERVE_PART);
+    const uint64_t room    = drive_free + stored; // else a store that is half full would count as full at the next start
+    return room > reserve ? (long long) ((room - reserve) / aidev_plan::MiB) : 0;
+}
+
+uint64_t chat_file_bytes(int tokens, int chat_bits) {
+    const uint64_t each = chat_bits == 4 ? CHAT_FILE_TOKEN_4 : chat_bits == 8 ? CHAT_FILE_TOKEN_8 : CHAT_FILE_TOKEN_16;
+    return CHAT_FILE_FIXED + each * (uint64_t) std::max(0, tokens);
+}
+
+void set_chat_store(aidev_plan::setup & s, const std::string & dir, long long limit_mb) {
+    s.chat_store_dir      = dir;
+    s.chat_store_limit_mb = dir.empty() ? 0 : std::max(0ll, limit_mb);
+    // of a chat that goes on past its memory only what the memory holds is written
+    s.chat_store_small    = !dir.empty() &&
+                            (uint64_t) s.chat_store_limit_mb * aidev_plan::MiB < chat_file_bytes(chat_tokens_kept(s), s.chat_bits);
 }
 
 std::vector<std::pair<std::string, std::string>> env_to_set(std::vector<std::pair<std::string, std::string>> env,
                                                             const std::function<bool(const std::string &)> & set_by_hand) {
     env.erase(std::remove_if(env.begin(), env.end(), [&](const std::pair<std::string, std::string> & kv) {
-        return set_by_hand(kv.first);
+        return set_by_hand(kv.first) && !is_chat_store_switch(kv.first);
     }), env.end());
     return env;
 }
@@ -588,8 +857,8 @@ std::string setup_command(const aidev_plan::setup & s) {
     if (s.chat_bits_typed) {
         cmd += " --chat-bits " + std::to_string(s.chat_bits); // the profile's own is not named
     }
-    if (s.chats > 1) {
-        cmd += " --chats " + std::to_string(s.chats);
+    if (chats_started(s) > 1) {
+        cmd += " --chats " + std::to_string(chats_started(s));
     }
     return cmd;
 }
@@ -598,9 +867,10 @@ std::string setup_command(const aidev_plan::setup & s) {
 // v1.2.5: what else belongs to a start
 //
 
-// a card used through Vulkan (not NVIDIA): 4 and 8 bit chat memory were not run there
-static bool card_not_nvidia(const aidev_plan::setup & s) {
-    return s.where != place::cpu && s.backend == "Vulkan";
+// a card used through Vulkan (not NVIDIA) keeps 16 bit by itself: 4 and 8 bit chat memory were not run there
+// (v1.2.6: with V126_VULKAN_4BIT it is treated as an NVIDIA card)
+static bool card_keeps_16_bit(const aidev_plan::setup & s) {
+    return s.where != place::cpu && aidev_plan::other_card_keeps_16_bit(s.backend);
 }
 
 std::string chat_bits_note_text(const aidev_plan::setup & s) {
@@ -609,7 +879,7 @@ std::string chat_bits_note_text(const aidev_plan::setup & s) {
     }
     const std::string typed = "--chat-bits " + std::to_string(s.chat_bits);
     // the engine keeps 16 bit on such a card unless the person typed another value
-    if (card_not_nvidia(s)) {
+    if (card_keeps_16_bit(s)) {
         const std::string keeps = "This graphics card keeps the chat memory at 16 bit by itself";
         return keeps + (s.chat_bits == 16 ? ", so " + typed + " changes nothing." : ": " + typed + " was not tested on it.");
     }
@@ -632,9 +902,9 @@ std::string chat_memory_stop_text(long long exit_code, bool line_seen, const aid
     }
     const std::string what = "The PC ran out of memory in the middle of the chat, so the AI engine stopped; ";
     // what to type: a chat half as long (whole "k", never below the shortest), a smaller chat memory, or both.
-    // a --force start takes neither, and 4 bit is not used on a card that is not NVIDIA
+    // a --force start takes neither, and 4 bit is not used on a card that keeps 16
     const bool shorter = !forced && s.context > aidev_plan::MIN_CONTEXT;
-    const bool smaller = !forced && s.chat_bits != 4 && !card_not_nvidia(s);
+    const bool smaller = !forced && s.chat_bits != 4 && !card_keeps_16_bit(s);
     if (!shorter && !smaller) {
         return what + "close other programs, then open aidevgen again.";
     }

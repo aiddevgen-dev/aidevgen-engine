@@ -6,10 +6,12 @@ is expected to work but was not measured. **The Linux build has no speed measure
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
 **Which version do I have?** Run `llama-server.exe --version` (Linux: `./llama-server --version`) in the aidevgen folder.
-This guide describes the **current release, v1.2.5**. What it marks "v1.2.5" does **not** exist on v1.2.4
+This guide describes the **current release, v1.2.6**. It is the one to use. v1.2.5 was released at the same
+time, and v1.2.6 holds everything in it. What the guide marks "v1.2.6" does **not** exist on v1.2.5 or older,
+and what it marks "v1.2.5" does **not** exist on v1.2.4
 or older. Anywhere it says "needs v1.2.4", that behavior does not exist on v1.2.3prod or older; where it
 says "as of v1.2.2" or "requires v1.2.2", it does not exist on a build older than v1.2.2. If `--version`
-doesn't print `aidevgen: 1.2.5` or newer,
+doesn't print `aidevgen: 1.2.6` or newer,
 download the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.
 On **v1.2.3** (without "prod"), the Kiwi and Durian models could download the small drafter file
 instead of the model; v1.2.3prod and newer fix that.
@@ -64,11 +66,14 @@ The screen says "Best for your PC" and has these keys: M (which model), W (where
 against speed), C (how much of a chat it remembers), D (every choice, with its speed), H (help) and
 Q (quit).
 
+From v1.2.6 aidevgen also measures your PC by itself: the first time it starts a setup, a short speed
+check runs before the chat opens, and you can skip it (see [Your PC is measured by itself](#chats-v126)).
+
 A model does not have to fit in memory completely. It stays on the drive, and each word needs only a
 small part of it. Memory size decides how fast it runs, not whether it runs. `aidevgen --dothemath`
 (v1.2.4) shows every choice for your PC, with how fast each is expected to be (an estimate); add
 `--details` to see why. From v1.2.5 it also shows the longest chat of each choice, and a speed your PC
-measured itself with `--benchmark` replaces the estimate. The launcher gives one of four answers for a setup: **full speed**, **slower** (part is read from the
+measured itself with `--benchmark` (from v1.2.6 also at the first start of a setup) replaces the estimate. The launcher gives one of four answers for a setup: **full speed**, **slower** (part is read from the
 drive), **very slow**, or **cannot run**. The only thing that stops a start is no room on the drive for
 the download. No speed is promised for PCs with little memory.
 
@@ -80,6 +85,10 @@ picks. That cache is the standard Hugging Face cache, not this download's own fo
 `%USERPROFILE%\.cache\huggingface\hub` on Windows, `~/.cache/huggingface/hub` on Linux (unless
 `LLAMA_CACHE` or `HF_HOME` is set). Deleting the aidevgen folder does **not** delete the
 downloaded model — delete the model's own folder in that cache instead to free the space.
+
+From v1.2.6 your finished chats are also kept on the drive, in a folder `chats` in that model's folder of
+the same cache (see [Chats](#chats-v126)). Deleting the aidevgen folder does not delete them; deleting the
+model's folder in the cache does.
 
 If a setup does not start, aidevgen tries the next lower one by itself and says so. If that one uses
 another model, it is a separate download, so keep room for it.
@@ -111,8 +120,9 @@ You can choose four things (leave any out and aidevgen picks it):
   2. Where:        --where PLACE    cpu, gpu, hybrid
   3. Profile:      --profile NAME   exact, exact_fast, high, balanced, fast, faster, turbo, turbo_plus
   4. Chat length:  --context SIZE   8k, 16k, 32k, 64k, 128k ... 1m, auto
-  Chats:           --chats N
+  Chats:           --chats N        or auto
   Chat memory:     --chat-bits N    4, 8, 16
+  Stored chats:    --chat-store FOLDER or off, --chat-store-size SIZE
 
 Examples:
   aidevgen --model kiwi
@@ -121,7 +131,7 @@ Examples:
 
 Help on one option:   aidevgen --help model
 More options:         --threads N  --benchmark  --help
-For apps:             --json  --no-browser  --port N
+For apps:             --json  --no-browser  --port N  --self-measure
 Older options:        --exact  --force <plan>  --redetect
 ```
 
@@ -153,7 +163,12 @@ If the card cannot hold what `--where gpu` needs, aidevgen does not stop: it run
 | `turbo_plus` | No passed quality check, expect some degraded replies |
 
 The processor speed-up is on with every profile except `exact`. If you leave the profile out, aidevgen
-uses `exact` where an NVIDIA card does the work, and `balanced` otherwise.
+uses `exact` where an NVIDIA card does the work, and `balanced` otherwise. From v1.2.6, for a chat longer than
+8k it can take `balanced` on an NVIDIA card too, when `exact` has too little room for the chat; the oldest part
+after the start of the chat can then be forgotten. A profile you name is never changed.
+
+From v1.2.6, where the processor does the work, `fast`, `faster`, `turbo` and `turbo_plus` read 256 in place of 512
+blocks of a long chat: about 0.01 higher loss in our test, no fact lost.
 
 From v1.2.5, where only the processor works, the launcher also does not try a guessed word that the engine
 is not sure enough of, with every profile except `exact`. This can change the wording too, so
@@ -166,10 +181,18 @@ precisely it is kept:
 |---|---|
 | `4` | The smallest, so longer chats fit in the same memory. The default with every profile except `exact` |
 | `8` | In between |
-| `16` | The largest, as in v1.2.4. The default with `exact`, and on cards that are not NVIDIA |
+| `16` | The largest, as in v1.2.4. The default with `exact` |
 
 A value you type wins. With 4 or 8 bit, replies can differ in wording from 16 bit; no quality loss was measured
-in our tests (chats up to 131k tokens). 4 and 8 bit were not tested on cards that are not NVIDIA.
+in our tests (chats up to 131k tokens). Until v1.2.5 a card that is not NVIDIA kept 16 bit. From v1.2.6 it
+gets the same default as an NVIDIA card; that was tested on one NVIDIA card driven through Vulkan, not on an
+AMD or Intel card.
+From v1.2.6, where the processor alone or a graphics card alone does the work and the chat memory is 4 bit,
+aidevgen also keeps the memory of the part that guesses words ahead at 4 bit (before: 16). On the processor the
+replies stayed the same word for word in our test, at the same speed. With a card, replies can differ in wording
+from v1.2.5 (tested on one NVIDIA card, also driven through Vulkan; not on an AMD or Intel card). Where a card and
+the processor share the work it stays 16 bit. With `llama-server` started by hand this is
+`-ctkd q4_0 -ctvd q4_0`; the published commands do not carry it.
 `aidevgen --help chat-bits` explains it.
 
 **How much of a chat it remembers.** `--context SIZE` is the length of one chat. Left out, it is 8k
@@ -195,16 +218,23 @@ what that costs. With `--chats N` every chat gets this size. When a chat is near
 so in its window, and again when it is full: start a new chat, or start aidevgen with a larger
 `--context`.
 
-From v1.2.5 on Windows, where the processor does the work, the chat memory is taken as the chat grows and
-not all at the start. If the PC runs out of memory while a chat grows, the engine stops with one plain
-line. Where aidevgen expects that the chat may not fit, it switches this off, so that such a start fails at
-once. On Linux this stays off in this release (the system would end the program without that line);
-`AIDEV_KV_LAZY=1` switches it on.
+From v1.2.6, with every profile except `exact`, a long chat no longer needs a smaller setup: when a chat
+length above 16k would not fit where the model runs, aidevgen keeps the model there, and the chat goes on
+by forgetting its oldest part (see [Chats](#chats-v126)). Such a chat is full only when it reaches the chat
+length.
+
+Where the processor does the work, on Windows from v1.2.5 and on Linux from v1.2.6, the chat memory is taken
+as the chat grows and not all at the start. If the PC runs out of memory while a chat grows, the engine
+stops: on Windows with one plain line; on Linux the system ends it and aidevgen says so. Where aidevgen
+expects that the chat may not fit, it switches this off, so that such a start fails at once.
+`AIDEV_KV_LAZY=0` takes all chat memory at the start. On Mac this stays off; `AIDEV_KV_LAZY=1` switches it on.
 
 Two things to know about long chats. A long text is read far more slowly on the processor than on a
 graphics card: a text that fills a 64k chat takes minutes there before the reply starts. And the chat
-itself is never read from the drive, so a chat length that alone needs more memory than the PC has may
-not start; aidevgen says so before it tries (from v1.2.5 also as "may not start" in the `--dothemath` table).
+memory in use is never read from the drive while a reply is written, so chat memory that alone needs more
+than the PC has may not start; aidevgen says so before it tries (from v1.2.5 also as "may not start" in the
+`--dothemath` table). From v1.2.6 the profiles other than `exact` can hold less chat memory than the chat
+length, and forget the oldest part.
 
 **The longest chat (v1.2.5).** `--dothemath` has a column with the longest chat of each choice: the longest of
 8k, 16k and so on up to 1m at which that choice still runs at the same place and with the same answer (full
@@ -227,17 +257,106 @@ card, not on real small cards.
 
 **Other options.**
 
-- `--chats N` runs several chats at once.
+- `--chats N` runs several chats at once. From v1.2.6, `--chats auto` takes one or two (see
+  [Chats](#chats-v126)).
 - `--dothemath` shows every choice for this PC, with its speed; type a number to start one, or T and a
   number to measure it first. These speeds are estimates, not measurements, except where it says that your
   PC measured one (v1.2.5). From v1.2.5 it also shows the longest chat of each choice, the speed with a full
   chat, the reading speed and what a small card gave up. `--dothemath --details`
   adds the technical reason, the memory numbers and the full command under every choice.
 - `aidevgen --help model` explains one option. The pages are `model`, `where`, `profile`, `context`,
-  `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`.
+  `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`. From v1.2.6 the help also
+  covers the new options.
 - The older options `--exact`, `--force <plan>` and `--redetect` still work. `--threads N` and
   `--benchmark` work as before. From v1.2.5 what `--benchmark` measures is also saved on your PC, and
   `--dothemath` uses it: that choice shows the measured speed, and the other estimates are corrected with it.
+
+### Chats (v1.2.6)
+
+v1.2.6 changes how chats are handled. Nothing here needs a setting. No speed or memory figures are published
+for these parts.
+
+**A reply nobody reads ends by itself.** If the page or program that asked for a reply is gone (a closed tab,
+a closed app, a lost connection), the engine ends that reply after about 30 seconds, or at once when another
+request is waiting for its place. Before v1.2.6 such a reply could go on until the chat was full, and the next
+chat waited behind it. A reply that is still being read is not ended this way, also when its chat is not on
+screen. A page that is loaded again in time gets the reply back. `AIDEV_UNREAD_GRACE` sets the seconds; `0`
+means never, as before.
+
+**Finished chats are kept on the drive.** With `aidevgen`, a chat is written to the drive as soon as its reply
+has ended, by itself or because it was stopped. When you go on with that chat, also after a restart, it is
+loaded and not read again, which takes a moment before the reply. A very short chat is not written; reading
+it again takes about as long as loading it.
+
+- Where: a folder `chats` in that model's folder of the Hugging Face cache. aidevgen shows its full path on the
+  start screen and under `--dothemath`. `--chat-store FOLDER` names another folder, and `--chat-store off` keeps
+  no chats.
+- What is in it: your chats as the engine holds them, with what was written in them. Treat the folder like the
+  chats themselves. Deleting a chat in the chat page does not delete its stored file.
+- How much: `--chat-store-size SIZE`, a number with `g` (GiB) or `m` (MiB), for example `--chat-store-size 20g`.
+  Left out, the limit is what the drive has free at the start plus what stored chats already take, less a
+  reserve: the larger of 16 GiB and a tenth of the size of the drive.
+- A long chat makes a large file, and the whole chat is written after every reply.
+- Less writing: with `AIDEV_CHAT_STORE_APPEND=1` (off when not set), when a stored chat went on and is stored
+  again, only what is new is written, in extra `.rows` files beside the chat's `.chat` file.
+- Writing in the background: with `AIDEV_CHAT_STORE_ASYNC=1` (off when not set), a finished chat is first
+  copied inside RAM and then written to the drive, so the other chats do not stand still during the write. The
+  copy takes at most 1 GiB and at most a quarter of the free RAM; a larger chat is written as before. The other
+  chats still wait while the copy is made. Where graphics card and processor share the work, that was most of
+  the wait in our test, so the switch gained little there; on the card alone and on the processor alone the
+  wait was clearly shorter with it. On Linux in a container with a memory limit, the free RAM it reads is that
+  of the whole PC, not the limit.
+- When the store is full, the engine deletes nothing. A chat that does not fit stays in its place until another
+  chat needs that place, and is read again when you next go on with it. Nothing fails and no text is lost. To
+  make room, close aidevgen and delete files in that folder, or set a larger limit.
+- When the limit is smaller than one chat of your chat length, aidevgen says so at the start.
+- Where only the processor works, the RAM a chat used is given back once it is on the drive. On Linux this is
+  new in v1.2.6, where the chat memory grows with the chat; it was checked there by the engine's own test, not
+  with a model. On a graphics card, and with `AIDEV_KV_LAZY=0`, that memory stays taken, but the place is free
+  for the next chat.
+
+**A long chat goes on.** When a chat length above 16k is more than your PC can hold where the model runs,
+aidevgen holds what fits (at least 16k), and the chat does not end when that memory is full. The engine
+forgets the oldest part after the start of the chat (the system prompt and the tool list) and goes on. The
+start screen then says how many tokens back the chat is kept word for word, and how long the chat can get.
+Nothing is read again, and the chat page or your app still holds the whole text. The start and the newest
+part of the chat stay as they are; a detail that stood only in the forgotten part is gone. One reply can be at most as
+long as the chat memory; then it ends, as in a full chat. This never happens with `exact`; aidevgen picks
+`exact` by itself where an NVIDIA card does the work and `exact` has room for the chat, so choose another
+profile there if you want it. With
+`--context auto`, or a chat length that fits, nothing is forgotten. How well a long chat goes on after
+forgetting was not measured.
+
+`AIDEV_FORGET_RULE` sets what is forgotten first. Not set or `A`: the oldest part, as before. With `B` the
+engine counts which parts of the chat the model looks at and forgets first the parts it looked at least; several
+separate parts of a chat can then be gone. It only matters when `AIDEV_CHAT_LENGTH` lets a chat get longer than
+its chat memory. `B` is new and was tested less than `A`. It is off by default.
+
+**Two chats at once when there is room.** With `--chats auto`, aidevgen takes a second chat place when your PC
+has the memory for it and the setup stays as it is, at full speed with both places. Otherwise there is one
+place. It never takes more than two. Two chats answered at once are each slower than
+one alone. Without `--chats` there is one place, as before, and a number you type always wins.
+
+**An app can ask before a reply is stopped.** See [The chat API in v1.2.6](#the-chat-api-in-v126).
+
+**Your PC is measured by itself.** The first time aidevgen starts a setup, it runs a short speed check before
+the chat opens and saves the result on your PC; you can skip it. `--dothemath` then uses the result in place of
+its built-in estimate, as it already does after `--benchmark`. A program that starts aidevgen with `--json` gets
+this only with `--self-measure`.
+
+The check, and `--benchmark`, also ask for one more short reply without guessed words and keep what a guessed
+word costs on your PC, so the first start takes one short reply longer. `aidevgen-log.txt` then has the line
+`[aidevgen] guessing: X ms for a token without it, Y ms for a step with it, T words tried and K kept per step`
+(X, Y, T and K are numbers), and `aidevgen-measured.txt` gets two more `setup` lines for each measured setup
+(with `est_tok_s=0.00`; older versions of aidevgen ignore them). Nothing uses these numbers to change a setup
+yet.
+
+### What was tested (v1.2.6)
+
+v1.2.6 was tested on one PC (Ryzen 5900X, 64 GB RAM, RTX 3060 12 GB), with stored chats on an SSD. Not
+tested: any other graphics card, two cards, the new parts on Linux, stored chats on a drive that is not an
+SSD, Mac, a real 4-core PC, a real PC with little RAM. Not measured: how well a long chat goes on after
+forgetting, and whether one chat alone is slower when a second place is open. No gain is claimed for `exact`.
 
 ### What was tested (v1.2.5)
 
@@ -367,7 +486,7 @@ with `-fa off` and on cards that are not NVIDIA.
 
 Three engine switches are new. `AIDEV_KV_LAZY` (chat memory in RAM is taken as the chat grows) and
 `AIDEV_IDXCACHE_TRIM` (a smaller index, same replies) are on by themselves for the Qwen4 models aidevgen
-ships (`AIDEV_KV_LAZY` on Windows only; on Linux set it to `1`). `AIDEV_CKPT_KEEP_FIRST` (keeps the saved
+ships (`AIDEV_KV_LAZY` on Windows and, from v1.2.6, on Linux; not on Mac). `AIDEV_CKPT_KEEP_FIRST` (keeps the saved
 state after the system prompt) is on with every `--dld-profile` except `exact`. Set one to `0` to turn it
 off.
 
@@ -376,6 +495,30 @@ If you keep saved chats (`--slot-save-path`): a chat file saved by v1.2.4 with `
 kept at 16 bit, and v1.2.5 keeps 4 bit there: the server refuses it with one line that names the options it
 needs (`-ctk f16 -ctv f16`), keeps running, and reads the text again. A chat file is also refused, as before,
 with another number of guessed words (`--spec-draft-n-max`) than it was saved with.
+
+#### Chats with `llama-server` (v1.2.6)
+
+The commands on this page stay as they are. With `llama-server` started by hand:
+
+- A reply nobody reads ends by itself, as under [Chats](#chats-v126). `AIDEV_UNREAD_GRACE=0` switches that off.
+- The header `X-Aidev-Ask` works as in section 3. `AIDEV_ASK=0` makes the server ignore it.
+- No chat is stored unless you set `AIDEV_CHAT_STORE_DIR` (the full path of a folder) and
+  `AIDEV_CHAT_STORE_MAX_MB` (the limit in MiB) before you start it.
+- With `--slot-save-path` no chat is stored: the `/slots` save and restore calls and the store would both manage
+  the same chat. The server says "the chat store is off because --slot-save-path is set", and
+  `GET /v1/stored-chats` answers `"enabled": false`. `aidevgen` never passes that option.
+- A chat goes on past its chat memory only when you set `AIDEV_CHAT_LENGTH`, the number of tokens one chat
+  may reach. It has to be more than the chat memory of one place (`-c` divided by `-np`), for example
+  `-c 8192 -np 1` with `AIDEV_CHAT_LENGTH=32768`. It is ignored with `--dld-profile exact` and with
+  `--context-shift`.
+- `AIDEV_KV_GIVE_BACK=0` keeps the RAM of a chat that has left its place.
+- `AIDEV_CHAT_STORE_APPEND=1`, `AIDEV_CHAT_STORE_ASYNC=1` and `AIDEV_FORGET_RULE=B` work as under
+  [Chats](#chats-v126). Not set, they change nothing.
+- `AIDEV_IDX_SCAN4=1` (off when not set) is a faster way to search a very long chat on the processor. It picks
+  exactly the same parts of the chat, so replies do not change. It is used only when no graphics card takes part,
+  and only from a chat memory of 524,288 tokens per chat on; `AIDEV_IDX_SCAN4_MIN` sets that number of tokens.
+  It pays for chats from about 525,000 tokens on; that was timed in a bench on real chat data, not inside the
+  engine, and a shorter chat in a chat memory that large gets slightly slower with it.
 
 Use the same two commands for any other CPU variant — just change the `-hf` repo name:
 
@@ -545,6 +688,18 @@ From v1.2.4 the command below also names `--dld-profile exact_fast` for the new 
 (**needs v1.2.4**; on v1.2.3 or older, write `exact` instead). It takes about 83 MB more RAM, and its
 speed has not been measured in this low-memory setup.
 
+On Windows, before v1.2.6, this low-memory setup could run much slower than it had to, because Windows
+threw the engine's memory out each time the engine asked for more room. From v1.2.6 the engine asks in a way
+that avoids this; `AIDEV_WS_KEEP_MAX=0` brings the old behaviour back.
+
+From v1.2.6 aidevgen also switches on three repairs of reading ahead from the drive in this setup
+(`AIDEV_RAM_TIER_IDS`, `AIDEV_EXPERT_PREFETCH_REUSE`, `AIDEV_EXPERT_PREFETCH_LIST`). On Windows, with RAM held on
+a 64 GB PC so that 7 to 9 GB stayed available, the model answered clearly faster with them and read about half
+as much from the drive; with enough RAM they change nothing that matters. Not measured on a real small PC or on
+a drive that is not an NVMe SSD. Set the three to `0` before you start to switch them off. `llama-server`
+started by hand leaves them off unless you set them to `1`, and so does the older `--force cpu-lowram`, which
+starts this setup as it did before.
+
 This is the hand-run command:
 
 Windows:
@@ -624,11 +779,11 @@ CPU-core-bound the way CPU inference is).
 
 ### For testers
 
-To benchmark your machine's performance, run `aidevgen --benchmark`. Results are written to `aidevgen-benchmark.txt` next to `aidevgen-log.txt`. Send that file with any performance report. From v1.2.5 the result is also saved on your PC, and `--dothemath` uses it.
+To benchmark your machine's performance, run `aidevgen --benchmark`. Results are written to `aidevgen-benchmark.txt` next to `aidevgen-log.txt`. Send that file with any performance report. From v1.2.5 the result is also saved on your PC, and `--dothemath` uses it. From v1.2.6 it also asks for one more short reply without guessed words (see [Chats](#chats-v126)).
 
-**Thread count:** use `--threads N` to override the default thread count (the launcher picks physical core count automatically).
+**Thread count:** use `--threads N` to override the default thread count (the launcher picks physical core count automatically; from v1.2.6 never more threads than the PC or the container has logical processors).
 
-**Low-memory testing:** the older name `--force cpu-lowram` still works. It starts Kiwi on the processor in the low-memory setup, whatever RAM the PC has. It cannot be combined with a model, a place or a profile.
+**Low-memory testing:** the older name `--force cpu-lowram` still works. It starts Kiwi on the processor in the low-memory setup, whatever RAM the PC has. It cannot be combined with a model, a place or a profile. It does not switch on the three read-ahead repairs of v1.2.6; set `AIDEV_RAM_TIER_IDS=1`, `AIDEV_EXPERT_PREFETCH_REUSE=1` and `AIDEV_EXPERT_PREFETCH_LIST=1` before you start to test with them.
 
 **AVX2 vs AVX-512:** on a CPU with AVX-512, the launcher picks the highest-tier AVX-512 variant
 automatically. To compare it against the plain AVX2 path:
@@ -664,6 +819,67 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 For one-off prompts without a server, use `llama-cli` with the same model options and
 `-p "your prompt"`.
 
+### The chat API in v1.2.6
+
+Nothing old changes: a program written for v1.2.4 needs no change. What is new is only used by a program that
+asks for it. A server older than v1.2.6 ignores the new header and answers the new addresses with 404.
+
+**Stop a reply.** Close the connection of that request. If you sent the header `X-Conversation-Id`, the reply
+lives on the server, so also send `DELETE /v1/stream?conv_id=ID`. Send that header only with a streamed chat
+reply you may come back to, not with a title or a summary.
+
+**Ask before a chat is stopped.** Send the header `X-Aidev-Ask: 1` with a chat request. When every chat place
+is busy with a reply that is being read, the server answers at once (the values are made up):
+
+```
+HTTP 409
+{"error":{"code":409,"type":"place_taken_error",
+  "message":"Every chat place is busy with a reply that is still being read.",
+  "places":1,"waiting":0,
+  "busy":[{"place":0,"id":"chatcmpl-9aXk2","conv_id":"c81f0b6e","stream":true,"phase":"writing",
+           "tokens_written":812,"seconds_running":41.5,"max_tokens":-1}]}}
+```
+
+`phase` is `reading` (the chat is still being read in) or `writing`. `max_tokens` -1 means no limit. No text
+of the other chat is in the answer. Ask your user "stop that chat and start this one?". On yes, stop that
+reply (find it by `conv_id`, or by the `id` its pieces carry) and send your request again. On no, send it
+without the header, so that it waits, or do not send it. Some client libraries send a request that got a 409
+again by themselves; set their retries to 0 for requests with the header. A request without the header never
+gets this answer. It waits, as before.
+
+**Stored chats.**
+
+```
+GET    /v1/stored-chats
+DELETE /v1/stored-chats?key=KEY          or          DELETE /v1/stored-chats?conv_id=ID
+```
+
+`GET` answers like this (words in capitals stand for values):
+
+```
+{"enabled":true,"folder":FOLDER,"limit_bytes":N,"used_bytes":N,"drive_free_bytes":N,"full":false,"not_stored":0,
+ "chats":[{"key":KEY,"conv_id":ID,"tokens":N,"bytes":N,"stored":SECONDS,"last_used":SECONDS,"in_place":false}]}
+```
+
+`enabled` is false when there is no store. `full` says that the last chat could not be stored for lack of
+room, and `not_stored` counts such chats since the start. The list begins with the chat used longest ago.
+`stored` and `last_used` are seconds since 1970. `DELETE` answers 204 when the chat's file is deleted, 404
+when no stored chat has that key or id, 400 when you give neither or both, and 500 when the file could not be
+deleted. Deleting loses no text: your
+program has the chat, and it is read again when its next message comes. While the store is full, every reply
+to a request with `X-Aidev-Ask: 1` carries the header `X-Aidev-Store: full`; then ask your user to delete the
+memory of a chat or to make room on the drive. `Access-Control-Expose-Headers: X-Aidev-Store` is sent with it,
+so that a web page of another address can read it too.
+
+**Forgotten tokens.** When a chat goes on by forgetting, `timings` of a reply and `/slots` report
+`forgotten_tokens`. Your program does nothing new: it keeps sending the whole chat.
+
+**A reply without guessed words.** The engine normally guesses a few words ahead and keeps the right ones.
+With `"aidev_no_guess": true` in a request to `/completion` or `/v1/chat/completions`, that one reply is written
+without guessed words, and its `timings` have no `draft_n` and `draft_n_accepted`. The next request guesses
+again. `/v1/messages` ignores the field. Use it to see what guessing gains on your PC, or for a reply at the
+plain speed. Without the field nothing changes.
+
 ### Using aidevgen from another program (needs v1.2.4)
 
 Another program can start aidevgen and read what it does, for example:
@@ -680,6 +896,13 @@ aidevgen --model kiwi --where cpu --port 8090 --no-browser --json
 - `--port N`: the port for the chat API, from 1024 to 65535. If it is taken, aidevgen reports an error
   and stops with exit code 6. No other port is tried, because a program expects this one. Without
   `--port`, the first free port from 8080 to 8089 is used.
+- `--chats auto` (v1.2.6): a second chat place when the PC has the memory for it.
+- `--chat-store FOLDER` or `off`, and `--chat-store-size SIZE` (v1.2.6): where finished chats are kept, and
+  how much room they may take. Left out, they are kept in a folder `chats` in that model's folder of the Hugging
+  Face cache; the `ready` event gives the full path.
+- `--self-measure` (v1.2.6): let aidevgen run its short speed check the first time it starts a setup, as it does
+  for a person. The check runs before the `ready` line, so `ready` comes a little later that once. It adds no
+  new event and no `speed` lines for the test's own replies.
 
 The events of `--json`. Words in capitals stand for values. The names are a promise from now on: new
 fields may be added later, none will be renamed.
@@ -715,6 +938,15 @@ counted), `speed_estimate_full_chat` and `reading_speed_estimate` (tokens a seco
 false), and `speed_source` (`estimate`, `measured` or `corrected`; with `measured`, `speed_estimate` is the
 speed this PC measured). `ready` ends with `chat_bits`.
 
+From v1.2.6 `ready` has two more fields after `chat_bits`: `chat_store` (the full path of the folder for
+stored chats, empty text when off) and `chat_store_limit_gb` (a number). With `--chats auto`, `chats` says how
+many places there are. There is no new event, error code or warning code.
+
+From v1.2.6 on Linux, inside a container with a memory or CPU limit, PC shows the limit in `ram_gb` and
+`cores` and has two more fields, `ram_host_gb` and `cores_host`, for the PC around the container. Without a
+limit these two fields are not there. `longest_chat` can be lower than `context`: the chat then goes on by
+forgetting, as described above.
+
 - `aidevgen --dothemath --json` prints exactly one line, `{"event":"choices","pc":PC,"setups":[...]}`,
   and stops with exit code 0. Each entry of `setups` is a SETUP with two more fields: `"n"` (its number,
   starting at 1) and `"recommended"` (`true` or `false`).
@@ -745,7 +977,8 @@ Good to know:
   known. `cards` is empty with `--where cpu`, because the cards are not looked at then.
 - `speed` is left out for replies shorter than 8 tokens.
 - A full chat gives the error `chat_full`, also when a reply is cut short because the chat filled up while
-  it was written. aidevgen keeps running: start a new chat.
+  it was written. aidevgen keeps running: start a new chat. From v1.2.6, with a profile other than `exact`, a
+  chat longer than its chat memory goes on by forgetting and is full only at the chat length.
 - `--help` always prints text, also with `--json`.
 - Pass `--json` whenever a program starts aidevgen. Without it aidevgen behaves as for a person: after an
   error it waits for Enter before it ends.
@@ -764,6 +997,9 @@ Good to know:
 | A CPU instruction-set guard refuses to start | No CPU code path could load; a `ggml-cpu-*` file is missing | Re-extract the download; every `ggml-cpu-*` file must sit next to the exe |
 | A GPU compute-capability guard refuses to start | Your NVIDIA GPU is not covered by this build. The engine stops even when the card is not used | The launcher handles this by itself. With `llama-server` by hand, set `AIDEV_GPU_CC_CHECK=0` and use `-dev Vulkan0` or `-dev none`, or build from source for your GPU (not tested on a real card of that age) |
 | Out of memory on the GPU | The expert cache is too large for the card | Lower `--moe-cache-mib`; as a fallback use `-cmoe` without a cache |
+| A reply stopped after you closed its page or app (v1.2.6) | A reply nobody reads is ended after about 30 seconds | Keep the page or app open while it writes, or set `AIDEV_UNREAD_GRACE=0` before you start |
+| Finished chats are no longer stored (v1.2.6) | The store has reached its limit, or the drive has no room | Delete files in the `chats` folder while aidevgen is not running, or set a larger `--chat-store-size` |
+| The model no longer knows a detail from far back in a long chat (v1.2.6) | The chat is longer than its chat memory, and the oldest part was forgotten | Give the detail again, or use `--context auto` or `--profile exact` |
 | Slow on CPU | Too many or too few threads, or the speed stack is off | Set `-t` to your physical core count and use the script above |
 | Garbled text with repacked expert weights | `AIDEV_REPACK_IQ` is experimental and off by default | Leave it off |
 | `llama-server --version` shows a number like `1.1.0-dev` | That's llama.cpp's own internal version scheme, unrelated to this project's release number | Check the SHA256 of your downloaded file against `SHA256SUMS.txt` on the [release page](https://github.com/aiddevgen-dev/aidevgen-engine/releases) to confirm which aidevgen release you have |

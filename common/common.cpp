@@ -2506,6 +2506,14 @@ void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) cons
     }
 }
 
+size_t common_memory::give_back(llama_seq_id seq_id) const {
+    size_t n = llama_memory_seq_give_back(llama_get_memory(ctx_tgt), seq_id);
+    if (ctx_dft) {
+        n += llama_memory_seq_give_back(llama_get_memory(ctx_dft), seq_id);
+    }
+    return n;
+}
+
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
     if (ctx_dft) {

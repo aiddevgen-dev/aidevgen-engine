@@ -65,7 +65,12 @@ struct llama_memory_bufs {
 };
 
 // if buf sits on a zero-page region: give its pages back, it reads as zeros again; returns false for any other buffer
-bool llama_memory_lazy_clear(ggml_backend_buffer_t buf);
+// n_bytes: if set, the bytes that were given back
+bool llama_memory_lazy_clear(ggml_backend_buffer_t buf, size_t * n_bytes = nullptr);
+
+// the same for the part [p, p + size) of such a buffer, rounded inward to whole pages: what lies next to it is not touched
+// returns the bytes given back, 0 for any other buffer
+size_t llama_memory_lazy_give_back(ggml_backend_buffer_t buf, void * p, size_t size);
 
 // To call when a request for memory was refused in the middle of a step (std::bad_alloc). While chat memory grows with
 // the chat (AIDEV_KV_LAZY on Windows), the process ends here with the line and the exit code of llama-memory-lazy.h.
@@ -158,6 +163,17 @@ struct llama_memory_i {
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
+
+    // give the memory of the place of seq_id back to the system, only once no cell of that place is in use
+    // returns the bytes given back, 0 if nothing was done
+    virtual size_t give_back(llama_seq_id /*seq_id*/) { return 0; }
+
+    // forgetting by the pick log (AIDEV_FORGET_RULE=B), see llama_memory_seq_forget_auto() and llama_memory_seq_gaps()
+    virtual int32_t seq_forget_auto(llama_seq_id /*seq_id*/, int32_t /*n_tokens*/, llama_pos /*p_keep_start*/, int32_t /*n_keep_newest*/) { return -1; }
+    virtual int32_t seq_gaps       (llama_seq_id /*seq_id*/, llama_pos * /*gaps*/, int32_t /*n_max*/) const { return 0; }
+
+    // the newest tokens of a sequence that seq_rm() never takes out of its middle, see llama_memory_seq_rm_keep_newest()
+    virtual int32_t seq_rm_keep_newest() const { return 0; }
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;

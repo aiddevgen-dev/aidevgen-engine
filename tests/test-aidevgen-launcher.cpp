@@ -912,6 +912,108 @@ static void test_exit_codes() {
     CHECK(exit_of_engine(1, { download }, true, true) == launcher_exit::other);
 }
 
+// the lines of a run that the launcher keeps to explain a stop: its own filter, as run_server() applies it
+static std::vector<std::string> kept_error_lines(const std::vector<std::string> & lines) {
+    std::vector<std::string> kept;
+    for (const auto & l : lines) {
+        if (classify_line(l) == line_class::error) {
+            kept.push_back(l);
+        }
+    }
+    return kept;
+}
+
+// a first start with no model on the drive that cannot reach it: the engine says so only as a warning, then fails to
+// load a model with an empty name. that is a failed download (4), and no lower setup can help
+static void test_download_never_started() {
+    // as the engine printed them on a PC without a network (Windows and Linux) and on a Linux without certificates
+    const char * fetch_errors[] = {
+        "0.00.021.252 E get_repo_commit: error: HTTPLIB failed: Could not establish connection",
+        "0.00.021.252 E get_repo_commit: error: HTTPLIB failed: SSL server verification failed",
+        "0.00.021.252 E get_repo_commit: error: GET failed (503): Service Unavailable",
+    };
+    for (const char * fetch : fetch_errors) {
+        const std::vector<std::string> run = {
+            fetch,
+            "0.00.021.270 W get_repo_files: failed to resolve commit for aidevgen/Ternberry-Qwen4-35B-A3B-Ternary-GGUF",
+            "0.00.025.912 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model",
+            "0.00.025.917 E cmn  common_init_: failed to load model ''",
+            "0.00.025.919 E srv    load_model: failed to load model, ''",
+            "0.00.025.950 E srv  llama_server: exiting due to model loading error",
+        };
+        const std::vector<std::string> errors = kept_error_lines(run);
+        const launcher_exit end = exit_of_engine(1, errors, false, false);
+        CHECK(end == launcher_exit::download_failed);
+        CHECK((int) end == 4);
+        CHECK(std::string(error_code_name(end)) == "download_failed");
+        CHECK(exit_of_engine(1, errors, false, true) == launcher_exit::download_failed); // with --port too
+        CHECK(!should_retry_on_cpu(1, errors));
+        CHECK(exit_message(1, errors, true) == "The AI model couldn't be downloaded. Check that this PC is connected to the "
+                                               "internet, then close this window and open aidevgen again.");
+    }
+
+    // either of the two lines with the empty name is enough: the kept lines are only the last ones of a run
+    CHECK(exit_of_engine(1, { "0.00.025.917 E cmn  common_init_: failed to load model ''" }, false, false) ==
+          launcher_exit::download_failed);
+    CHECK(exit_of_engine(1, { "0.00.025.919 E srv    load_model: failed to load model, ''" }, false, false) ==
+          launcher_exit::download_failed);
+
+    // a full drive still wins: it is what to fix
+    CHECK(exit_of_engine(1, { "1.0.0.0 E get_repo_commit: error: filesystem error: No space left on device",
+                              "1.0.0.0 E srv    load_model: failed to load model, ''" }, false, false) ==
+          launcher_exit::cannot_run);
+
+    // a model folder that cannot be written (another user's, a read-only or absent drive), on a first start with a
+    // working connection: the engine cannot note the version it found, so it gets no file either. that is the drive
+    const std::vector<std::string> locked = kept_error_lines({
+        "0.00.300.000 E get_repo_commit: error: failed to write file: /home/jo/.cache/huggingface/hub/x/refs/main",
+        "0.00.300.100 W get_repo_files: failed to resolve commit for aidevgen/Kiwi-Qwen4-35B-A3B-1bit-GGUF",
+        "0.00.310.000 E cmn  common_init_: failed to load model ''",
+        "0.00.310.100 E srv    load_model: failed to load model, ''",
+    });
+    model_drive home;
+    home.home = true;
+    CHECK(exit_of_engine(1, locked, false, false) == launcher_exit::cannot_run);
+    CHECK((int) exit_of_engine(1, locked, false, false) == 3);
+    CHECK(std::string(error_code_name(exit_of_engine(1, locked, false, false))) == "cannot_run");
+    CHECK(!should_retry_on_cpu(1, locked));
+    CHECK(exit_message(1, locked, true, home) == disk_full_message(home));
+
+    // with the model on a drive that cannot be written the same line is harmless: what stopped the load decides
+    const std::vector<std::string> locked_there = kept_error_lines({
+        "0.00.300.000 E get_repo_commit: error: failed to write file: /mnt/models/x/refs/main",
+        "0.00.900.000 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7000 MiB on device 0: cudaMalloc failed: out of memory",
+        "0.00.900.100 E srv    load_model: failed to load model, '/mnt/models/x/m-00001-of-00002.gguf'",
+    });
+    CHECK(exit_of_engine(1, locked_there, false, false) == launcher_exit::did_not_start);
+    CHECK(should_retry_on_cpu(1, locked_there));
+    CHECK(contains(exit_message(1, locked_there, true, home), "memory"));
+
+    // the connection lost after some bytes: the engine's own download lines, as before
+    const std::vector<std::string> half = kept_error_lines({
+        "0.00.900.000 E common_pull_file: download failed: Failed to read connection (status: -1)",
+        "0.00.900.100 W common_download_file_single_online: retrying after 2 seconds...",
+        "0.02.900.000 E common_download_file_single_online: download failed after 3 attempts",
+        "0.02.900.100 E srv  server_run_i: failed to download model: Download 'http://x/m.gguf' failed with status code: -1",
+    });
+    CHECK(exit_of_engine(1, half, false, false) == launcher_exit::download_failed);
+    CHECK(!should_retry_on_cpu(1, half));
+
+    // a model that is there and does not load has its file's name in the line: still "did_not_start", with the lower
+    // setup tried, also when the look for a newer file failed first (an offline start with the model on the drive)
+    for (const char * path : { "C:\\Users\\Jo\\.cache\\huggingface\\hub\\m-00001-of-00002.gguf",
+                               "/home/o'neil/.cache/huggingface/hub/m-00001-of-00002.gguf" }) {
+        const std::vector<std::string> there = kept_error_lines({
+            "0.00.021.252 E get_repo_commit: error: HTTPLIB failed: Could not establish connection",
+            "0.00.900.000 E cmn  common_init_: failed to load model '" + std::string(path) + "'",
+            "0.00.900.100 E srv    load_model: failed to load model, '" + std::string(path) + "'",
+        });
+        CHECK(exit_of_engine(1, there, false, false) == launcher_exit::did_not_start);
+        CHECK(should_retry_on_cpu(1, there));
+        CHECK(!contains(exit_message(1, there, true), "internet"));
+    }
+}
+
 // v1.2.5: the engine ends by itself when the PC has no RAM left for a chat that grew (exit code 12 and one line on
 // stderr). a person is told in one sentence what to type next, an app gets the error it knows ("other", exit code 1)
 static void test_chat_memory_stop() {
@@ -985,6 +1087,41 @@ static void test_chat_memory_stop() {
     CHECK(json_error(error_code_name(launcher_exit::other), both) ==
           "{\"event\":\"error\",\"code\":\"other\",\"message\":\"" + both + "\"}");
     CHECK(json_stopped((int) launcher_exit::other) == "{\"event\":\"stopped\",\"exit_code\":1}");
+}
+
+// v1.2.6: Linux. the system ends the engine with signal 9 when the memory runs out, and the engine cannot print its
+// line. the same exit code and error code as on Windows, one new sentence
+static void test_system_memory_stop() {
+    // signal 9 that aidevgen did not send. with the switch off nothing is taken for it: as before this addition
+    CHECK(engine_ended_for_memory(9, false) == V126_SYSTEM_MEMORY_STOP);
+    // aidevgen's own stop, Ctrl+C or a stop of aidevgen
+    CHECK(!engine_ended_for_memory(9, true));
+    // it ended by itself (0, which is also what Windows always gives), or another signal
+    for (const int sig : { 0, 1, 2, 6, 11, 15, 137 }) {
+        CHECK(!engine_ended_for_memory(sig, false));
+        CHECK(!engine_ended_for_memory(sig, true));
+    }
+
+    const std::string text = "The system ended the engine because this PC ran out of memory. Start again with a shorter "
+                             "--context or fewer --chats. Run aidevgen --dothemath to see what fits.";
+    CHECK(system_memory_stop_text() == text);
+    for (unsigned char c : text) {
+        CHECK(c >= 0x20 && c <= 0x7E);
+    }
+    // what it says to type is taken
+    const cli_request r = parse_cli({ "--context", "32k", "--chats", "1" });
+    CHECK(!r.bad && r.choice.context == 32768 && r.choice.chats == 1);
+    CHECK(!parse_cli({ "--dothemath" }).bad);
+
+    // the wait call gives 128 + 9 for it. as on Windows: 1 "other" once the chat was up, 5 "did_not_start" before
+    CHECK(exit_of_engine(137, {}, true, false) == launcher_exit::other);
+    CHECK(exit_of_engine(137, {}, false, false) == launcher_exit::did_not_start);
+    CHECK(exit_of_engine(137, {}, false, true) == launcher_exit::did_not_start);
+    CHECK(exit_of_engine(CHAT_MEMORY_STOP_CODE, {}, false, false) == launcher_exit::did_not_start);
+    CHECK(json_error(error_code_name(launcher_exit::other), text) ==
+          "{\"event\":\"error\",\"code\":\"other\",\"message\":\"" + text + "\"}");
+    // before the chat was up a lower setup is tried first, as before this addition
+    CHECK(should_retry_on_cpu(137, {}));
 }
 
 static void test_app_messages() {
@@ -1126,7 +1263,8 @@ static void test_json_events() {
     CHECK(same(json_starting("kiwi", 8080), "{\"event\":\"starting\",\"model\":\"kiwi\",\"port\":8080}"));
     CHECK(same(json_retry(s), "{\"event\":\"retry\",\"reason\":\"did_not_start\",\"setup\":{" + kiwi + JSON_ADDED + "}}"));
     CHECK(same(json_ready(s, 8080), "{\"event\":\"ready\",\"url\":\"http://127.0.0.1:8080\",\"api\":\"http://127.0.0.1:8080/v1\",\"model\":\"kiwi\","
-                                    "\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"chat_bits\":16}"));
+                                    "\"where\":\"cpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"chat_bits\":16,"
+                                    "\"chat_store\":\"\",\"chat_store_limit_gb\":0.0}"));
     CHECK(same(json_speed(31.2), "{\"event\":\"speed\",\"tokens_per_second\":31.2}"));
     CHECK(same(json_chat_nearly_full(7100, 8192), "{\"event\":\"warning\",\"code\":\"chat_nearly_full\",\"used\":7100,\"limit\":8192}"));
     CHECK(same(json_error("chat_full", "This chat is full."), "{\"event\":\"error\",\"code\":\"chat_full\",\"message\":\"This chat is full.\"}"));
@@ -1882,6 +2020,7 @@ static void test_no_paths_in_console_text() {
             download_text(1, 2), speed_text(eval_line("256", "20.88")),
             summary_line(hw_gpu, force_plan("cuda-cherry", hw_gpu)), force_plan("cuda-cherry", hw_gpu).reason,
             force_plan("cuda-cherry", hw_low).reason, force_plan(bindir, hw_low).reason, benchmark_speed_text({ 20.0 }),
+            system_memory_stop_text(),
         };
         for (long long code : { 1ll, 3ll, 0xC0000135ll }) {
             out.push_back(exit_message(code, errs, true));
@@ -2200,6 +2339,7 @@ static void test_all_user_text_is_ascii() {
         port_taken_message(8090),
         no_help_page_text("model"),
         no_help_page_text(""),
+        system_memory_stop_text(),
     };
 
     // every --force plan, and the refusals (no such card, no such name)
@@ -2250,6 +2390,12 @@ static void test_disk_kind_from_sysfs() {
 }
 
 int main() {
+    // v1.2.6: the checks here are those with every default that our tests decide off (V126_* in aidev-plan.h), so
+    // they keep their meaning when one is turned on. the other states: test-aidevgen-launcher-options and the plan's tests
+    aidev_plan::later_defaults & later = aidev_plan::defaults_in_use();
+    later.draft_kv_4bit_cpu = later.draft_kv_4bit_card = later.draft_kv_4bit_hybrid = false;
+    later.guess_by_price = later.fast_blocks_256 = later.vulkan_4bit = later.ssd_repairs = false;
+
     test_force_cuda_card();
     test_force_cache_rounds_down();
     test_force_cuda_little_free_vram();
@@ -2287,7 +2433,9 @@ int main() {
     test_chat_tokens_in_line();
     test_chat_fill_watch();
     test_exit_codes();
+    test_download_never_started();
     test_chat_memory_stop();
+    test_system_memory_stop();
     test_low_page_file();
     test_app_messages();
     test_json_values();

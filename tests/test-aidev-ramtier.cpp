@@ -19,11 +19,14 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -342,6 +345,8 @@ int    g_get_ws_calls = 0;
 int    g_set_ws_calls = 0;
 bool   g_get_ws_result = true;
 bool   g_set_ws_result = true;
+size_t g_total_ram = 0;                     // what the fake total RAM call reports, 0 = unknown
+size_t g_ws_refuse_max_above = (size_t) -1; // fake_set_working_set() refuses a larger maximum
 
 void reset_fake_lock_state() {
     g_lock_calls = 0;
@@ -355,6 +360,12 @@ void reset_fake_lock_state() {
     g_set_ws_calls = 0;
     g_get_ws_result = true;
     g_set_ws_result = true;
+    g_total_ram = gib(16);
+    g_ws_refuse_max_above = (size_t) -1;
+}
+
+size_t fake_total_ram() {
+    return g_total_ram;
 }
 
 bool fake_lock(void * ptr, size_t len) {
@@ -378,11 +389,12 @@ bool fake_set_working_set(size_t mn, size_t mx) {
     ++g_set_ws_calls;
     g_ws_set_min = mn;
     g_ws_set_max = mx;
-    if (g_set_ws_result) {
+    const bool ok = g_set_ws_result && mx <= g_ws_refuse_max_above;
+    if (ok) {
         g_ws_current_min = mn;
         g_ws_current_max = mx;
     }
-    return g_set_ws_result;
+    return ok;
 }
 
 } // namespace
@@ -428,6 +440,33 @@ static void test_auto_budget_unknown(testing & t) {
     const size_t budget = aidev_ramtier::auto_budget_bytes(0, gib(2), 0, 0, gib(1.7));
     t.assert_equal("total_ram, avail and ws_cap all unknown fails open to SIZE_MAX",
                    (size_t) SIZE_MAX, budget);
+}
+
+// In a container sysinfo() shows the host's RAM: the cgroup memory limit bounds it (made-up cgroup folders).
+static void test_container_memory_limit(testing & t) {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() /
+        ("aidev-ramtier-cgroup-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    // the folder with this one file (none: nullptr), asked about a host with 64 GiB
+    auto limited = [&](const char * file, const char * text) {
+        fs::remove_all(dir);
+        fs::create_directories(dir / "memory");
+        if (file != nullptr) {
+            std::ofstream(dir / file) << text;
+        }
+        return aidev_ramtier::limited_total_ram(gib(64), dir.string());
+    };
+    t.assert_equal("no files: the host's RAM", gib(64), limited(nullptr, ""));
+    t.assert_equal("memory.max max", gib(64), limited("memory.max", "max\n"));
+    t.assert_equal("memory.max 16 GiB", gib(16), limited("memory.max", "17179869184\n"));
+    t.assert_equal("version 1: 16 GiB", gib(16), limited("memory/memory.limit_in_bytes", "17179869184\n"));
+    t.assert_equal("version 1: no limit is a huge number", gib(64),
+                   limited("memory/memory.limit_in_bytes", "9223372036854771712\n"));
+    t.assert_equal("garbage", gib(64), limited("memory.max", "banana\n"));
+    t.assert_equal("zero", gib(64), limited("memory.max", "0\n"));
+    t.assert_equal("more than the host has", gib(64), limited("memory.max", "137438953472\n"));
+    t.assert_equal("host unknown stays unknown", (size_t) 0, aidev_ramtier::limited_total_ram(0, dir.string()));
+    fs::remove_all(dir);
 }
 
 // Row-lookup tables are never floor, whatever the lazy mode (this test was
@@ -1072,6 +1111,177 @@ static void test_kept_ids_survive_the_graph(testing & t) {
     fclose(fp);
 }
 
+// ---------------------------------------------------------------------------------------------
+// v1.2.6: AIDEV_WS_KEEP_MAX. A working-set maximum below the real working set makes Windows throw all unlocked
+// pages out on every call, so with the switch on (the default) the maximum is the total RAM or more and is never
+// lowered. The minimum moves as before. The tests above run with the switch off: the calls as before.
+// The ranges below start at an odd address: release_range() does a real madvise() on POSIX, which refuses that.
+// ---------------------------------------------------------------------------------------------
+
+static const aidev_ramtier::lock_ops g_keep_max_ops{ fake_lock, fake_get_working_set, fake_set_working_set,
+                                                     fake_total_ram };
+
+static char g_keep_max_mem[3 * 64 + 1];
+
+static void begin_keep_max_case() {
+    reset_fake_lock_state();
+    aidev_ramtier::reset_ws_growth_state_for_testing();
+    aidev_ramtier::set_ws_growth_cap_for_testing((size_t) SIZE_MAX);
+    g_lock_fail_until = 1; // the first try fails, the one after growing succeeds
+    aidev_ramtier::set_lock_ops_for_testing(g_keep_max_ops);
+}
+
+static void end_keep_max_case() {
+    aidev_ramtier::set_ws_growth_cap_for_testing((size_t) SIZE_MAX);
+    aidev_ramtier::reset_ws_growth_state_for_testing();
+    aidev_ramtier::set_lock_ops_for_testing(aidev_ramtier::lock_ops{});
+}
+
+static void test_keep_max_grow_uses_total_ram(testing & t) {
+    const size_t len = 16;
+    const size_t increment = len + (1ull << 20);
+
+    begin_keep_max_case();
+    t.assert_true("locks after growing", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    t.assert_equal("one call to grow", 1, g_set_ws_calls);
+    t.assert_equal("the minimum grows as before", g_ws_min + increment, g_ws_set_min);
+    t.assert_equal("the maximum is the total RAM", gib(16), g_ws_set_max);
+
+    begin_keep_max_case();
+    g_total_ram = 1000; // smaller than the old maximum plus the growth: the larger of the two
+    t.assert_true("locks after growing (small total)", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    t.assert_equal("one call to grow (small total)", 1, g_set_ws_calls);
+    t.assert_equal("the maximum is the old one plus the growth", g_ws_max + increment, g_ws_set_max);
+    end_keep_max_case();
+}
+
+static void test_keep_max_refused_falls_back(testing & t) {
+    const size_t len = 16;
+    const size_t increment = len + (1ull << 20);
+
+    begin_keep_max_case();
+    g_ws_refuse_max_above = gib(1); // the total RAM is refused, the old value is not
+    t.assert_true("locks after the second call", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    t.assert_equal("two calls: the large maximum, then the values as before", 2, g_set_ws_calls);
+    t.assert_equal("the minimum as before", g_ws_min + increment, g_ws_set_min);
+    t.assert_equal("the maximum as before", g_ws_max + increment, g_ws_set_max);
+
+    begin_keep_max_case();
+    g_set_ws_result = false;
+    g_lock_fail_until = 99;
+    t.assert_true("both calls refused: not locked", !aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    t.assert_equal("two calls, no third", 2, g_set_ws_calls);
+    t.assert_equal("no second lock try without growth", 1, g_lock_calls);
+    end_keep_max_case();
+}
+
+static void test_keep_max_total_unknown(testing & t) {
+    const size_t len = 16;
+    const size_t increment = len + (1ull << 20);
+
+    begin_keep_max_case();
+    g_total_ram = 0;
+    t.assert_true("locks after growing", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    t.assert_equal("one call", 1, g_set_ws_calls);
+    t.assert_equal("the minimum as before", g_ws_min + increment, g_ws_set_min);
+    t.assert_equal("the maximum as before", g_ws_max + increment, g_ws_set_max);
+    end_keep_max_case();
+}
+
+static void test_keep_max_release_never_lowers(testing & t) {
+    const size_t len = 16;
+    const size_t increment = len + (1ull << 20);
+
+    begin_keep_max_case();
+    t.assert_true("locks after growing", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, len));
+    aidev_ramtier::release_range_for_testing(g_keep_max_mem + 1, len);
+    t.assert_equal("the release makes one call", 2, g_set_ws_calls);
+    t.assert_equal("the minimum is back at the baseline", g_ws_min, g_ws_current_min);
+    t.assert_equal("the maximum is not lowered", gib(16), g_ws_current_max);
+
+    // a second round, starting from the high maximum: it only goes up
+    g_lock_calls = 0;
+    t.assert_true("locks after growing again", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 65, len));
+    t.assert_equal("the minimum grows as before", g_ws_min + increment, g_ws_current_min);
+    t.assert_equal("the maximum is the old one plus the growth", gib(16) + increment, g_ws_current_max);
+    aidev_ramtier::release_range_for_testing(g_keep_max_mem + 65, len);
+    t.assert_equal("the minimum is back again", g_ws_min, g_ws_current_min);
+    t.assert_equal("the maximum stays", gib(16) + increment, g_ws_current_max);
+    end_keep_max_case();
+}
+
+static void test_keep_max_restore_never_lowers(testing & t) {
+    static char owner_id; // only its address is used
+    const size_t len = 16;
+    const size_t increment = len + (1ull << 20);
+
+    begin_keep_max_case();
+    aidev_ramtier::register_floor_tensor_range(g_keep_max_mem + 1, len);
+    t.assert_equal("floor locked", len, aidev_ramtier::lock_floor_ranges((size_t) SIZE_MAX, &owner_id));
+    t.assert_equal("grown", g_ws_min + increment, g_ws_current_min);
+    aidev_ramtier::release_model_for_testing(&owner_id);
+    t.assert_equal("the restore makes one call", 2, g_set_ws_calls);
+    t.assert_equal("the minimum is back at the baseline", g_ws_min, g_ws_current_min);
+    t.assert_equal("the maximum is not lowered", gib(16), g_ws_current_max);
+
+    // the limits cannot be read at the restore: no call at all
+    begin_keep_max_case();
+    aidev_ramtier::register_floor_tensor_range(g_keep_max_mem + 1, len);
+    t.assert_equal("floor locked again", len, aidev_ramtier::lock_floor_ranges((size_t) SIZE_MAX, &owner_id));
+    g_get_ws_result = false;
+    aidev_ramtier::release_model_for_testing(&owner_id);
+    t.assert_equal("no call to restore", 1, g_set_ws_calls);
+    end_keep_max_case();
+}
+
+// The growth cap and the bookkeeping (grown bytes, grown ranges) are the same with the switch off and on.
+static void test_keep_max_bookkeeping_in_both_states(testing & t) {
+    const size_t len = 16;
+    char * a = g_keep_max_mem + 1;
+    char * b = g_keep_max_mem + 65;
+    char * c = g_keep_max_mem + 129;
+
+    for (int keep = 0; keep <= 1; ++keep) {
+        aidev_ramtier::set_ws_keep_max_for_testing(keep);
+        begin_keep_max_case();
+        aidev_ramtier::set_ws_growth_cap_for_testing(len + (1ull << 20)); // room for one growth
+        t.assert_true("the first range locks after growing", aidev_ramtier::lock_range_best_effort(a, len));
+        g_lock_calls = 0;
+        t.assert_true("no room under the cap for a second", !aidev_ramtier::lock_range_best_effort(b, len));
+        t.assert_equal("the refused growth makes no call", 1, g_set_ws_calls);
+
+        const int gets = g_get_ws_calls;
+        aidev_ramtier::release_range_for_testing(c, len);
+        t.assert_equal("releasing a range that never grew reads nothing", gets, g_get_ws_calls);
+        t.assert_equal("... and sets nothing", 1, g_set_ws_calls);
+
+        aidev_ramtier::release_range_for_testing(a, len);
+        t.assert_equal("the release gives the growth back", 2, g_set_ws_calls);
+        t.assert_equal("minimum at the baseline", g_ws_min, g_ws_current_min);
+        aidev_ramtier::release_range_for_testing(a, len);
+        t.assert_equal("a second release of the same range does nothing", 2, g_set_ws_calls);
+
+        g_lock_calls = 0;
+        t.assert_true("the room under the cap is free again", aidev_ramtier::lock_range_best_effort(b, len));
+        aidev_ramtier::release_range_for_testing(b, len);
+        t.assert_equal("minimum at the baseline again", g_ws_min, g_ws_current_min);
+        end_keep_max_case();
+    }
+    aidev_ramtier::set_ws_keep_max_for_testing(1);
+}
+
+// Run the program with AIDEV_WS_KEEP_MAX unset, 1 and 0 to see all three (the switch is read once).
+static void test_keep_max_follows_the_switch(testing & t) {
+    const char * v = getenv("AIDEV_WS_KEEP_MAX");
+    const bool keep = !(v != nullptr && strcmp(v, "0") == 0);
+
+    begin_keep_max_case();
+    t.assert_true("locks after growing", aidev_ramtier::lock_range_best_effort(g_keep_max_mem + 1, 16));
+    t.assert_equal("the maximum is that of the state the environment names",
+                   keep ? gib(16) : g_ws_max + 16 + (1ull << 20), g_ws_set_max);
+    end_keep_max_case();
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1082,6 +1292,9 @@ int main(int argc, char ** argv) {
     if (argc > 1) {
         t.set_filter(argv[1]);
     }
+
+    // up to the v1.2.6 tests: as AIDEV_WS_KEEP_MAX=0, the working-set calls as they were
+    aidev_ramtier::set_ws_keep_max_for_testing(0);
 
     t.test("tier_promote_hysteresis",      test_tier_promote_hysteresis);
     t.test("tier_lfru_score",              test_tier_lfru_score);
@@ -1123,6 +1336,21 @@ int main(int argc, char ** argv) {
     t.test("requests_hold_at_most_24_pieces",     test_requests_hold_at_most_24_pieces);
     t.test("request_ranges_aligned_and_inside_mapping", test_request_ranges_aligned_and_inside_mapping);
     t.test("kept_ids_survive_the_graph",          test_kept_ids_survive_the_graph);
+
+    aidev_ramtier::set_ws_keep_max_for_testing(1);
+    t.test("container_memory_limit",              test_container_memory_limit);
+    t.test("ws_keep_max_grow_uses_total_ram",      test_keep_max_grow_uses_total_ram);
+    t.test("ws_keep_max_refused_falls_back",       test_keep_max_refused_falls_back);
+    t.test("ws_keep_max_total_unknown",            test_keep_max_total_unknown);
+    t.test("ws_keep_max_release_never_lowers",     test_keep_max_release_never_lowers);
+    t.test("ws_keep_max_restore_never_lowers",     test_keep_max_restore_never_lowers);
+    t.test("ws_keep_max_bookkeeping_both_states",  test_keep_max_bookkeeping_in_both_states);
+    // the older working-set tests that do not look at the maximum, again with the switch on
+    t.test("working_set_growth_is_capped_keep_max", test_working_set_growth_is_capped);
+    t.test("harvest_locks_prefetched_keep_max",     test_harvest_locks_prefetched_experts);
+
+    aidev_ramtier::set_ws_keep_max_for_testing(-1); // from the environment
+    t.test("ws_keep_max_follows_the_switch",       test_keep_max_follows_the_switch);
 
     return t.summary();
 }

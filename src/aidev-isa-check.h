@@ -3,7 +3,8 @@
 // AIDEV_ISA_CHECK (C4): fail-closed ISA guard. Called from llama_backend_init() (src/llama.cpp),
 // after ggml_backend_load_all() (moved there for the portable/GGML_BACKEND_DL build -- see
 // aidev-isa-check.cpp's header comment): if the loaded CPU backend needs an instruction set
-// extension (AVX2, FMA, F16C, AVX512F, BMI2) this process's actual CPU lacks, print a clear
+// extension (AVX, AVX2, FMA, F16C, AVX512F, BMI2) this process's actual CPU lacks, or that the
+// operating system has not switched on (XCR0), print a clear
 // message on stderr and exit(1) instead of letting the first such instruction raise SIGILL
 // (0xC000001D on Windows) with no useful diagnostic. Also logs which SIMD features the loaded
 // CPU backend reports, so a GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS build's startup log shows

@@ -176,6 +176,11 @@ void llama_memory_hybrid_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_
     mem_recr->seq_div(seq_id, p0, p1, d);
 }
 
+size_t llama_memory_hybrid_iswa::give_back(llama_seq_id seq_id) {
+    // the recurrent part has one state of a fixed size per sequence, there is nothing to give back
+    return mem_attn->get_base()->give_back(seq_id) + mem_attn->get_swa()->give_back(seq_id);
+}
+
 llama_pos llama_memory_hybrid_iswa::seq_pos_min(llama_seq_id seq_id) const {
     // the min of the total cache is the max of the two caches' min values
     return std::max(mem_attn->seq_pos_min(seq_id), mem_recr->seq_pos_min(seq_id));

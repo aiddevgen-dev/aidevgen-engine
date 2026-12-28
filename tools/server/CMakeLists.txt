@@ -16,11 +16,15 @@ add_library(${TARGET} STATIC
     server-decision.cpp
     server-decision.h
     server-context.cpp
+    server-forget.cpp
+    server-forget.h
     server-context.h
     server-realtime.cpp
     server-realtime.h
     server-stream.cpp
     server-stream.h
+    server-unread.cpp
+    server-unread.h
     server-tools.cpp
     server-tools.h
     server-mcp.cpp
@@ -28,6 +32,8 @@ add_library(${TARGET} STATIC
     server-schema.cpp
     server-schema.h
     server-slot-sched.cpp
+    server-chat-store.cpp
+    server-chat-store.h
     server-slot-sched.h
 )
 

@@ -3,14 +3,15 @@
 struct common_params;
 
 // Whether AIDEV_KV_LAZY (the chat memory is taken from the RAM as the chat grows, src/llama-memory-lazy.h) is on by
-// default. On Linux it waits for a run under a memory limit: when the memory runs out there, the system itself ends
-// the process, without the engine's line and exit code. Elsewhere (Mac) it never ran. AIDEV_KV_LAZY=1 set by hand
-// turns it on everywhere.
-constexpr bool KV_LAZY_DEFAULT_LINUX = false;
+// default. v1.2.6: on Linux too, after a run under a memory limit. When the memory runs out there, the system itself
+// ends the process with signal 9, without the engine's line and exit code: the launcher says what happened.
+// V126_LAZY_ON_LINUX = false is Linux as before v1.2.6. Elsewhere (Mac) it never ran. AIDEV_KV_LAZY=0 set by hand
+// turns it off, AIDEV_KV_LAZY=1 on, everywhere.
+constexpr bool V126_LAZY_ON_LINUX = true;
 #if defined(_WIN32)
 constexpr bool KV_LAZY_DEFAULT = true;
 #elif defined(__linux__)
-constexpr bool KV_LAZY_DEFAULT = KV_LAZY_DEFAULT_LINUX;
+constexpr bool KV_LAZY_DEFAULT = V126_LAZY_ON_LINUX;
 #else
 constexpr bool KV_LAZY_DEFAULT = false;
 #endif

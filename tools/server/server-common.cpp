@@ -166,6 +166,10 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (n_forgotten >= 0) {
+        base["forgotten_tokens"] = n_forgotten;
+    }
+
     return base;
 }
 
@@ -432,6 +436,10 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 namespace {
 
 constexpr uint32_t SERVER_TOKENS_STATE_VERSION = 1;
+
+// follows the media chunks, only for a chat that has forgotten tokens (server_tokens::hole)
+constexpr uint32_t SERVER_TOKENS_STATE_HOLE = 0x454c4f48; // "HOLE"
+constexpr uint32_t SERVER_TOKENS_STATE_PARTS = 0x53545250; // "PRTS", a chat that forgot by rule B in more than one place
 
 uint32_t server_tokens_state_u32(size_t value) {
     if (value > std::numeric_limits<uint32_t>::max()) {
@@ -734,6 +742,19 @@ std::vector<char> server_tokens::serialize() const {
         writer.write_media_chunk(item.second.get());
     }
 
+    if (!hole.parts.empty()) {
+        writer.write(SERVER_TOKENS_STATE_PARTS);
+        writer.write(server_tokens_state_u32(hole.parts.size()));
+        for (const auto & part : hole.parts) {
+            writer.write(part.first);
+            writer.write(part.second);
+        }
+    } else if (hole.size() > 0) {
+        writer.write(SERVER_TOKENS_STATE_HOLE);
+        writer.write(hole.lo0);
+        writer.write(hole.lo);
+    }
+
     return writer.take();
 }
 
@@ -773,6 +794,31 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
             throw std::runtime_error("Cannot load media chunk from server tokens state");
         }
         result.map_idx_to_media[start_idx] = std::move(chunk);
+    }
+
+    const uint32_t gone = reader.remaining() >= 3 * sizeof(uint32_t) ? reader.read<uint32_t>() : 0;
+    if (gone == SERVER_TOKENS_STATE_HOLE) {
+        result.hole.lo0 = reader.read<int32_t>();
+        result.hole.lo  = reader.read<int32_t>();
+        if (result.hole.lo0 <= 0 || result.hole.size() <= 0 || (size_t) result.hole.lo > tokens.size()) {
+            throw std::runtime_error("Invalid forgotten range in server tokens state");
+        }
+    } else if (gone == SERVER_TOKENS_STATE_PARTS) {
+        const uint32_t n = reader.read<uint32_t>();
+        if (n < 2 || n > reader.remaining() / (2 * sizeof(int32_t))) {
+            throw std::runtime_error("Invalid number of forgotten ranges in server tokens state");
+        }
+        std::vector<std::pair<int32_t, int32_t>> parts(n);
+        int32_t p = 0;
+        for (auto & part : parts) {
+            part.first  = reader.read<int32_t>();
+            part.second = reader.read<int32_t>();
+            if (part.first <= p || part.second <= part.first || (size_t) part.second > tokens.size()) {
+                throw std::runtime_error("Invalid forgotten range in server tokens state");
+            }
+            p = part.second;
+        }
+        result.hole.set_parts(std::move(parts), p);
     }
 
     if (reader.remaining() >= sizeof(llama_token)) {
@@ -829,6 +875,7 @@ void server_tokens::keep_first(size_t n) {
         }
     }
     tokens.resize(n);
+    hole.cut((int32_t) n);
 }
 
 std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
@@ -961,6 +1008,7 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
+    res.hole     = hole;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;

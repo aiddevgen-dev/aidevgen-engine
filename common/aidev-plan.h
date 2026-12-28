@@ -55,6 +55,61 @@ constexpr int MAX_CONTEXT     = 1048576;
 inline bool valid_chat_bits(int bits) { return bits == 4 || bits == 8 || bits == 16; }
 
 //
+// v1.2.6: defaults that our speed and quality tests decide ("test TB1" etc. = rows of the design notes of 2026-12-25,
+// not in this repository). all false: the plan and the engine's command are those of v1.2.6 as first built. turning one
+// on is the change of its line here, nothing else. what a person typed still wins
+//
+// the drafting block's chat memory at 4 bit too (-ctkd q4_0 -ctvd q4_0), where the chat memory is 4 bit. one for the
+// processor alone, one for a card that holds everything, one for card + processor. decided by test TB1 (2026-12-26,
+// 19 rows): about 2 to 3 MiB less per 1,000 tokens of chat in every place.
+// processor: the same replies word for word and the same speed. so: on
+// card: no slower on the CUDA build (questions, and a chat of 45,000 tokens), and the Vulkan build starts and answers
+// with it (one NVIDIA card; no AMD or Intel card was run). the wording of replies changes, as with every change of
+// the guesses on a card. so: on
+// card + processor: fewer guessed words kept per step in four of four pairs and one pair more than 3% slower. so: off
+constexpr bool V126_DRAFT_KV_4BIT_CPU    = true;
+constexpr bool V126_DRAFT_KV_4BIT_CARD   = true;
+constexpr bool V126_DRAFT_KV_4BIT_HYBRID = false;
+// guessing goes off where the price of a guessed word, measured on this PC (measured_speed), says that it does not
+// pay, by more than a margin. without the measured numbers, and with exact, the rule as before. the rule is from the
+// notes on the plan's math. decided by test TB2 (2026-12-26): on the test PC guessing pays in every measured setup, so
+// the rule changes nothing there. the price is one pair of short replies, kept for good: one disturbed reply would
+// switch guessing off on that PC, and no option brings it back yet. so: off, the numbers are measured and kept
+constexpr bool V126_GUESS_BY_PRICE = false;
+// fast, faster, turbo and turbo_plus on the processor look at 256 blocks of the chat in place of 512. decided by test
+// TB3 (2026-12-26): 6% to 10% less time per step; a small measured loss (about 0.01 in next-word loss over 9,000
+// tokens, 2.2 standard errors), every one of 154 facts still right. so: on for these four profiles only
+constexpr bool V126_FAST_BLOCKS_256 = true;
+// a card that is not NVIDIA gets the chat memory of its profile (4 bit, exact 16) as an NVIDIA card does. decided by
+// test TC6 (2026-12-26, the Vulkan build on an NVIDIA card: it starts and answers at 4, 8 and 16 bit, 4 bit against 16
+// bit shows no loss of quality; no AMD or Intel card was run). so: on
+constexpr bool V126_VULKAN_4BIT = true;
+// the three repairs of reading ahead from the drive, where RAM is short (built in v1.2.4, off since: the test made
+// for v1.2.4, with a stand-in for a real drive, was 4 times slower with them on; that was the working set being cut,
+// repaired in v1.2.6, see AIDEV_WS_KEEP_MAX). decided by a new test (2026-12-26, Windows, RAM really held on a 64 GB
+// PC, an NVMe drive): with 7 to 9 GB available clearly faster with them and half as much read from the drive, even
+// at about 10 GB, 3% to 4% slower when the model fits in RAM, a case in which the plan uses no tier. without them
+// Windows refuses every read-ahead call. no real small PC and no other kind of drive was run. so: on
+constexpr bool V126_SSD_REPAIRS = true;
+
+struct later_defaults {
+    bool draft_kv_4bit_cpu    = V126_DRAFT_KV_4BIT_CPU;
+    bool draft_kv_4bit_card   = V126_DRAFT_KV_4BIT_CARD;
+    bool draft_kv_4bit_hybrid = V126_DRAFT_KV_4BIT_HYBRID;
+    bool guess_by_price       = V126_GUESS_BY_PRICE;
+    bool fast_blocks_256      = V126_FAST_BLOCKS_256;
+    bool vulkan_4bit          = V126_VULKAN_4BIT;
+    bool ssd_repairs          = V126_SSD_REPAIRS;
+};
+// the ones this program runs with. only a unit test writes into them
+inline later_defaults & defaults_in_use() {
+    static later_defaults d;
+    return d;
+}
+// true: a card of this backend keeps 16 bit chat memory unless the person typed another value
+inline bool other_card_keeps_16_bit(const std::string & backend) { return backend == "Vulkan" && !defaults_in_use().vulkan_4bit; }
+
+//
 // facts of the PC (filled by the launcher's detection; nothing in the plan guesses a fact)
 //
 
@@ -101,6 +156,16 @@ struct measured_speed {
     // the plan's own estimate of that run, before anything of this PC. a factor of this PC is tok_s / est_tok_s,
     // never divided by a later estimate (today's free memory made that one). 0 = not recorded: the row is not used
     double      est_tok_s      = 0;
+    // v1.2.6: ms of one step with this many tokens in the chat (tokens, ms), both from a long chat that the benchmark
+    // filled in stages; tokens grow. fewer than two = not measured
+    std::vector<std::pair<int, double>> chat_step_ms;
+    // v1.2.6: what a guessed word costs on this PC, as the raw numbers of one reply without guessing and one with
+    // (the price and the rule are derived from them, never kept). 0 = not measured; guess_kept_step is also 0 where no
+    // guess was right, with the other three above 0
+    double      no_guess_ms_token = 0;    // ms per token of a reply written without guessing
+    double      guess_ms_step     = 0;    // ms per step of a reply written with guessing
+    double      guess_tried_step  = 0;    // words guessed ahead per step in that reply
+    double      guess_kept_step   = 0;    // of those, words kept per step
 };
 
 struct pc_facts {
@@ -125,6 +190,11 @@ struct pc_facts {
     std::vector<card_fact> cards;                // every card found, integrated ones left out, best first
 
     bool        windows = true;
+
+    // v1.2.6 (Linux in a container): ram_total and cores are what the container may use. the host's numbers, set only
+    // when a limit lowered one of the two; 0 = nothing was lowered
+    uint64_t    ram_host   = 0;
+    int         cores_host = 0;
 
     // v1.2.5
     uint64_t    commit_limit = 0;      // bytes the system can promise to all programs (RAM + page file); 0 = unknown
@@ -235,6 +305,11 @@ struct user_choice {
     int         chat_bits = 0;       // v1.2.5: --chat-bits 4, 8 or 16; 0 = the profile's own
     bool        context_auto = false; // v1.2.5: --context auto: every setup gets its own longest chat
                                       // (setup::longest_chat); `context` is not looked at then
+    bool        chats_auto = false;   // v1.2.6: --chats auto: one or two places, the plan decides (setup::places);
+                                      // `chats` is not looked at then
+    std::string chat_store;           // v1.2.6: --chat-store: a folder, "off", or "" = the folder `chats` beside the
+                                      // model file
+    long long   chat_store_size_mb = 0; // v1.2.6: --chat-store-size in MiB; 0 = by the free space of the store's drive
 };
 
 //
@@ -317,13 +392,29 @@ struct setup {
     double      est_tok_s_plan = 0;      // v1.2.5: est_tok_s before this PC's speeds went in (apply_measured
                                          // sets it). what a new measurement is compared with
 
+    // v1.2.6: a chat can go on past its memory, and a finished chat goes to the drive. aidev-plan-place.cpp /
+    // aidev-plan-rules.cpp fill chat_memory, chat_length and places; the launcher fills the store fields once it
+    // knows where the model file lies. launcher-options.cpp turns them into engine options and switches
+    int         chat_memory = 0;         // M: tokens of one chat that are kept word for word (the engine's -c is M x
+                                         // places); 0 = the whole chat length, as in v1.2.5
+    int         chat_length = 0;         // N: how long one chat may get (AIDEV_CHAT_LENGTH). 0 or equal to
+                                         // chat_memory: nothing is ever forgotten. always 0 for exact
+    int         places = 0;              // --chats auto: the places the engine gets (-np), 1 or 2; 0 = what --chats says
+    std::string chat_store_dir;          // full path of the folder for finished chats (AIDEV_CHAT_STORE_DIR); "" = no store
+    long long   chat_store_limit_mb = 0; // its limit (AIDEV_CHAT_STORE_MAX_MB)
+    bool        chat_store_small = false; // the limit is below one chat of this setup's length: said at the start
+    bool        give_back = true;        // false: AIDEV_KV_GIVE_BACK=0 is passed
+
     // the result
     answer      ans = answer::full_speed;
     double      est_tok_s = 0;        // expected words per second, all chats together; 0 = no estimate.
                                       // always shown as an estimate: it is not measured on this PC
     bool        chat_over_ram = false; // the chats alone take more than the PC's RAM: the start may fail (the
                                        // chat is never read from the drive). `reason` says so too. where a card
-                                       // computes: the saved states of a long chat, and it may stop as the chat grows
+                                       // computes: the saved states of a long chat, and it may stop as the chat grows.
+                                       // beside a card that holds every expert the engine's work space counts too: such a
+                                       // setup is as fast as with a short chat, so this is all that says it
+    double      chat_ram_missing = 0;  // with chat_over_ram: the share of the full chats' RAM that is not there, 0 to 1
     bool        tested_kind = false;  // true: this kind of setup was run on our test PC; false: arithmetic only
                                       // (chat lengths up to 64k, on the card up to 128k, were run)
     std::string in_memory;            // "everything" | "81% of experts": for the --dothemath column
@@ -333,6 +424,9 @@ struct setup {
                                       // "aidevgen --model kiwi", with "--context 64k" when that was asked for
     int64_t     to_download = -1;     // bytes of the model file a start downloads first (download_left); -1 = not known
 };
+
+// v1.2.6: tokens of one chat that the engine keeps in memory (its -c is this x chats): all of it, or M when it forgets
+inline int tokens_kept(const setup & s) { return s.chat_memory > 0 ? s.chat_memory : s.context; }
 
 struct plan_result {
     std::vector<setup> setups;   // every setup worth showing under the user's fixed choices, best first
@@ -375,6 +469,22 @@ setup place_parts(const pc_facts & pc, const model_row & m, const profile_row & 
 // with its chats and its precision, the card checked for the END of a reply. 0 = not even 8k
 int longest_chat(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & placed);
 
+// v1.2.6: M for a chat of `length` tokens. `usual` = the setup with a chat of the usual length. `length` when a chat this long
+// keeps the place and the answer of `usual`, else the longest step of 8k, 16k ... that does (longest_chat); 0 = not even 8k
+int chat_memory_for(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & usual, int length);
+
+// v1.2.6: place_parts for a chat that may get `length` tokens long with a memory of `memory` tokens (M < N): every size is
+// counted with `memory`. context and chat_length are `length`, chat_memory is `memory`. the caller has checked that
+// `memory` fits (chat_memory_for) and that the profile may forget
+setup place_forgetting(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int memory, int length,
+                       int chat_bits = 0);
+
+// v1.2.6, --chats auto: `two` is the setup `one` with a second place, both with their rules applied. true = the second
+// place costs the first one nothing, so it is taken: (a) the same place, parts on the card and cache, (b) nothing more
+// given up, (c) the same answer, (d) no warning about memory in either, (e) as many guesses for one chat, (f) full speed
+// with both: no experts are read from the drive
+bool second_place_fits(const setup & one, const setup & two);
+
 // after `failed` did not start: the next lower steps of the ladder, at most 3, the last one always on the
 // CPU (identity unchanged except `where`, the chat length too; rules fields left at their defaults, the caller
 // applies them)
@@ -391,7 +501,7 @@ std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const pro
 void apply_rules(setup & s, const pc_facts & pc, const model_row & m, const profile_row & p, int hand_threads);
 
 // the profile aidevgen picks when the user fixed none: "exact" where an NVIDIA card computes, "balanced"
-// where the CPU computes (also AMD and Intel cards through Vulkan)
+// where the CPU computes (also AMD and Intel cards through Vulkan). make_plan has the last word for a long chat
 std::string recommended_profile(const setup & placed);
 
 // expected words per second of a finished setup (placement + rules), all chats together; 0 = no estimate
@@ -403,7 +513,13 @@ double estimate_read_tok_s(const setup & s, const pc_facts & pc, const model_row
 // the one plan. for every model x place the user left open (possible_places), one setup with the
 // recommended profile (or the fixed one); placed, ruled, estimated, ordered best first; recommended set.
 // an unknown model or profile name in `fixed` gives an empty result (the caller checks names first).
+// with no profile typed and a chat longer than the usual one, it is the plan of a typed "balanced" when that one starts
+// better: a better answer, or at the same answer a card and not the processor, or no warning that the chat may stop (a small
+// shortage of RAM for a full chat is no reason: SMALL_CHAT_SHORTAGE)
 plan_result make_plan(const pc_facts & pc, const user_choice & fixed);
+// v1.2.6: the same with the switch of forgetting given by hand (V126_FORGET in aidev-plan-rules.cpp decides above).
+// false = no chat forgets anything, and a long chat is no reason to change the profile (as in v1.2.5)
+plan_result make_plan(const pc_facts & pc, const user_choice & fixed, bool may_forget);
 
 // v1.2.5 (aidev-plan-measured.cpp): this PC's own speeds (pc_facts::measured) into a finished plan. a setup that
 // was measured shows its measured speed (speed_source "measured"); the others are multiplied by this PC's own

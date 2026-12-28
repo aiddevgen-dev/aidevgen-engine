@@ -1090,6 +1090,10 @@ public:
 
     std::vector<ggml_tensor *> t_sampling_all;
 
+    // the blocks that the index picked per token, I32 [n_top, n_tokens], and how many layers picked these. their data stays
+    // readable after the graph has run. empty unless the memory keeps a pick log (AIDEV_FORGET_RULE=B)
+    std::vector<std::pair<ggml_tensor *, uint32_t>> t_idx_picks;
+
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 

@@ -1,4 +1,5 @@
 // aidevgen v1.2.5: this PC's own measured speeds in the plan. see apply_measured in aidev-plan.h.
+// v1.2.6: and what a long chat costs, from the stages of the benchmark or from the plan's own term.
 // pure C++17, standard library only, like the other aidev-plan files.
 
 #include "aidev-plan.h"
@@ -58,9 +59,56 @@ static double pc_factor(const pc_facts & pc, bool card) {
     return n == 0 ? 0 : std::max(FACTOR_MIN, std::min(FACTOR_MAX, sum / n));
 }
 
+// v1.2.6: the tokens a step looks at when the chat is full: what is kept word for word (setup::chat_memory). a chat
+// that goes on past it does not get slower
+static int full_chat(const setup & s) {
+    return s.chat_memory > 0 ? s.chat_memory : s.context;
+}
+
+// the plan's estimate of this setup with `tokens` in the chat (notes 3.5: what each 1,000 tokens add to a step)
+static double estimate_at(const setup & s, const pc_facts & pc, int tokens) {
+    const model_row *   m = find_model(s.model);
+    const profile_row * p = find_profile(s.profile);
+    if (m == nullptr || p == nullptr) {
+        return 0;
+    }
+    setup at       = s;
+    at.context     = tokens;
+    at.chat_memory = 0;
+    at.chat_length = 0;
+    return estimate_tok_s_full_chat(at, pc, *m, *p);
+}
+
+// v1.2.6: how much slower than a short chat (1 = as fast) this PC writes with `tokens` in the chat, from the stages
+// of the benchmark. between two stages the time of a step is a straight line. past the last stage the plan's own
+// term goes on: a line through two stages that lie close together would carry their noise far out. 0 = not measured
+static double slowdown_at(const measured_speed & m, const setup & s, const pc_facts & pc, int tokens) {
+    const auto & stages = m.chat_step_ms;
+    if (stages.size() < 2 || !(stages.front().second > 0)) {
+        return 0;
+    }
+    double ms = stages.front().second;
+    for (size_t i = 1; i < stages.size() && tokens > stages[i - 1].first; ++i) {
+        const auto & a    = stages[i - 1];
+        const auto & b    = stages[i];
+        const double part = b.first > a.first ? std::min(1.0, (double) (tokens - a.first) / (b.first - a.first)) : 1.0;
+        ms = a.second + (b.second - a.second) * part;
+    }
+    double slower = ms / stages.front().second;
+    if (tokens > stages.back().first) {
+        const double here = estimate_at(s, pc, stages.back().first);
+        const double full = estimate_at(s, pc, tokens);
+        slower *= here > 0 && full > 0 ? here / full : 1;
+    }
+    return std::max(1.0, slower); // a full chat never shows as the faster one: the difference is noise then
+}
+
 void apply_measured(plan_result & r, const pc_facts & pc) {
     for (setup & s : r.setups) {
         s.est_tok_s_plan = s.est_tok_s; // kept for the next measurement, before anything of this PC goes in
+        if (full_chat(s) != s.context && s.est_tok_s_full_chat > 0) {
+            s.est_tok_s_full_chat = estimate_at(s, pc, full_chat(s));
+        }
     }
     if (pc.measured.empty()) {
         return;
@@ -73,7 +121,9 @@ void apply_measured(plan_result & r, const pc_facts & pc) {
         // the speed with a full chat is always scaled as the short one is, so it never comes out as the faster
         // one. a setup that nothing touches stays an "estimate"
         if (m != nullptr) {
-            s.est_tok_s_full_chat *= s.est_tok_s > 0 ? m->tok_s / s.est_tok_s : 0;
+            const double slower = slowdown_at(*m, s, pc, full_chat(s)); // v1.2.6
+            s.est_tok_s_full_chat = slower > 0 ? m->tok_s / slower :
+                                    s.est_tok_s_full_chat * (s.est_tok_s > 0 ? m->tok_s / s.est_tok_s : 0);
             s.est_tok_s = m->tok_s;
             if (m->read_tok_s > 0) {
                 s.est_read_tok_s = m->read_tok_s;

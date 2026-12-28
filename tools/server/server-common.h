@@ -8,6 +8,8 @@
 #include "mtmd-helper.h"
 #include "subproc.h"
 
+#include "server-forget.h"
+
 #include "json.h"
 
 #include <array>
@@ -169,6 +171,9 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
+    // the tokens that are no longer in the chat memory of the slot, see server-forget.h. empty unless a chat may forget
+    server_forget_hole hole;
+
     using prompt_hash = std::array<uint8_t, 32>; // SHA-256
 
 private: // disallow accessing these members directly, risking out-of-sync
@@ -260,6 +265,7 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
+        hole = {};
     }
 
     void keep_first(size_t n);
@@ -453,6 +459,9 @@ struct server_slot_stats {
     uint64_t n_draft_tokens      = 0;
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
+
+    // tokens of the chat that left the chat memory (see server-forget.h), -1 = the slot does not forget, nothing is reported
+    int64_t n_forgotten = -1;
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set

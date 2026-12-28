@@ -700,6 +700,9 @@ static void detect_ram_and_cores(hw_info & hw) {
         }
     }
     hw.smt = hw.physical_cores > 0 && hw.logical_cores > hw.physical_cores;
+
+    // v1.2.6: in a container the numbers above are the host's. the container's limits lower them
+    apply_container_limits(hw, read_container_limits(), ids, has_topology ? cpus : std::vector<linux_cpu_info>());
 #endif
 }
 
@@ -894,6 +897,7 @@ struct child_process {
     pid_t pid = -1;
     int   out = -1;
 #endif
+    int end_signal = 0; // v1.2.6: the signal that ended it, set by wait_child(); 0 = it ended by itself, and on Windows
 };
 
 #ifdef _WIN32
@@ -1049,6 +1053,7 @@ static bool wait_child(child_process & child, int timeout_ms, long long & code) 
         const pid_t r = waitpid(child.pid, &status, timeout_ms < 0 ? 0 : WNOHANG);
         if (r == child.pid) {
             code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+            child.end_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
             child.pid = -1;
             return true;
         }
@@ -1462,8 +1467,8 @@ static std::vector<cache_file> files_in(const std::string & dir) {
     return out;
 }
 
-// free bytes of the drive `folder` is (or will be) on; 0 = cannot be read
-static uint64_t drive_free_bytes(std::string folder) {
+// free bytes and size of the drive `folder` is (or will be) on; false = cannot be read
+static bool drive_space(std::string folder, uint64_t & free_bytes, uint64_t & size) {
 #ifdef _WIN32
     // the download folder is made at the first download: ask the nearest folder that is there
     while (!folder.empty()) {
@@ -1479,18 +1484,159 @@ static uint64_t drive_free_bytes(std::string folder) {
         }
     }
     ULARGE_INTEGER free_to_us = {};
-    if (folder.empty() || !GetDiskFreeSpaceExW(to_wide(folder).c_str(), &free_to_us, nullptr, nullptr)) {
-        return 0;
+    ULARGE_INTEGER all        = {};
+    if (folder.empty() || !GetDiskFreeSpaceExW(to_wide(folder).c_str(), &free_to_us, &all, nullptr)) {
+        return false;
     }
-    return free_to_us.QuadPart;
+    free_bytes = free_to_us.QuadPart;
+    size       = all.QuadPart;
+    return true;
 #else
     const std::string dir = nearest_existing_dir(folder);
     struct statvfs    st  = {};
     if (dir.empty() || statvfs(dir.c_str(), &st) != 0) {
-        return 0;
+        return false;
     }
-    return (uint64_t) st.f_bavail * st.f_frsize;
+    free_bytes = (uint64_t) st.f_bavail * st.f_frsize;
+    size       = (uint64_t) st.f_blocks * st.f_frsize;
+    return true;
 #endif
+}
+
+// free bytes of that drive; 0 = cannot be read
+static uint64_t drive_free_bytes(const std::string & folder) {
+    uint64_t free_bytes = 0;
+    uint64_t size       = 0;
+    return drive_space(folder, free_bytes, size) ? free_bytes : 0;
+}
+
+//
+// v1.2.6: the folder for finished chats (launcher-options.h: chat_store_folder, chat_store_limit)
+//
+
+// a typed folder is meant from where aidevgen was started; the engine runs in another folder, so it needs the whole path
+static std::string full_path(const std::string & path) {
+#ifdef _WIN32
+    const std::wstring in = to_wide(path);
+    std::wstring       out(32768, L'\0'); // the longest path Windows knows
+    const DWORD        n = GetFullPathNameW(in.c_str(), (DWORD) out.size(), &out[0], nullptr);
+    if (n == 0 || n >= out.size()) {
+        return "";
+    }
+    out.resize(n);
+    std::string full = to_utf8(out);
+    const bool  root = full.size() <= 3; // "C:\\" keeps its slash
+#else
+    std::string full = path;
+    if (full.empty() || full[0] != '/') {
+        char here[PATH_MAX];
+        if (::getcwd(here, sizeof(here)) == nullptr) {
+            return "";
+        }
+        full = path_join(here, path);
+    }
+    const bool root = full.size() <= 1;
+#endif
+    while (!root && full.size() > 1 && (full.back() == '/' || full.back() == '\\')) {
+        full.pop_back();
+    }
+    return full;
+}
+
+static bool folder_exists(const std::string & path) {
+#ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(to_wide(path).c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st = {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+// makes the folder and every folder above it that is missing; false when it is not there afterwards
+static bool make_folder(const std::string & path) {
+    if (folder_exists(path)) {
+        return true;
+    }
+    const size_t slash = path.find_last_of("\\/");
+    // slash 0 = directly under the root folder ("/chats"), which is there
+    if (slash == std::string::npos || (slash > 0 && !make_folder(path.substr(0, slash)))) {
+        return false;
+    }
+#ifdef _WIN32
+    CreateDirectoryW(to_wide(path).c_str(), nullptr);
+#else
+    ::mkdir(path.c_str(), 0700); // chats are for this user only
+#endif
+    return folder_exists(path);
+}
+
+// bytes of the stored chats in a folder and the folders inside it; other files there do not count, as in the engine's own
+// count: --chat-store may name a folder that is full of other things. stops after MAX_STORE_FOLDERS folders: a store has a few,
+// and somebody may name a folder that holds half the drive
+static const size_t MAX_STORE_FOLDERS = 200; // estimate
+static uint64_t folder_bytes(const std::string & dir) {
+    std::vector<std::string> todo = { dir };
+    uint64_t                 sum  = 0;
+    for (size_t i = 0; i < todo.size() && i < MAX_STORE_FOLDERS; ++i) {
+        for (const auto & f : files_in(todo[i])) {
+            sum += f.link || !is_stored_chat(f.name) ? 0 : f.size;
+        }
+        if (todo.size() < MAX_STORE_FOLDERS) {
+            const std::vector<std::string> inside = subfolders(todo[i]);
+            todo.insert(todo.end(), inside.begin(), inside.end());
+        }
+    }
+    return sum;
+}
+
+// puts the folder for finished chats and its limit into every setup of a plan. only looks: the folder is made when an
+// engine starts with it (make_chat_store). a value that the person set by hand for the engine wins, as for every switch,
+// and the engine gets it from here (start_engine), so what is shown, "ready" and the engine agree
+static void add_chat_store(std::vector<aidev_plan::setup> & setups, aidev_plan::user_choice choice) {
+    restore_env(); // what an earlier start (a speed test) changed must not pass for a value the person set
+    choice = chat_store_by_hand(choice, has_env(CHAT_STORE_DIR_SWITCH), get_env(CHAT_STORE_DIR_SWITCH), get_env(CHAT_STORE_MAX_SWITCH));
+#ifdef _WIN32
+    const bool windows = true;
+#else
+    const bool windows = false;
+#endif
+    const std::string cache = model_cache_dir([](const char * name) { return get_env(name); }, windows);
+
+    std::vector<std::pair<std::string, long long>> known; // a folder that was looked at, and its limit
+    for (auto & s : setups) {
+        const std::string named = chat_store_folder(choice, cache, *aidev_plan::find_model(s.model), v126_built());
+        const std::string dir   = named.empty() ? "" : full_path(named);
+        if (dir.empty()) {
+            set_chat_store(s, "", 0);
+            continue;
+        }
+        auto it = std::find_if(known.begin(), known.end(), [&dir](const std::pair<std::string, long long> & k) { return k.first == dir; });
+        if (it == known.end()) {
+            uint64_t  free_bytes = 0;
+            uint64_t  size       = 0;
+            long long limit      = choice.chat_store_size_mb;
+            if (limit <= 0 && drive_space(dir, free_bytes, size)) {
+                // the model that this start downloads first takes its room on the same drive
+                const uint64_t download = choice.chat_store.empty() && s.to_download > 0 ? (uint64_t) s.to_download : 0;
+                free_bytes -= std::min(free_bytes, download);
+                limit = chat_store_limit(size, free_bytes, folder_exists(dir) ? folder_bytes(dir) : 0);
+            }
+            it = known.insert(known.end(), { dir, limit });
+        }
+        set_chat_store(s, dir, it->second);
+    }
+}
+
+// before an engine starts with it. a folder that cannot be made (a drive that is not there, no rights) never stops the
+// start: the chats then stay in memory, as in v1.2.5
+static void make_chat_store(aidev_plan::setup & s) {
+    if (s.chat_store_dir.empty() || make_folder(s.chat_store_dir)) {
+        return;
+    }
+    log_line("[aidevgen] cannot make the folder " + s.chat_store_dir); // the full path only in the log
+    say("The folder for finished chats could not be made, so chats are not kept on the drive this time.");
+    set_chat_store(s, "", 0);
 }
 
 // MiB per second over pieces spread through a file; 0 when a read fails. read_at reads one piece
@@ -2202,6 +2348,10 @@ static void log_hardware(const hw_info & hw) {
     // tester data for the open question (intel_hybrid_threads.md): every start, hybrid or not
     log_line("[aidevgen] cores: P " + std::to_string(hw.perf_cores) + ", logical " +
              std::to_string(hw.logical_cores));
+    if (hw.ram_host_bytes > 0) {
+        log_line("[aidevgen] container limit in force: the host has RAM bytes " + std::to_string(hw.ram_host_bytes) +
+                 " and " + std::to_string(hw.cores_host) + " cores");
+    }
     log_line("[aidevgen] installed RAM " + std::to_string(hw.installed_ram_bytes) + ", model disk " +
              disk_kind_name(hw.model_disk));
     for (const auto & g : hw.gpus) {
@@ -2259,6 +2409,7 @@ static void write_hwcache(const std::string & fingerprint) {
 // v1.2.5: the record of the speeds this PC measured itself (launcher-measured.h). a file that does not count is
 // simply not used: nothing is said about it
 static aidevgen_measured::pc_print g_pc_print; // this PC, as the last look at its facts saw it
+static bool g_self_measure = false; // v1.2.6: --self-measure: an app wants the short speed check at a first start too
 
 static std::string measured_path() {
     return path_join(dir_of_path(g_log_path), aidevgen_measured::FILE_NAME);
@@ -2268,8 +2419,11 @@ static void load_measured(const hw_info & hw, aidev_plan::pc_facts & facts) {
     g_pc_print = aidevgen_measured::make_pc_print(hw, parse_smbios_memory(read_raw_smbios()),
                                                   facts.card_probe == aidev_plan::probe_state::ok);
     facts.measured = aidevgen_measured::read_record(read_whole_file(measured_path()), g_pc_print);
-    if (!facts.measured.empty()) {
-        log_line("[aidevgen] speeds measured on this PC: " + std::to_string(facts.measured.size()));
+    // v1.2.6: a row without a speed only says that the short check was tried
+    const auto speeds = std::count_if(facts.measured.begin(), facts.measured.end(),
+                                      [](const aidev_plan::measured_speed & m) { return m.tok_s > 0; });
+    if (speeds > 0) {
+        log_line("[aidevgen] speeds measured on this PC: " + std::to_string(speeds));
     }
 }
 
@@ -2375,19 +2529,26 @@ static bool start_engine(const engine_start & start, int port, const std::string
     // the engine's own card test stops a start when ANY CUDA card in the PC is older than the build covers, also
     // with "-dev none" and also when the setup uses a newer card beside it. card_test_may_be_off() says when that
     // test is switched off. a value set by hand wins, for this and every other variable. not tried on a real old card
-    std::vector<std::pair<std::string, std::string>> env = start.env;
+    // v1.2.6: and what this version adds is switched off here where it ships switched off
+    std::vector<std::pair<std::string, std::string>> env = with_parts_off(start.env, v126_built());
     const bool has_switch = std::any_of(env.begin(), env.end(), [](const std::pair<std::string, std::string> & kv) { return kv.first == CARD_TEST_SWITCH; });
     if (!has_switch && card_test_may_be_off(start.summary.backend, start.devices, g_unusable_cuda)) {
         env.emplace_back(CARD_TEST_SWITCH, "0");
     }
+    // v1.2.6: the folder for finished chats and its limit are always the ones of this start, also when it has none
+    env = with_store_cleared(env, [](const std::string & name) { return !get_env(name).empty(); });
     for (const auto & kv : env) {
-        if (has_env(kv.first)) {
+        if (has_env(kv.first) && !is_chat_store_switch(kv.first)) {
             log_line("[aidevgen] env " + kv.first + " stays as set by hand");
         }
     }
     for (const auto & kv : env_to_set(env, has_env)) {
         g_env_before.emplace_back(kv.first, get_env(kv.first));
-        set_env(kv.first, kv.second);
+        if (kv.second.empty()) {
+            unset_env(kv.first);
+        } else {
+            set_env(kv.first, kv.second);
+        }
         log_line("[aidevgen] env " + kv.first + "=" + kv.second);
     }
     const std::vector<std::string> args = start.args(port);
@@ -2422,6 +2583,11 @@ static int no_port(bool wait) {
                         stop_with(launcher_exit::other, port_busy_message(), wait);
 }
 
+// v1.2.6: the short speed check of a first start, when it is due; defined with the benchmark, further down. it asks
+// the engine that just became ready, for SELF_MEASURE_LIMIT_S at most, and nothing it meets ends the start. own = its
+// replies, whose log lines come later. false = the engine ended (or aidevgen was stopped): there is no chat to open
+static bool self_measure(const engine_start & start, child_process & srv, int port, aidevgen_measured::own_replies & own);
+
 // can_try_lower: the caller has a lower setup to try, so a failure of this one before it listens is not the end
 static run_result run_server(const engine_start & start, const std::string & bindir, bool can_try_lower) {
     const std::string server = path_join(bindir, server_exe_name());
@@ -2452,16 +2618,19 @@ static run_result run_server(const engine_start & start, const std::string & bin
     std::vector<std::string> errors;
     std::string last_notice;
     auto        last_notice_at = std::chrono::steady_clock::time_point();
-    const int       chat_limit = (start.named.context + 255) / 256 * 256; // the engine rounds a chat up to 256 tokens
+    // the engine rounds a chat up to 256 tokens. v1.2.6: a chat that goes on past its memory is full at its own length
+    const int       chat_limit = (chat_tokens_limit(start.named) + 255) / 256 * 256;
     chat_fill_watch chats_full;
     bool            memory_stop = false; // the engine said that no memory was left for the chat
+    aidevgen_measured::own_replies own;  // v1.2.6: the replies of the short speed check, not of a person or an app
     auto on_line = [&](const std::string & line) {
         log_line(line);
+        const bool of_check = own.covers(line);
         memory_stop = memory_stop || is_chat_memory_stop_line(line);
         int       slot = 0;
         bool      cut  = false;
         const int used = chat_tokens_in_line(line, &slot, &cut);
-        if (used >= 0) {
+        if (used >= 0 && !of_check) {
             const bool first = chats_full.nearly_full(slot, used, chat_limit); // also remembers that this chat was told
             if (cut) {
                 // the reply ended early because the chat has no room left: said now, not at the next message
@@ -2494,6 +2663,10 @@ static run_result run_server(const engine_start & start, const std::string & bin
                         notices.state.listening();
                     }
                     stop_progress.store(true);
+                    if (!self_measure(start, srv, port, own)) {
+                        opened = false; // as an engine that ended before it listened: a lower setup may still do
+                        break;
+                    }
                     say(g_no_browser ? "The chat is ready at " + url :
                                        std::string("Opening the chat in your browser") + ELLIPSIS + " If it doesn't open, go to " + url);
                     json_line(json_ready(start.named, port));
@@ -2504,7 +2677,7 @@ static run_result run_server(const engine_start & start, const std::string & bin
                 break;
             case line_class::tokens_per_second: {
                 const std::string speed = speed_text(line); // empty for tiny replies and inf/nan
-                if (!speed.empty()) {
+                if (!speed.empty() && !of_check) {
                     say(speed);
                     json_line(json_speed(reply_speed(line)));
                 }
@@ -2575,6 +2748,12 @@ static run_result run_server(const engine_start & start, const std::string & bin
     if (!no_memory.empty()) {
         return { stop_with(launcher_exit::other, no_memory), false };
     }
+    // v1.2.6: Linux: ended by the system for lack of memory, so it said nothing itself. the same codes as on Windows:
+    // 1 once the chat was up, 5 before. a start whose own lines named a full drive, a download or the port keeps the
+    // code and the sentence of that cause
+    if ((opened || should_retry_on_cpu(code, errors)) && engine_ended_for_memory(srv.end_signal, interrupted())) {
+        return { stop_with(exit_of_engine(code, {}, opened, false), system_memory_stop_text()), false };
+    }
     std::string sentence = "The AI engine has stopped.";
     if (code != 0) {
         // the drive of llama-server's model cache, for the "drive is full" sentence (never a path)
@@ -2601,7 +2780,8 @@ static const int BENCHMARK_RECV_SLICE_MS      = 2000;   // one recv()/SO_RCVTIME
 // one POST /v1/chat/completions; true and the reply's tokens/second (from the response's
 // "timings.predicted_per_second") on a 200 response that carries one; false (speed_out untouched) on
 // any connection failure, non-200 status, or the 180 s deadline
-static bool benchmark_one_request(int port, const std::string & prompt, int max_tokens, double & speed_out) {
+static bool benchmark_one_request(int port, const std::string & prompt, int max_tokens, double & speed_out,
+                                  aidevgen_measured::reply_timings * numbers = nullptr) {
     const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":" + json_string(prompt) +
                               "}],\"max_tokens\":" + std::to_string(max_tokens) +
                               ",\"temperature\":0,\"stream\":false}";
@@ -2657,7 +2837,275 @@ static bool benchmark_one_request(int port, const std::string & prompt, int max_
     if (head_end == std::string::npos || parse_http_status(response.substr(0, head_end)) != 200) {
         return false;
     }
+    if (numbers != nullptr) {
+        aidevgen_measured::read_timings(response, *numbers);
+    }
     return parse_predicted_per_second(response.substr(head_end + 4), speed_out);
+}
+
+//
+// v1.2.6: the engine measures long chats (the stages of --benchmark) and itself at a first start
+//
+
+static const int ASK_CONNECT_MS = 1000; // it just answered on this port
+static const int ASK_SEND_MS    = 5000; // no progress for so long while a long text is sent: the engine hangs
+static const int ASK_SLICE_MS   = 200;  // how often a wait looks at the clock and at the keys
+static const int ENGINE_END_MS  = 2000; // a connection that broke: so long may the engine take to be gone (estimate)
+
+// waits up to timeout_ms for something to read: > 0 yes, 0 not yet, < 0 the socket is broken
+static int wait_readable(socket_t s, int timeout_ms) {
+#ifdef _WIN32
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(s, &rd);
+    timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+    return select(0, &rd, nullptr, nullptr, &tv);
+#else
+    pollfd    pfd = { s, POLLIN, 0 };
+    const int r   = poll(&pfd, 1, timeout_ms);
+    return r < 0 && errno == EINTR ? 0 : r;
+#endif
+}
+
+// one request (launcher-measured.h, chat_request), with all of the response that came. false = cut off here, because
+// the time was up or `stop` said so; true = the engine ended it, or there was no connection
+static bool ask_engine(int port, const std::string & body, std::chrono::steady_clock::time_point until,
+                       const std::function<bool()> & stop, std::string & response) {
+    response.clear();
+    const std::string request = "POST /v1/chat/completions HTTP/1.1\r\n"
+                                 "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                                 "Content-Type: application/json\r\n"
+                                 "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body;
+    socket_t s = tcp_connect(port, ASK_CONNECT_MS);
+    if (s == BAD_SOCKET) {
+        return true;
+    }
+#ifdef _WIN32
+    DWORD     send_timeout = ASK_SEND_MS;
+    const int flags        = 0;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&send_timeout), sizeof(send_timeout));
+#else
+    timeval   send_timeout = { ASK_SEND_MS / 1000, (ASK_SEND_MS % 1000) * 1000 };
+    const int flags        = MSG_NOSIGNAL;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+#endif
+    for (size_t at = 0; at < request.size();) {
+        const int n = (int) send(s, request.data() + at, (int) (request.size() - at), flags);
+        if (n <= 0) {
+            close_socket(s);
+            return true;
+        }
+        at += (size_t) n;
+    }
+    bool cut = false;
+    for (;;) {
+        cut = stop() || std::chrono::steady_clock::now() >= until;
+        if (cut) {
+            break;
+        }
+        const int ready = wait_readable(s, ASK_SLICE_MS);
+        if (ready == 0) {
+            continue;
+        }
+        char      buf[8192];
+        const int n = ready < 0 ? 0 : (int) recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break; // the reply is complete ("Connection: close"), or the engine is gone
+        }
+        response.append(buf, (size_t) n);
+    }
+    close_socket(s);
+    return !cut;
+}
+
+// the two replies that say what a guessed word costs (V126_PRICE_MEASURE), for the log
+static void log_price(const aidev_plan::measured_speed & m) {
+    char text[200];
+    snprintf(text, sizeof(text), "[aidevgen] guessing: %.2f ms for a token without it, %.2f ms for a step with it, %.2f words tried and %.2f kept per step",
+             m.no_guess_ms_token, m.guess_ms_step, m.guess_tried_step, m.guess_kept_step);
+    log_line(text);
+}
+
+// --benchmark, after its questions: the first one again without guesses (with = its reply with them). nothing is shown
+// and nothing fails; all 0 = there are no numbers
+static aidevgen_measured::reply_timings ask_without_guesses(const engine_start & start, int port, const aidevgen_measured::reply_timings & with) {
+    using namespace aidevgen_measured;
+    reply_timings     without;
+    std::string       response;
+    const std::string body = no_guess_question(price_switch(), start.named, with, SELF_MEASURE_REPLY_S);
+    if (body.empty()) {
+        return without;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(SELF_MEASURE_REPLY_S);
+    if (!ask_engine(port, body, until, interrupted, response) && !interrupted()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(SELF_MEASURE_SETTLE_MS)); // cut off by the time limit
+    }
+    read_timings(response, without);
+    return without;
+}
+
+// --benchmark, after its questions: a chat that gets longer in stages (chat_fill). puts what it found into the row for
+// the record. nothing is shown and nothing fails: without a number the plan keeps its own term for long chats
+static void measure_long_chat(const engine_start & start, int port, aidev_plan::measured_speed & row) {
+    const int                    kept = start.named.chat_memory > 0 ? start.named.chat_memory : start.named.context;
+    aidevgen_measured::chat_fill fill(kept);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(aidevgen_measured::FILL_LIMIT_S);
+    for (;;) {
+        const double      left = std::chrono::duration<double>(until - std::chrono::steady_clock::now()).count();
+        const std::string body = fill.next(left);
+        if (body.empty()) {
+            break;
+        }
+        std::string                      response;
+        aidevgen_measured::reply_timings t;
+        const bool ended = ask_engine(port, body, until, interrupted, response);
+        if (!ended || !aidevgen_measured::read_timings(response, t) || !fill.take(t)) {
+            log_line("[aidevgen] benchmark: a stage of the long chat gave no number");
+            break;
+        }
+        char text[160];
+        snprintf(text, sizeof(text), "[aidevgen] benchmark: %.0f tokens in the chat: %.0f read in %.0f ms, one step takes %.2f ms",
+                 t.cached + t.read, t.read, t.read_ms, aidevgen_measured::reply_step_ms(t));
+        log_line(text);
+    }
+    fill.add_to(row);
+}
+
+// true once the engine has ended by itself; run_server still gets its exit code
+static bool engine_ended(child_process & srv, int timeout_ms) {
+#ifdef _WIN32
+    return WaitForSingleObject(srv.process, (DWORD) timeout_ms) == WAIT_OBJECT_0;
+#else
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        siginfo_t info = {};
+        if (waitid(P_PID, (id_t) srv.pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == srv.pid) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#endif
+}
+
+// false when aidevgen runs in the background of a terminal ("aidevgen ... &" on Linux and Mac): the keys then belong to
+// another program, and only asking for them would stop aidevgen and the engine (SIGTTIN, SIGTTOU)
+static bool keys_are_ours() {
+#ifdef _WIN32
+    return true;
+#else
+    return tcgetpgrp(STDIN_FILENO) == getpgrp();
+#endif
+}
+
+// keys typed before this moment do not count (Enter on the screen, or while the model loaded)
+static void drop_typed_keys() {
+#ifdef _WIN32
+    FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+#else
+    tcflush(STDIN_FILENO, TCIFLUSH);
+#endif
+}
+
+// true when Enter was pressed since the last look; never waits. only for a stdin that is a console
+static bool enter_pressed() {
+#ifdef _WIN32
+    HANDLE       in   = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD        left = 0;
+    DWORD        got  = 0;
+    INPUT_RECORD event;
+    while (GetNumberOfConsoleInputEvents(in, &left) && left > 0 && ReadConsoleInputW(in, &event, 1, &got) && got == 1) {
+        if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown && event.Event.KeyEvent.wVirtualKeyCode == VK_RETURN) {
+            return true;
+        }
+    }
+    return false;
+#else
+    pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+    char   buf[256];
+    return keys_are_ours() && poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0 && read(STDIN_FILENO, buf, sizeof(buf)) > 0; // a line
+#endif
+}
+
+static bool self_measure(const engine_start & start, child_process & srv, int port, aidevgen_measured::own_replies & own) {
+    using namespace aidevgen_measured;
+    using clock = std::chrono::steady_clock;
+    if (!self_measure_switch() ||
+        !self_measure_due(self_measure_switch(), g_json, g_self_measure, start.named,
+                          read_record(read_whole_file(measured_path()), g_pc_print))) {
+        return true;
+    }
+    const bool can_skip = !g_json && stdin_is_console() && keys_are_ours();
+    if (can_skip) {
+        drop_typed_keys();
+    }
+    say(self_measure_text(can_skip));
+
+    const auto until   = clock::now() + std::chrono::seconds(SELF_MEASURE_LIMIT_S) - std::chrono::milliseconds(SELF_MEASURE_SETTLE_MS);
+    bool       skipped = false;
+    bool       ended   = true; // the last reply ended by itself, or the connection broke
+    const auto stop    = [&]() {
+        skipped = skipped || (can_skip && enter_pressed());
+        return skipped || interrupted();
+    };
+    // false = no numbers came
+    const auto ask = [&](const std::string & body, clock::time_point limit, reply_timings & t) {
+        std::string response;
+        ended = ask_engine(port, body, limit, stop, response);
+        if (parse_http_status(response) == 200) {
+            own.began();
+        }
+        return read_timings(response, t);
+    };
+    reply_timings first;
+    reply_timings counted;
+    double        speed = 0;
+    if (ask(self_measure_warm_up(), until, first) && ended && !stop()) {
+        const double warm = reply_tok_s(first); // 0 = a very short hello: then the plan's estimate has to do
+        const auto   box  = std::min(until, clock::now() + std::chrono::seconds(SELF_MEASURE_REPLY_S));
+        if (ask(self_measure_question(warm > 0 ? warm : start.named.est_tok_s), box, counted)) {
+            speed = reply_tok_s(counted);
+        }
+    }
+    const bool whole  = ended;   // how the reply that counts ended. what comes now does not change its speed
+    const bool no_use = skipped;
+    reply_timings alone;         // V126_PRICE_MEASURE: the same question without guesses, when there is time left for it
+    bool          silent = false; // it was asked and gave no numbers, and not because the time was up
+    if (price_switch() && speed > 0 && ended && !stop()) {
+        const double      left = std::chrono::duration<double>(until - clock::now()).count();
+        const std::string body = no_guess_question(price_switch(), start.named, counted, left);
+        if (!body.empty()) {
+            silent = !ask(body, std::min(until, clock::now() + std::chrono::seconds(SELF_MEASURE_REPLY_S)), alone) && ended;
+        }
+    }
+    if (interrupted()) {
+        return false;
+    }
+    if (no_use) {
+        speed = 0;
+    }
+    aidev_plan::measured_speed row = self_measure_row(start.named, speed);
+    if (add_price(counted, alone, row)) {
+        log_price(row);
+    }
+    keep_measured(row); // also without a speed, so that the next start does not try again
+    char text[160];
+    snprintf(text, sizeof(text), "[aidevgen] speed check: %.2f tokens per second, one step takes %.2f ms, estimate %.2f%s",
+             row.tok_s, reply_step_ms(counted), row.est_tok_s, no_use ? ", skipped" : whole ? "" : ", cut off by the time limit");
+    log_line(text);
+    if ((row.tok_s <= 0 || silent) && ended && engine_ended(srv, ENGINE_END_MS)) {
+        log_line("[aidevgen] speed check: the engine ended");
+        return false;
+    }
+    if (!ended) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(SELF_MEASURE_SETTLE_MS));
+    }
+    say(self_measure_end_text(row.tok_s > 0 ? self_measure_end::measured :
+                              skipped ? self_measure_end::skipped : self_measure_end::no_result, row.tok_s));
+    return true;
 }
 
 // runs the plan's own llama-server, same as run_server() but unattended: no browser, no "press Enter"
@@ -2687,11 +3135,13 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
     std::atomic<bool> listening{ false };
     std::atomic<bool> child_done{ false };
     std::vector<std::string> errors; // why it did not start; the reader's until it is joined
+    int replies_over = 0; // v1.2.6: the reader's. the warm-up and the three questions; the stages after them are not shown
     std::thread       reader([&]() {
         std::string pending;
         std::string chunk;
         auto        on_line = [&](const std::string & line) {
             log_line(line);
+            replies_over += chat_tokens_in_line(line) >= 0 ? 1 : 0;
             const line_class kind = classify_line(line);
             if (kind == line_class::loading) {
                 std::string text;
@@ -2712,7 +3162,7 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
                     json_line(json_ready(start.named, port));
                 }
                 listening.store(true);
-            } else if (kind == line_class::tokens_per_second && reply_speed(line) > 0) {
+            } else if (kind == line_class::tokens_per_second && reply_speed(line) > 0 && replies_over < 4) {
                 json_line(json_speed(reply_speed(line)));
             } else if (kind == line_class::error && !listening.load()) {
                 errors.push_back(line);
@@ -2739,10 +3189,13 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
     progress.join();
 
     std::vector<double> tok_s;
+    aidev_plan::measured_speed long_chat; // v1.2.6: only its reading speed and its stages are filled
+    aidevgen_measured::reply_timings with, without; // V126_PRICE_MEASURE: the first question, and again without guesses
     if (listening.load()) {
         say(std::string("Running the benchmark") + ELLIPSIS);
         double warm_speed = 0;
-        if (!benchmark_one_request(port, "Say hello.", 16, warm_speed)) {
+        const bool warm = benchmark_one_request(port, "Say hello.", 16, warm_speed);
+        if (!warm) {
             log_line("[aidevgen] benchmark warm-up request failed or timed out");
         }
         static const char * prompts[] = {
@@ -2752,17 +3205,28 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
         };
         for (const char * prompt : prompts) {
             double speed = -1;
-            if (!benchmark_one_request(port, prompt, 300, speed)) {
+            if (!benchmark_one_request(port, prompt, 300, speed, tok_s.empty() ? &with : nullptr)) {
                 speed = -1;
                 log_line(std::string("[aidevgen] benchmark request failed or timed out: ") + prompt);
             }
             tok_s.push_back(speed);
+        }
+        aidev_plan::measured_speed counts;
+        if (aidevgen_measured::price_switch() && warm && !interrupted() &&
+            aidevgen_measured::benchmark_row(start.named, tok_s, !start.force.empty(), counts)) {
+            without = ask_without_guesses(start, port, with);
+        }
+        if (aidevgen_measured::long_chat_switch() && warm && !interrupted() &&
+            aidevgen_measured::benchmark_row(start.named, tok_s, !start.force.empty(), counts)) {
+            measure_long_chat(start, port, long_chat);
         }
     } else {
         log_line("[aidevgen] benchmark: llama-server never reached listening; every run marked failed");
         tok_s.assign(3, -1.0);
     }
 
+    // v1.2.6: Linux: a signal 9 is the system's only when the engine was gone before the stop here
+    const bool gone = V126_SYSTEM_MEMORY_STOP && engine_ended(srv, child_done.load() ? ENGINE_END_MS : 0);
     kill_child(srv);
     reader.join();
 
@@ -2778,6 +3242,8 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
     if (interrupted()) {
         return (int) launcher_exit::fine; // stopped by hand: there is nothing to report
     }
+    // v1.2.6: as in run_server(): not when the engine's own lines named a full drive, a download or the port
+    const bool no_memory = (listening.load() || should_retry_on_cpu(code, errors)) && engine_ended_for_memory(srv.end_signal, !gone);
 
     // The same RAM-speed summary the normal start logs
     // (handle_memory_hint() above); benchmark_report_text() prints "unknown" if this ever comes back ""
@@ -2798,14 +3264,22 @@ static int run_benchmark(const engine_start & start, const hw_info & hw, const s
     if (median < 0) {
         // `code` is the server's own only when it ended by itself, so before it listened
         end = listening.load() ? launcher_exit::other : exit_of_engine(code, errors, false, g_port > 0);
-        say_error(error_code_name(end), result);
+        say_error(error_code_name(end), no_memory ? system_memory_stop_text() : result);
     } else {
         say(result);
+        if (no_memory) {
+            say(system_memory_stop_text()); // after some answers, or in the long chat: the codes stay as they are
+        }
         aidev_plan::setup measured = start.named;
         measured.to_download = 0; // it just ran, so it is on the drive now
         json_line(json_benchmark(median, start.force.empty() ? json_setup(measured) : json_force_setup(measured, start.force)));
         aidev_plan::measured_speed speed; // v1.2.5: the next plan shows what this PC measured
         if (aidevgen_measured::benchmark_row(start.named, tok_s, !start.force.empty(), speed)) {
+            speed.read_tok_s   = long_chat.read_tok_s;
+            speed.chat_step_ms = long_chat.chat_step_ms;
+            if (aidevgen_measured::add_price(with, without, speed)) {
+                log_price(speed);
+            }
             keep_measured(speed);
         }
     }
@@ -2894,6 +3368,9 @@ static bool announce_setup(const aidev_plan::setup & s, bool test) {
     if (s.chat_over_ram) {
         say_text(chat_over_ram_text(s.where != aidev_plan::place::cpu));
     }
+    if (!test) {
+        say_text(chat_store_small_text(s)); // v1.2.6: "" when a full chat has room on the drive
+    }
     log_setup("setup", s);
     const aidev_plan::profile_row & p = *aidev_plan::find_profile(s.profile);
     if (p.warn > 0) {
@@ -2906,6 +3383,12 @@ static bool announce_setup(const aidev_plan::setup & s, bool test) {
         say_text(low_page_file_text(s)); // v1.2.5: a warning on the screen, never a refusal; "" = nothing to say
     }
     return true;
+}
+
+// v1.2.6: a speed test keeps no chats: its questions are not the person's
+static aidev_plan::setup without_chat_store(aidev_plan::setup s) {
+    set_chat_store(s, "", 0);
+    return s;
 }
 
 static const int MAX_STEPS_DOWN = 3; // more tries only make a start that fails take longer (design 4.5)
@@ -2922,6 +3405,7 @@ static int run_setup(aidev_plan::setup s, const aidev_plan::pc_facts & facts, in
     if (lower.size() > (size_t) MAX_STEPS_DOWN) {
         lower.resize(MAX_STEPS_DOWN);
     }
+    make_chat_store(s);
     for (size_t next = 0;; ++next) {
         const engine_start start = start_of_setup(s, bindir);
         // "Found: <card>, <RAM>, <cores> -> <model> on <backend>": the release tests look for this line
@@ -2932,6 +3416,7 @@ static int run_setup(aidev_plan::setup s, const aidev_plan::pc_facts & facts, in
         }
         aidev_plan::setup step = lower[next];
         aidev_plan::apply_rules(step, facts, row, profile, hand_threads);
+        set_chat_store(step, s.chat_store_dir, s.chat_store_limit_mb); // the same model, so the same folder
         say_text(step_down_text(s, step));
         log_setup("lower setup", step);
         if (g_json) {
@@ -2955,6 +3440,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
                        const std::string & bindir) {
     aidev_plan::user_choice choice = req.choice;
     aidev_plan::plan_result plan   = aidev_plan::make_plan(facts, choice);
+    add_chat_store(plan.setups, choice);
 
     // shows_screen(): a model named on the command line starts directly, and so does a start without a console
     // and a start by an app
@@ -2975,6 +3461,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
     while (ask) {
         if (pending.empty()) { // under an open list only the next line is wanted
             plan = aidev_plan::make_plan(facts, choice);
+            add_chat_store(plan.setups, choice);
             say_text(math ? math_text(facts, plan, true, req.details) : screen_text(facts, plan));
         }
         std::string line;
@@ -3011,7 +3498,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
             const aidev_plan::setup & tested = plan.setups[(size_t) reply.index];
             const bool shown = announce_setup(tested, true);
             if (shown) {
-                run_benchmark(start_of_setup(tested, bindir), hw, bindir);
+                run_benchmark(start_of_setup(without_chat_store(tested), bindir), hw, bindir);
                 // the test may have downloaded the model: what S says next must not still announce the download
                 look_at_downloads(facts);
                 load_measured(hw, facts); // v1.2.5: the next table shows what this test measured
@@ -3049,7 +3536,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
     say_download(chosen.model, chosen.to_download);
     if (req.benchmark) {
         // unattended: no browser, and no lower setup when it fails, so the report is about the setup it names
-        return run_benchmark(start_of_setup(chosen, bindir), hw, bindir);
+        return run_benchmark(start_of_setup(without_chat_store(chosen), bindir), hw, bindir);
     }
     return run_setup(chosen, facts, choice.threads, hw, bindir);
 }
@@ -3166,12 +3653,26 @@ int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         args.push_back(argv[i]);
     }
+#ifdef _WIN32
+    // v1.2.6: the C runtime gives the options in the old encoding of the PC, everything here is UTF-8: a folder with
+    // other letters than a to z (--chat-store) would name another one. plain options stay exactly as they came
+    int        wide_count = 0;
+    wchar_t ** wide       = CommandLineToArgvW(GetCommandLineW(), &wide_count);
+    for (int i = 1; wide != nullptr && wide_count == argc && i < argc; ++i) {
+        std::string & arg = args[(size_t) i - 1];
+        if (std::any_of(arg.begin(), arg.end(), [](unsigned char c) { return c >= 0x80 || c == '?'; })) {
+            arg = to_utf8(wide[i]);
+        }
+    }
+    LocalFree(wide);
+#endif
     const cli_request req = parse_cli(args);
     // help is always text for people. a wrong option may have kept parse_cli() from getting to --json: the app
     // still has to be able to read what is wrong
     g_json       = !req.help && (req.json || (req.bad && std::find(args.begin(), args.end(), "--json") != args.end()));
     g_no_browser = req.no_browser;
     g_port       = req.port;
+    g_self_measure = req.self_measure;
 
     const int code = run(req, args);
     json_line(json_stopped(code), true);

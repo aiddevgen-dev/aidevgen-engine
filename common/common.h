@@ -1169,6 +1169,10 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // v1.2.6: give the memory of a sequence that holds no chat back to the system, in both contexts
+    // (llama_memory_seq_give_back). returns the bytes given back
+    size_t give_back(llama_seq_id seq_id) const;
 };
 
 //

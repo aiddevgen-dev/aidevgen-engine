@@ -587,6 +587,61 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
+// AIDEV_KV_GIVE_BACK=0 turns give_back() off (read once and cached). Without the chat memory that grows with the chat
+// (AIDEV_KV_LAZY) it finds nothing to give back anyway.
+static bool kv_give_back_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("AIDEV_KV_GIVE_BACK");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Removing a chat only marks its cells as free, its memory stays taken. This gives the memory of one place back while the
+// other places go on. A place (a stream) is one unbroken run of bytes in the K and in the V tensor of every layer.
+// Nothing happens to a buffer that does not grow with the chat: on a card, in a file, too small, or AIDEV_KV_LAZY off.
+size_t llama_kv_cache::give_back(llama_seq_id seq_id) {
+    if (!kv_give_back_enabled() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    const uint32_t s = seq_to_stream[seq_id];
+
+    // there is still a chat in this place
+    if (v_cells[s].get_used() > 0) {
+        return 0;
+    }
+
+    // a copy into another place that has not run yet still reads this one, also after its cells were freed
+    if (std::find(sc_info.ssrc.begin(), sc_info.ssrc.end(), s) != sc_info.ssrc.end()) {
+        return 0;
+    }
+
+    size_t res = 0;
+
+    for (auto & [_, buf] : ctxs_bufs) {
+        if (n_stream == 1) {
+            // the only place: what clear(true) does, up to the last byte
+            size_t n = 0;
+            if (llama_memory_lazy_clear(buf.get(), &n)) {
+                res += n;
+            }
+            continue;
+        }
+
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                // a layer that is shared with another cache lies in a buffer of that cache, which gives it back itself
+                if (t != nullptr && t->buffer == buf.get()) {
+                    res += llama_memory_lazy_give_back(buf.get(), (char *) t->data + s*t->nb[2], t->nb[2]);
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
 uint32_t llama_kv_cache::n_layers_in_file() const {
     return kv_file_layers.size();
 }
@@ -2857,7 +2912,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     row_ranges_t rows_k = cr.data;
     row_ranges_t rows_v = cr.data;
 
-    if (row_map.is_trimmed() && !cr.data.empty()) {
+    if (row_blocks && !cr.data.empty() && !(*row_blocks)[cr.strm].empty()) {
+        // the stream lost blocks in the middle, so its rows are not where its cells say
+        (*row_blocks)[cr.strm].state_rows(row_map, rows_k, rows_v);
+    } else if (row_map.is_trimmed() && !cr.data.empty()) {
         if (cr.data.size() != 1 || cr.data[0].first != 0) {
             throw std::runtime_error("the cells of a trimmed indexer cache are not in order");
         }
@@ -3406,6 +3464,100 @@ void llama_kv_cache::k_rows_read(llama_io_read_i & io, uint32_t strm, uint32_t c
         }
 
         io.read_tensor(k, row_map.row_k(0, c0)*size_row, (c1 - c0)*size_row);
+    }
+}
+
+uint32_t llama_kv_cache::state_parts_tokens(llama_seq_id seq_id) const {
+    if (other || v_trans || swa_type != LLAMA_SWA_TYPE_NONE || !sc_info.empty() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    if (cells.get_has_shift()) {
+        return 0;
+    }
+
+    // token i has to be at position i, so that a part of the state can say by numbers alone which tokens it holds
+    llama_pos pos = 0;
+    for (const auto & it : cells.seq_pos_get(seq_id)) {
+        if (it.first != pos++ || cells.seq_count(it.second) != 1) {
+            return 0;
+        }
+    }
+
+    return pos;
+}
+
+void llama_kv_cache::state_rows(llama_seq_id seq_id, uint32_t n0, uint32_t n1, uint32_t n_use, std::vector<state_rows_t> & res) const {
+    GGML_ASSERT(n0 <= n1);
+
+    n_use = std::max(n0, std::min(n_use, n1));
+
+    const uint32_t strm = seq_to_stream[seq_id];
+
+    uint32_t     n_rows = n1 - n0;
+    row_ranges_t rows;
+
+    if (row_map.is_trimmed()) {
+        // the pooled keys of the complete blocks. the raw keys of the last block change with every token, they are not in here
+        const uint32_t b0 = n0/row_map.block;
+        const uint32_t b1 = n_use/row_map.block;
+
+        n_rows = n1/row_map.block - b0;
+        if (b0 < b1) {
+            rows.emplace_back(b0, b1);
+        }
+    } else {
+        // the position of a token is its number, see state_parts_tokens()
+        const auto & tokens = v_cells[strm].seq_pos_get(seq_id);
+
+        auto it = tokens.lower_bound(std::make_pair((llama_pos) n0, uint32_t(0)));
+        for (uint32_t i = n0; i < n_use; ++i, ++it) {
+            GGML_ASSERT(it != tokens.end());
+            if (rows.empty() || rows.back().second != it->second) {
+                rows.emplace_back(it->second, it->second + 1);
+            } else {
+                rows.back().second++;
+            }
+        }
+
+        for (const auto & layer : layers) {
+            res.push_back({ layer.k_stream[strm], ggml_row_size(layer.k->type, hparams.n_embd_k_gqa(layer.il)), n_rows, rows });
+        }
+    }
+
+    for (const auto & layer : layers) {
+        if (layer.v_stream[strm]) {
+            res.push_back({ layer.v_stream[strm], ggml_row_size(layer.v->type, hparams.n_embd_v_gqa(layer.il)), n_rows, rows });
+        }
+    }
+}
+
+void llama_kv_cache::state_cells_write(llama_io_write_i & io, llama_seq_id seq_id) const {
+    cell_ranges_t cr { seq_to_stream[seq_id], {} };
+
+    // in the order of the sequence, like the rows
+    const auto & tokens = v_cells[cr.strm].seq_pos_get(seq_id);
+    for (const auto & it : tokens) {
+        if (cr.data.empty() || cr.data.back().second != it.second) {
+            cr.data.emplace_back(it.second, it.second + 1);
+        } else {
+            cr.data.back().second++;
+        }
+    }
+
+    const uint32_t cell_count = tokens.size();
+    io.write(&cell_count, sizeof(cell_count));
+
+    state_write_meta(io, cr, seq_id);
+}
+
+void llama_kv_cache::state_cells_read(llama_io_read_i & io, llama_seq_id seq_id, slot_info & sinfo_out, const slot_info * sinfo_in) {
+    uint32_t cell_count;
+    io.read(&cell_count, sizeof(cell_count));
+
+    if (cell_count == 0 || !state_read_meta(io, seq_to_stream[seq_id], cell_count, sinfo_out, seq_id, sinfo_in)) {
+        throw std::runtime_error("failed to restore the cells of the kv cache");
     }
 }
 

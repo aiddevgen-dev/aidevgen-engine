@@ -905,6 +905,38 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // aidevgen v1.2.6: give the memory of one sequence back to the system. Only where the chat memory grows with
+    // the chat (AIDEV_KV_LAZY) and AIDEV_KV_GIVE_BACK is not 0; does nothing while a cell of that sequence is in
+    // use. Returns the number of bytes given back (0 = nothing was done).
+    LLAMA_API size_t llama_memory_seq_give_back(llama_memory_t mem, llama_seq_id seq_id);
+
+    // aidevgen v1.2.6: a chat goes on past its chat memory by forgetting the blocks that the index of the model reads least
+    // often (AIDEV_FORGET_RULE=B). Frees about n_tokens tokens, in whole blocks of the index: never one before p_keep_start,
+    // never one of the newest n_keep_newest positions, never the first block. Blocks that were read equally often: the oldest
+    // first. No position is shifted.
+    // Returns the number of tokens freed, which can be less than asked for. -1 = this memory keeps no log of what the index
+    // reads (the switch is not B, or the model has no such index), then nothing is ever freed here.
+    LLAMA_API int32_t llama_memory_seq_forget_auto(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                   int32_t n_tokens,
+                 llama_pos p_keep_start,
+                   int32_t n_keep_newest);
+
+    // aidevgen v1.2.6: which parts of a text chat were freed that way: writes up to n_max pairs [p0, p1) of positions that are
+    // missing between the first and the last one of the sequence to gaps (2*n_max numbers), the oldest first.
+    // Returns how many such pairs there are, which can be more than n_max.
+    LLAMA_API int32_t llama_memory_seq_gaps(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos * gaps,
+                   int32_t n_max);
+
+    // aidevgen v1.2.6: the newest tokens of a sequence that llama_memory_seq_rm() never takes out of its middle: a range
+    // [p0, p1) with tokens behind it is refused unless p1 is at least this many tokens before the end of the sequence.
+    // 0 = this memory has no such limit.
+    LLAMA_API int32_t llama_memory_seq_rm_keep_newest(llama_memory_t mem);
+
     //
     // State / sessions
     //
@@ -1013,6 +1045,55 @@ extern "C" {
                           size_t   size,
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
+
+    // v1.2.6: the state of one sequence in parts, so that a chat that got longer is saved again without its older tokens.
+    //   rows: what the chat memory holds for each token. They do not change while the token stays in the sequence
+    //   rest: everything else, its size is nearly the same for a short and a long sequence
+    // The parts only fit a context that llama_state_seq_save_file() would fit too, they do not say it themselves.
+
+    // Gets the next bytes, false ends the write
+    typedef bool (*llama_state_seq_write_cb)(const void * data, size_t size, void * user_data);
+    // Gives the next bytes, false ends the read. data == NULL: these bytes are not needed
+    typedef bool (*llama_state_seq_read_cb) (      void * data, size_t size, void * user_data);
+
+    // Number of tokens in the sequence, 0 if this context cannot save it in parts
+    LLAMA_API uint32_t llama_state_seq_parts_tokens(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id);
+
+    // Write the rows of the tokens [n0, n1), or the rest. cb == NULL only counts
+    // Returns the number of bytes, 0 = failed
+    LLAMA_API size_t llama_state_seq_rows_write(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                        uint32_t   n0,
+                        uint32_t   n1,
+        llama_state_seq_write_cb   cb,
+                            void * user_data);
+
+    LLAMA_API size_t llama_state_seq_rest_write(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+        llama_state_seq_write_cb   cb,
+                            void * user_data);
+
+    // The rest comes first, it takes the place of the whole sequence. Then the rows of all its tokens, in any order
+    // n_use: the rows of the tokens [n_use, n1) are read over, they belong to tokens that the sequence does not have any more
+    // Returns the number of bytes, 0 = failed, then the sequence is empty
+    LLAMA_API size_t llama_state_seq_rest_read(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+         llama_state_seq_read_cb   cb,
+                            void * user_data);
+
+    LLAMA_API size_t llama_state_seq_rows_read(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                        uint32_t   n0,
+                        uint32_t   n1,
+                        uint32_t   n_use,
+         llama_state_seq_read_cb   cb,
+                            void * user_data);
 
     //
     // Decoding

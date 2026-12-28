@@ -2,6 +2,7 @@
 
 #include "llama-batch.h"
 #include "llama-graph.h"
+#include "llama-idx-blocks.h"
 #include "llama-kv-cells.h"
 #include "llama-kv-row-map.h"
 #include "llama-memory.h"
@@ -159,6 +160,8 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
+    size_t give_back(llama_seq_id seq_id) override;
+
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
@@ -191,9 +194,32 @@ public:
 
     const llama_kv_row_map & get_row_map() const { return row_map; }
 
+    // trimmed row map only: the owner of the cache keeps the rows of the streams that lost blocks in the middle, one entry per stream
+    void set_row_blocks(const std::vector<llama_idx_blocks> * blocks) { row_blocks = blocks; }
+
     // trimmed row map only: save and restore the K rows of the cells [c0, c1), all in one block of a stream
     void k_rows_write(llama_io_write_i & io, uint32_t strm, uint32_t c0, uint32_t c1) const;
     void k_rows_read (llama_io_read_i  & io, uint32_t strm, uint32_t c0, uint32_t c1);
+
+    // v1.2.6: the state of one sequence in parts, see llama_state_seq_rows_write() in llama.h
+
+    // the rows of some tokens in one tensor
+    struct state_rows_t {
+        ggml_tensor * t;
+        size_t        size_row;
+        uint32_t      n_rows; // in the saved part
+        std::vector<std::pair<uint32_t, uint32_t>> rows; // the ones that are used, from inclusive, to exclusive
+    };
+
+    // number of tokens, 0 if this cache cannot give its rows token by token
+    uint32_t state_parts_tokens(llama_seq_id seq_id) const;
+
+    // adds the rows of the tokens [n0, n1). of a saved part the rows from token n_use on can be left out
+    void state_rows(llama_seq_id seq_id, uint32_t n0, uint32_t n1, uint32_t n_use, std::vector<state_rows_t> & res) const;
+
+    // the cells of the sequence without their rows. a cache that mirrors another one gets the layout of that one
+    void state_cells_write(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_cells_read (llama_io_read_i  & io, llama_seq_id seq_id, slot_info & sinfo_out, const slot_info * sinfo_in);
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -335,6 +361,8 @@ private:
     const bool is_indexer = false;
 
     llama_kv_row_map row_map; // set once, by the constructor
+
+    const std::vector<llama_idx_blocks> * row_blocks = nullptr; // see set_row_blocks()
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

@@ -40,6 +40,11 @@ struct hw_info {
                                                           // 0 = unknown (always 0 on Linux this release)
     disk_kind model_disk          = disk_kind::unknown;  // the drive the model cache is on; see disk_kind
 
+    // v1.2.6 (Linux in a container): the host's numbers, set only when a container limit lowered ram_bytes or
+    // the cores (launcher-detect.h, apply_container_limits); 0 = nothing was lowered
+    uint64_t ram_host_bytes = 0;
+    int      cores_host     = 0;
+
     struct gpu {
         std::string backend;          // "CUDA" | "Vulkan"
         std::string dev_name;         // "-dev" value, e.g. "CUDA0"
@@ -108,6 +113,14 @@ const char *  error_code_name(launcher_exit e);
 // came from --port. a start that a lower setup may still save is sorted out before (should_retry_on_cpu)
 launcher_exit exit_of_engine(long long exit_code, const std::vector<std::string> & error_lines, bool listened,
                              bool port_by_hand);
+
+// v1.2.6: Linux. when the memory runs out, the system itself ends the engine with signal 9, and the engine cannot print
+// a line of its own as it does on Windows. false = not taken for that, the sentences of before
+constexpr bool V126_SYSTEM_MEMORY_STOP = true;
+// end_signal: the signal that ended the engine, 0 = it ended by itself (always so on Windows). stopped_by_us: aidevgen
+// stopped it (Ctrl+C, a stop of aidevgen, or the end of its own test)
+bool        engine_ended_for_memory(int end_signal, bool stopped_by_us);
+std::string system_memory_stop_text();
 
 // true when the failure is this setup's own (out of memory, a graphics card error, a crash), so a lower setup
 // may still work; false for exit 0, a download / disk / port failure, or missing files (every setup would

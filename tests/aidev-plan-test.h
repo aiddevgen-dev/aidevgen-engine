@@ -2,8 +2,18 @@
 
 // tiny check helpers shared by the v1.2.4 plan and launcher tests (standalone programs, no framework)
 
+#include "aidev-plan.h"
+
 #include <cstdio>
 #include <string>
+
+// v1.2.6: every default that our speed and quality tests decide, off: the plan and the command of v1.2.6 as first built.
+// a test program calls it first, so that its checks keep their meaning when a V126_ constant is turned on
+static inline void all_later_defaults_off() {
+    aidev_plan::later_defaults & d = aidev_plan::defaults_in_use();
+    d.draft_kv_4bit_cpu = d.draft_kv_4bit_card = d.draft_kv_4bit_hybrid = false;
+    d.guess_by_price = d.fast_blocks_256 = d.vulkan_4bit = d.ssd_repairs = false;
+}
 
 static int g_checks = 0;
 static int g_failed = 0;

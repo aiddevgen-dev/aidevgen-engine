@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-http.h"
+#include "server-unread.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -24,7 +25,10 @@ struct stream_session {
     std::string conversation_id;
     int64_t     started_ts; // unix seconds at construction
 
-    stream_session(std::string conversation_id_, size_t max_bytes_);
+    // who reads this reply, shared with the response that makes it. it has its own lock. null when nobody asks for it
+    const std::shared_ptr<server_readers> readers;
+
+    stream_session(std::string conversation_id_, size_t max_bytes_, std::shared_ptr<server_readers> readers_ = nullptr);
     stream_session(const stream_session &)             = delete;
     stream_session & operator=(const stream_session &) = delete;
 
@@ -102,6 +106,15 @@ server_http_context::handler_t server_stream_make_get_handler();
 server_http_context::handler_t server_stream_make_lookup_handler();
 server_http_context::handler_t server_stream_make_delete_handler();
 
+// the main loop calls this right before a request is put aside because no place is free:
+// replies that nobody reads end now, their places are free after the next step
+// if the request asked for it and every place is taken by a reply that is read, returns the 409 answer for it,
+// and it must not be put aside. nullptr = it waits, as always
+std::unique_ptr<server_task_result_place_taken> server_stream_before_defer(
+        const server_task & task,
+        size_t n_waiting,
+        const std::function<std::vector<server_place>()> & get_places);
+
 // extract the X-Conversation-Id header value (case-insensitive), empty when absent
 std::string server_stream_conv_id_from_headers(const std::map<std::string, std::string> & headers);
 
@@ -117,9 +130,34 @@ private:
     // set once next_orig reports no more data, so on_complete() doesn't re-drain a finished stream
     bool next_finished = false;
 
+    // the session behind spipe, null when there is none
+    stream_session_ptr session;
+    // the connection of this request and the later readers of its session, null when both rules are off
+    std::shared_ptr<server_readers> readers;
+    // the reply is listed under this id for the question "who holds the places", empty when it is not
+    std::string listed_id;
+    // stop calls seen by the server when this request came in, see start_session()
+    uint64_t n_stops_before = 0;
+
+    // this request's connection check while it counts as a reader, else null. only http threads of this request use it
+    const std::function<bool()> * conn = nullptr;
+
+    // this request's connection is done with, it must not be asked again
+    void leave();
+    void make_session(uint64_t n_stops);
+
 public:
-    void set_req(const server_http_req * req);
+    server_res_spipe() = default;
+    ~server_res_spipe() override;
+
+    // cmpl_id: the id that every piece of a chat reply carries, empty for anything that is not a chat reply
+    void set_req(const server_http_req * req, const std::string & cmpl_id = "");
+    // attach a session when X-Conversation-Id is present. call once the request is known to stream and was posted,
+    // so that a request that does not stream or is refused never touches the session of a running reply
+    void start_session();
     bool conn_alive();
+    // for the wait before the first result: over when the connection is closed or the reply was stopped
+    bool first_wait_over();
     bool should_stop();
     void on_complete() override;
     void set_next(std::function<bool(std::string &)> next_fn);

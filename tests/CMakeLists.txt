@@ -239,6 +239,16 @@ else()
     llama_build_and_test(test-aidev-ramtier.cpp  LABEL behavior)
 endif()
 
+# replies that nobody reads, and the answer "every place is taken" (server-unread, server-stream). no model needed
+llama_build_and_test(test-server-unread.cpp  LABEL behavior)
+target_include_directories(test-server-unread PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-unread PRIVATE server-context cpp-httplib)
+
+# a request that wants no guessed words (aidev_no_guess: server-schema, server-task). no model needed
+llama_build_and_test(test-server-no-guess.cpp  LABEL behavior)
+target_include_directories(test-server-no-guess PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-no-guess PRIVATE server-context cpp-httplib)
+
 # aidevgenengine: "ptq1s" piece (v1.2.2, Ternberry/Pack-of-Pups expert format). Pure ggml-level
 # vec_dot/dequantize correctness (AVX2 vs generic vs a float reference), no model/mmap dependency.
 llama_build_and_test(test-ptq1_s.cpp  LABEL behavior  LINK ggml)
@@ -408,9 +418,29 @@ llama_build_and_test(test-aidev-topology.cpp  LABEL behavior)
 llama_build_and_test(test-aidev-defaults.cpp  LABEL behavior)
 # aidevgenengine: automatic --numa distribute on Linux (common/aidev-numa.{h,cpp}), tested on made-up /sys trees.
 llama_build_and_test(test-aidev-numa.cpp  LABEL behavior)
+# aidevgenengine: the choice of the processor library and the start-up guard look at what the system has switched on
+# (ggml/src/ggml-cpu/arch/x86/cpu-feats.cpp, src/aidev-isa-check.cpp), on made-up processors. No model, no library loaded.
+llama_build_and_test(test-aidev-cpu-score.cpp  LABEL behavior  LINK ggml)
+target_include_directories(test-aidev-cpu-score PRIVATE ../ggml/src ../src ../include)
+# aidevgenengine: the store of finished chats (tools/server/server-chat-store.h), no model needed
+llama_build_and_test(test-server-chat-store.cpp  LABEL behavior)
+target_include_directories(test-server-chat-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-chat-store PRIVATE server-context cpp-httplib)
+# aidevgenengine: a chat longer than its chat memory (tools/server/server-forget.{h,cpp}), decisions only, no model.
+llama_build_and_test(test-server-forget.cpp  LABEL behavior)
+target_include_directories(test-server-forget PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-server-forget PRIVATE server-context cpp-httplib)
 # aidevgenengine "dldprofile": --dld-profile CLI flag (common/dld-profiles.{h,cpp}, common/arg.cpp), no GGML
 # dependency, LINK llama-common (default) -- common_params_parse is already part of that library.
 llama_build_and_test(test-dld-profiles.cpp  LABEL behavior)
+# aidevgen launcher: the limits of a container (launcher-detect.cpp), on made-up cgroup folders. like the launcher
+# itself it compiles the pure files in and links no library of the engine
+llama_build_and_test(test-aidev-container-limits.cpp
+    ../common/aidev-plan-tables.cpp ../common/aidev-plan-place.cpp ../common/aidev-plan-rules.cpp ../common/aidev-plan-measured.cpp
+    ../tools/aidevgen-launcher/launcher-core.cpp ../tools/aidevgen-launcher/launcher-detect.cpp ../tools/aidevgen-launcher/launcher-measured.cpp
+    ../tools/aidevgen-launcher/launcher-memory.cpp ../tools/aidevgen-launcher/launcher-options.cpp ../tools/aidevgen-launcher/launcher-ui.cpp
+    LABEL behavior  LINK Threads::Threads)
+target_include_directories(test-aidev-container-limits PRIVATE ../tools/aidevgen-launcher ../common)
 # aidevgenengine: the trimmed indexer cache (AIDEV_IDXCACHE_TRIM). Without arguments only its row map, with a generated
 # qwen4exp model also the engine, run once with and once without it. Also the chat memory that grows with the chat
 # (AIDEV_KV_LAZY, src/llama-memory-lazy.h), up to the end of the process when there is no memory left.
@@ -423,6 +453,22 @@ set_tests_properties(test-generate-idxcache-trim-model PROPERTIES FIXTURES_SETUP
 llama_test(test-idxcache-trim  NAME test-idxcache-trim-model  LABEL behavior
     ARGS -m "${IDXCACHE_TRIM_MODEL_DIR}/qwen4exp-moe.gguf")
 set_tests_properties(test-idxcache-trim-model PROPERTIES FIXTURES_REQUIRED idxcache-trim-model)
+# aidevgenengine: the second rule of forgetting (AIDEV_FORGET_RULE=B, src/llama-idx-picks.h), with the model above also the engine
+llama_build_and_test(test-forget-picks.cpp  LABEL behavior)
+llama_test(test-forget-picks  NAME test-forget-picks-model  LABEL behavior
+    ARGS -m "${IDXCACHE_TRIM_MODEL_DIR}/qwen4exp-moe.gguf")
+set_tests_properties(test-forget-picks-model PROPERTIES FIXTURES_REQUIRED idxcache-trim-model)
+# aidevgenengine: the memory of one place of the chat memory goes back to the system (AIDEV_KV_GIVE_BACK), without a model.
+# With the objects of llama in place of its library: a llama.dll does not export the memory classes.
+llama_build_and_test(test-kv-give-back.cpp $<TARGET_OBJECTS:llama>  LABEL behavior  LINK ggml Threads::Threads)
+target_include_directories(test-kv-give-back PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+# aidevgenengine: the faster scan of the block index of very long chats (AIDEV_IDX_SCAN4) picks the same blocks as the plain graph.
+# With the generated model test-idxcache-trim is run with and without it, everything that it writes must be the same.
+llama_build_and_test(test-idx-scan.cpp  LABEL behavior)
+llama_test(test-idx-scan  NAME test-idx-scan-model  LABEL behavior
+    ARGS -m "${IDXCACHE_TRIM_MODEL_DIR}/qwen4exp-moe.gguf")
+set_tests_properties(test-idx-scan-model PROPERTIES FIXTURES_REQUIRED idxcache-trim-model)
+add_dependencies(test-idx-scan test-idxcache-trim)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately

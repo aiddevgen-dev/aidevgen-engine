@@ -4,10 +4,24 @@
 #include "aidev-plan.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 
 namespace aidev_plan {
+
+// v1.2.6, the switch of a chat that goes on past its memory. false: no setup ever gets a chat_length, and every plan is
+// the plan of v1.2.5
+static const bool V126_FORGET = true;
+// the smallest chat memory (tokens of one chat) a chat may forget with; with less the setup stays as v1.2.5 makes it. the
+// tests of 2026-12-25 kept the first 2,048 tokens for good and ran with 6,144 tokens of memory on the processor, 12,288 on
+// the card and 20,480 on card + RAM. this is the first step of the ladder above what the card ran with, and 8 times the
+// part that is kept for good. that a chat is still useful with this much, and not with 8k, is an estimate
+static const int LEAST_CHAT_MEMORY = 16384;
+// nothing is forgotten while the chat fits: the setup that v1.2.5 recommends stays the pick when it holds the whole chat,
+// and a setup that holds all of it goes before one that forgets, at the same answer. false: of the recommended model the
+// faster setup is picked, whether it forgets or not (the model itself is always the one of v1.2.5)
+static const bool WHOLE_CHAT_FIRST = true;
 
 //
 // constants. "test PC" = Ryzen 5900X (12 cores), 64 GB RAM, RTX 3060 12 GB, with the Durian file unless another
@@ -30,7 +44,7 @@ static const double GUESS_PRICE_FEW     = 0.005; // above this only one word is 
 static const double GUESS_PRICE_NONE    = 0.02;  // above this no word is guessed
 
 // threads (the launcher's rules of v1.2.3)
-static const int    MIN_THREADS         = 4;     // also on a 2-core PC
+static const int    MIN_THREADS         = 4;     // also on a PC with 2 cores and 4 logical processors
 static const int    MIN_FAST_CORES      = 4;     // fewer fast cores than this do not read prompts alone
 static const int    CARD_REPLY_THREADS  = 1;     // measured: 8 threads gave the same speed as 1, they only wait
 static const int    CARD_PROMPT_THREADS = 8;     // as measured, with a card
@@ -45,9 +59,12 @@ static const double GUESS_TRIED[MAX_GUESSES + 1] = { 0, 0.99, 1.65, 2.2 };
 static const double GUESS_RIGHT[MAX_GUESSES + 1] = { 0, 0.75, 1.10, 1.32 };
 static const double GUESS_OLD_HEAD      = 0.76;  // both numbers with the model's old head (measured)
 
-// where the CPU alone computes, a guess is only tried when the guessing head is this sure of it, except with exact
-// (a project decision; notes 4.4: never slower there, up to 36% faster on 4 cores). a card gains nothing
-static const double CPU_DRAFT_P_MIN     = 0.75;
+// a guess is only tried when the guessing head is this sure of it (--spec-draft-p-min), 0 = every guess. one number for
+// each place; exact always has 0 and so keeps the reply it gave. where the CPU alone computes, 0.75 is a project
+// decision (notes 4.4: never slower there, up to 36% faster on 4 cores). a card gains nothing (0% to 6% slower)
+static const double DRAFT_P_MIN_CPU     = 0.75;
+static const double DRAFT_P_MIN_CARD    = 0;     // a card that holds everything
+static const double DRAFT_P_MIN_HYBRID  = 0;     // card + processor
 static const double SURE_TRIED          = 1.34;  // words tried per step then, with 3 guesses allowed (measured, 4.4)
 static const double SURE_RIGHT          = 1.05;  // words right per step then (measured, 4.4). with 1 or 2 guesses
                                                  // allowed these two only cap the numbers above (not measured)
@@ -134,6 +151,19 @@ static const double SAME_QUALITY_KL     = 0.02;
 // (it is tested to this on the test PC, and one speed test differs from the next by up to 7%)
 static const double SAME_SPEED          = 0.15;
 
+// a card holds all of the model, and at most this share of the RAM for a full chat's saved states is missing: no reason to
+// leave `exact`. they get that large only when the chat is full to the end, and the count is not finer than this (chosen, not
+// measured)
+static const double SMALL_CHAT_SHORTAGE = 0.10;
+
+// v1.2.6: a card cache this close to the one of a measured run counts as the same (SAME_CACHE in
+// aidev-plan-measured.cpp, an estimate)
+static const double PRICE_SAME_CACHE    = 0.10;
+
+// v1.2.6: guessing goes off only when a step with it costs this much more than its words would cost one by one, so
+// that one disturbed measurement near break-even does not switch it off for good (a chosen number, not measured)
+static const double GUESS_PRICE_MARGIN  = 1.10;
+
 //
 // helpers
 //
@@ -198,6 +228,10 @@ static int pick_guesses(const setup & s, const pc_facts & pc, const model_row & 
 // the engine has one team of threads for all chats, so several chats share it: no thread is added for them
 static void pick_threads(setup & s, const pc_facts & pc, int hand_threads) {
     s.threads       = std::max(MIN_THREADS, real_cores(pc));
+    if (pc.logical > 0) {
+        s.threads   = std::min(s.threads, pc.logical); // the engine's threads spin while they wait, so one too many costs
+                                                       // the others a processor (reasoned, not measured on such a PC)
+    }
     s.threads_batch = 0;
     s.cpu_mask_batch.clear();
     s.poll0         = s.backend == "CUDA" && card_computes(s);
@@ -226,13 +260,67 @@ static void pick_threads(setup & s, const pc_facts & pc, int hand_threads) {
     }
 }
 
+//
+// v1.2.6: guessing by its price (V126_GUESS_BY_PRICE)
+//
+
+// this row holds the price. words kept may be 0 (no guess was ever right, the clearest "does not pay"), the other
+// three numbers may not
+static bool holds_price(const measured_speed & m) {
+    for (const double v : { m.no_guess_ms_token, m.guess_ms_step, m.guess_tried_step }) {
+        if (!std::isfinite(v) || v <= 0) {
+            return false;
+        }
+    }
+    return std::isfinite(m.guess_kept_step) && m.guess_kept_step >= 0;
+}
+
+// this PC's row of this setup that holds what a guessed word costs, the newest one; nullptr = none. it is the setup's
+// own row as in aidev-plan-measured.cpp, except for the number of guesses: that is what is being decided here, and the
+// price belongs to the PC and the place
+static const measured_speed * price_row(const pc_facts & pc, const setup & s) {
+    for (auto m = pc.measured.rbegin(); m != pc.measured.rend(); ++m) {
+        if (m->model == s.model && m->where == place_word(s.where) && m->profile == s.profile && m->context == s.context &&
+            m->chats == s.chats && m->chat_bits == s.chat_bits && (m->threads <= 0 || m->threads == s.threads) &&
+            (s.where == place::cpu || (m->read_batch == s.read_batch &&
+                                       std::abs(s.card_cache_mib - m->card_cache_mib) <= PRICE_SAME_CACHE * m->card_cache_mib)) &&
+            holds_price(*m)) {
+            return &*m;
+        }
+    }
+    return nullptr;
+}
+
+// the switch is on, this PC measured the price for this setup, and guessing does not pay: a step with guessing writes
+// 1 + kept words and takes longer than that many words one by one, by more than the margin. never with exact: what
+// decides this was measured with balanced only
+static bool guessing_off_by_price(const pc_facts & pc, const setup & s) {
+    if (!defaults_in_use().guess_by_price || s.profile == "exact") {
+        return false;
+    }
+    const measured_speed * m = price_row(pc, s);
+    return m != nullptr && m->guess_ms_step / m->no_guess_ms_token > (1 + m->guess_kept_step) * GUESS_PRICE_MARGIN;
+}
+
+static void without_guessing(setup & s) {
+    s.guesses     = 0;
+    s.spec_type.clear();
+    s.use_helper  = false;
+    s.draft_p_min = 0;
+}
+
 void apply_rules(setup & s, const pc_facts & pc, const model_row & m, const profile_row & p, int hand_threads) {
     s.guesses    = pick_guesses(s, pc, m, p);
     s.spec_type  = s.guesses == 0 ? "" : s.backend == "CPU" ? "draft-mtp" : "draft-mtp,ngram-mod";
     s.use_helper = s.guesses > 0 && !m.helper_file.empty();
     // v1.2.5: the CPU alone = no card in the setup. exact keeps the reply it always gave
-    s.draft_p_min = s.guesses > 0 && s.backend == "CPU" && p.name != "exact" ? CPU_DRAFT_P_MIN : 0;
+    const double sure = s.backend == "CPU" ? DRAFT_P_MIN_CPU : s.where == place::gpu ? DRAFT_P_MIN_CARD : DRAFT_P_MIN_HYBRID;
+    s.draft_p_min     = s.guesses > 0 && p.name != "exact" ? sure : 0;
     pick_threads(s, pc, hand_threads);
+    // v1.2.6: after the threads, the price was measured with a number of them
+    if (s.guesses > 0 && guessing_off_by_price(pc, s)) {
+        without_guessing(s);
+    }
 }
 
 std::string recommended_profile(const setup & placed) {
@@ -354,7 +442,7 @@ double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m,
 }
 
 double estimate_tok_s_full_chat(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
-    return expected_tok_s(s, pc, m, p, s.context);
+    return expected_tok_s(s, pc, m, p, tokens_kept(s)); // what was forgotten is not looked at
 }
 
 // between the two measured profiles: the time of one token grows evenly with the experts (estimate)
@@ -423,12 +511,18 @@ static bool gave_up_guessing(const setup & s) {
     return std::find(s.gave_up.begin(), s.gave_up.end(), "no_guesses") != s.gave_up.end();
 }
 
-// index of the setup to recommend; v is not empty
-static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_fixed) {
+// all of the chat stays word for word. a setup that may stop as the chat grows does not count: its RAM holds only a part of the
+// chat too. among very slow setups it does, as in v1.2.5: there the RAM is short with every choice
+static bool keeps_whole_chat(const setup & s) {
+    return s.chat_length == 0 && (!s.chat_over_ram || s.ans >= answer::very_slow);
+}
+
+// index of the setup to recommend; v is not empty. v1.2.6: of_model = only the setups of this model, "" = of every model
+static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_fixed, const std::string & of_model = "") {
     std::vector<int> cand;
     for (int i = 0; i < (int) v.size(); ++i) {
         const model_row * m = find_model(v[i].model);
-        if (model_fixed || (m != nullptr && m->auto_pick)) {
+        if (of_model.empty() ? model_fixed || (m != nullptr && m->auto_pick) : v[i].model == of_model) {
             cand.push_back(i);
         }
     }
@@ -451,6 +545,12 @@ static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_
     answer ans = v[cand[0]].ans; // the best answer there is
     for (int i : cand) {
         ans = std::min(ans, v[i].ans);
+    }
+
+    // v1.2.6: a setup that forgets is only looked at when none with this answer keeps the whole chat
+    const auto whole = [&](int i) { return v[i].ans == ans && keeps_whole_chat(v[i]); };
+    if (WHOLE_CHAT_FIRST && std::any_of(cand.begin(), cand.end(), whole)) {
+        cand.erase(std::remove_if(cand.begin(), cand.end(), [&](int i) { return !whole(i); }), cand.end());
     }
 
     // each model at its fastest place
@@ -525,7 +625,69 @@ static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_
     return pick;
 }
 
-plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
+// v1.2.6: `s` is the setup that v1.2.5 makes for a chat of `context` tokens. when so long a chat does not fit where the
+// model runs with the usual one, this is the setup that keeps that place and forgets the oldest part instead. `exact`
+// never forgets, so it stays as it is. when nobody typed a profile, `p` is the one that v1.2.5 ended on: `balanced` where the
+// chat left the card no room to compute with `exact`, so the card may keep the model then too
+static setup keep_place(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int context,
+                        int chat_bits) {
+    if (p.name == "exact" || context <= LEAST_CHAT_MEMORY) {
+        return s;
+    }
+    const setup usual = place_parts(pc, m, p, where, chats, DEFAULT_CONTEXT, chat_bits);
+    // a card that only holds the every-word part is not faster than the processor alone: nothing is worth forgetting for it
+    if (usual.where != place::cpu && !card_computes(usual)) {
+        return s;
+    }
+    // nothing is forgotten while the chat fits: the same place and no worse an answer. a cache on the card that got smaller
+    // or was lost to the chat costs speed, not a part of the chat
+    if (s.where == usual.where && s.ans <= usual.ans && !s.chat_over_ram) {
+        return s;
+    }
+    const int memory = chat_memory_for(pc, m, p, usual, context);
+    if (memory >= context || memory < LEAST_CHAT_MEMORY) {
+        return s; // all of it fits, or too little
+    }
+    return place_forgetting(pc, m, p, where, chats, memory, context, chat_bits);
+}
+
+// v1.2.6: the price switched guessing off, so the measured row, run with guessing, is not this setup's for
+// apply_measured, and the plan's own numbers would show it slower than that run although this PC says that it is
+// faster. the row says how fast the PC writes without guessing. else the switch could move the pick to another model
+static void show_no_guess_speed(plan_result & r, const pc_facts & pc) {
+    for (setup & s : r.setups) {
+        if (s.speed_source == "measured" || !guessing_off_by_price(pc, s)) {
+            continue; // "measured": the newest run was already one without guessing
+        }
+        const double tok_s = 1000 / price_row(pc, s)->no_guess_ms_token;
+        if (s.est_tok_s > 0) {
+            s.est_tok_s_full_chat *= tok_s / s.est_tok_s;
+        }
+        s.est_tok_s    = tok_s;
+        s.speed_source = "measured";
+    }
+}
+
+// the rows of one plan, in the order of the list. moved = setups that had to run elsewhere when nobody typed a place: a "GPU"
+// that became "hybrid" is the hybrid row again, unless there is none
+static void make_list(plan_result & r, const std::vector<setup> & moved, const pc_facts & pc) {
+    for (const auto & s : moved) {
+        const bool listed = std::any_of(r.setups.begin(), r.setups.end(), [&](const setup & o) {
+            return o.model == s.model && o.where == s.where && o.profile == s.profile;
+        });
+        if (!listed) {
+            r.setups.push_back(s);
+        }
+    }
+    apply_measured(r, pc); // this PC's own speeds, before they order the list
+    show_no_guess_speed(r, pc);
+    std::stable_sort(r.setups.begin(), r.setups.end(), [](const setup & a, const setup & b) {
+        return a.ans != b.ans ? a.ans < b.ans : a.est_tok_s > b.est_tok_s;
+    });
+}
+
+// one plan with the profile that was typed, or with the one that recommended_profile gives every setup by itself
+static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, bool may_forget) {
     plan_result r;
 
     const model_row   * fixed_model   = fixed.model.empty()   ? nullptr : find_model(fixed.model);
@@ -538,13 +700,16 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
     // one and says why
     const bool place_fixed = fixed.where != place::any;
     const std::vector<place> places = place_fixed ? std::vector<place>{ fixed.where } : possible_places(pc);
-    const int chats = std::max(1, std::min(MAX_WORDS_PER_STEP, fixed.chats));
+    const int chats = fixed.chats_auto ? 1 : std::max(1, std::min(MAX_WORDS_PER_STEP, fixed.chats));
     // the chat length takes memory in the plan; only the speed of a full chat depends on it. v1.2.5: with --context
     // auto every setup is first placed at the usual length, then at its own longest chat
     const int context = fixed.context_auto || fixed.context <= 0 ?
                         DEFAULT_CONTEXT : std::max(MIN_CONTEXT, std::min(MAX_CONTEXT, fixed.context));
 
     std::vector<setup> changed;
+    plan_result        whole;   // v1.2.6: the same rows as v1.2.5 makes them, nothing forgotten. they decide the model
+    std::vector<setup> whole_changed;
+    plan_result        seconds; // v1.2.6, --chats auto: the setups that have room for a second place, with it
     for (const auto & m : models()) {
         if (fixed_model != nullptr && fixed_model != &m) {
             continue;
@@ -568,34 +733,119 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
                 s = at_length(longest);
             }
             s.longest_chat = longest;
-            apply_rules(s, pc, m, *p, fixed.threads);
-            s.est_tok_s           = estimate_tok_s(s, pc, m, *p);
-            s.est_tok_s_full_chat = estimate_tok_s_full_chat(s, pc, m, *p);
-            s.est_read_tok_s      = estimate_read_tok_s(s, pc, m, *p);
+            const auto finish = [&](setup & o) {
+                apply_rules(o, pc, m, *p, fixed.threads);
+                o.est_tok_s           = estimate_tok_s(o, pc, m, *p);
+                o.est_tok_s_full_chat = estimate_tok_s_full_chat(o, pc, m, *p);
+                o.est_read_tok_s      = estimate_read_tok_s(o, pc, m, *p);
+            };
+            finish(s);
+            if (may_forget && !fixed.context_auto) {
+                setup all = s; // to choose the model by, one that may stop as the chat grows is still no better than very slow
+                all.ans   = all.chat_over_ram ? std::max(all.ans, answer::very_slow) : all.ans;
+                (all.changed_where && !place_fixed ? whole_changed : whole.setups).push_back(all);
+                s = keep_place(s, pc, m, *p, w, chats, context, fixed.chat_bits);
+                finish(s);
+            }
+            if (fixed.chats_auto) {
+                // the same setup with a second place and the chat length that one place got
+                setup two = s.chat_length > 0 ? place_forgetting(pc, m, *p, w, 2, s.chat_memory, s.chat_length, fixed.chat_bits) :
+                                                place_parts(pc, m, *p, w, 2, s.context, fixed.chat_bits);
+                finish(two);
+                // v1.2.6: the price was measured with one chat, a benchmark has no other. a second place does not bring
+                // guessing back
+                if (two.guesses > 0 && guessing_off_by_price(pc, s)) {
+                    without_guessing(two);
+                    two.est_tok_s           = estimate_tok_s(two, pc, m, *p);
+                    two.est_tok_s_full_chat = estimate_tok_s_full_chat(two, pc, m, *p);
+                    two.est_read_tok_s      = estimate_read_tok_s(two, pc, m, *p);
+                }
+                if (second_place_fits(s, two)) {
+                    two.places = 2;
+                    seconds.setups.push_back(two);
+                }
+                s.places = 1;
+            }
             (s.changed_where && !place_fixed ? changed : r.setups).push_back(s);
         }
     }
 
-    // a "GPU" that became "hybrid" is the hybrid row again, unless there is none
-    for (const auto & s : changed) {
-        const bool listed = std::any_of(r.setups.begin(), r.setups.end(), [&](const setup & o) {
-            return o.model == s.model && o.where == s.where && o.profile == s.profile;
-        });
-        if (!listed) {
-            r.setups.push_back(s);
-        }
-    }
+    make_list(r, changed, pc);
     if (r.setups.empty()) {
         return r;
     }
-    apply_measured(r, pc); // this PC's own speeds, before they order the list
-
-    std::stable_sort(r.setups.begin(), r.setups.end(), [](const setup & a, const setup & b) {
-        return a.ans != b.ans ? a.ans < b.ans : a.est_tok_s > b.est_tok_s;
-    });
-    const auto first = r.setups.begin() + recommend(r.setups, fixed_model != nullptr, place_fixed);
+    int pick = -1;
+    if (whole.setups.empty() && whole_changed.empty()) {
+        pick = recommend(r.setups, fixed_model != nullptr, place_fixed);
+    } else {
+        // v1.2.6: another model is a download of many GB, so what a chat forgets never decides the model. the one that
+        // v1.2.5 recommends is taken, with that very setup when it holds the whole chat, else with its best one now
+        make_list(whole, whole_changed, pc);
+        const setup & old = whole.setups[(size_t) recommend(whole.setups, fixed_model != nullptr, place_fixed)];
+        // all of the chat is only worth more at the same answer (WHOLE_CHAT_FIRST), so not when this model has a better one
+        answer best = answer::cannot_run;
+        for (const setup & s : r.setups) {
+            best = s.model == old.model ? std::min(best, s.ans) : best;
+        }
+        for (int i = 0; WHOLE_CHAT_FIRST && pick < 0 && i < (int) r.setups.size(); ++i) {
+            const setup & s = r.setups[i];
+            if (s.ans == best && keeps_whole_chat(s) && s.model == old.model && s.where == old.where && s.profile == old.profile &&
+                s.changed_where == old.changed_where) {
+                pick = i;
+            }
+        }
+        if (pick < 0) {
+            pick = recommend(r.setups, fixed_model != nullptr, place_fixed, old.model);
+        }
+    }
+    const auto first = r.setups.begin() + pick;
     std::rotate(r.setups.begin(), first, first + 1);
     r.recommended = 0;
+
+    // the second place comes in last: the list and the pick are those of one chat, so that it never moves the model
+    apply_measured(seconds, pc);
+    for (setup & s : r.setups) {
+        const auto two = std::find_if(seconds.setups.begin(), seconds.setups.end(), [&](const setup & o) {
+            return o.model == s.model && o.where == s.where && o.profile == s.profile && o.changed_where == s.changed_where;
+        });
+        if (two != seconds.setups.end()) {
+            s = *two;
+        }
+    }
+    return r;
+}
+
+// a is the worse start of two: by the answer, else the processor against a card, else only a warns that a chat may stop. where
+// a card holds all of the model (else that warning comes with "very slow") a small shortage does not count
+static bool worse_start(const setup & a, const setup & b) {
+    if (a.ans != b.ans) {
+        return a.ans > b.ans;
+    }
+    if ((a.where == place::cpu) != (b.where == place::cpu)) {
+        return a.where == place::cpu;
+    }
+    const bool nearly_fits = a.ans < answer::very_slow && a.chat_ram_missing <= SMALL_CHAT_SHORTAGE;
+    return a.chat_over_ram && !nearly_fits && !b.chat_over_ram;
+}
+
+plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
+    return make_plan(pc, fixed, V126_FORGET);
+}
+
+plan_result make_plan(const pc_facts & pc, const user_choice & fixed, bool may_forget) {
+    plan_result r = plan_once(pc, fixed, may_forget);
+    // an NVIDIA card gets `exact` when nobody typed a profile (recommended_profile). `exact` keeps the chat at 16 bit and
+    // never forgets, so a long chat can cost it the card, the RAM or the start itself, where `balanced` still has room.
+    // that shows only in the finished plan: when the one with `balanced` starts better, it is the plan. with the usual
+    // chat length `exact` always stays, and a profile that was typed is never changed
+    if (may_forget && fixed.profile.empty() && !fixed.context_auto && fixed.context > DEFAULT_CONTEXT && !r.setups.empty()) {
+        user_choice typed = fixed;
+        typed.profile     = "balanced";
+        const plan_result b = plan_once(pc, typed, may_forget);
+        if (!b.setups.empty() && worse_start(r.setups[0], b.setups[0])) {
+            return b;
+        }
+    }
     return r;
 }
 

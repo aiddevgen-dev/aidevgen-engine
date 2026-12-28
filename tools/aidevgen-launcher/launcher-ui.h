@@ -63,6 +63,11 @@ std::string chat_over_ram_text(bool card_computes = false);
 // a chat that is nearly full (used >= 85% of limit) and one that is full; limit = tokens of one chat
 std::string chat_nearly_full_text(int used, int limit);
 std::string chat_full_text(int limit);
+// v1.2.6: where finished chats are kept and how much of the drive they may take, two lines: a sentence and the full
+// path of the folder, as it is. "" when they are not kept
+std::string chat_store_text(const aidev_plan::setup & s);
+// v1.2.6: said at a start when not even one full chat has room there (setup::chat_store_small); "" = nothing to say
+std::string chat_store_small_text(const aidev_plan::setup & s);
 
 // what is said when a setup starts without the screen's line for it: "Starting <title>." and, under it, the
 // expected speed, what is downloaded first and a chat length that is not the usual one

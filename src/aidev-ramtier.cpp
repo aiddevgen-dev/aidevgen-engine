@@ -98,6 +98,13 @@
 namespace aidev_ramtier {
 namespace {
 
+// The working-set maximum (Windows). Every SetProcessWorkingSetSize call with a maximum below the process's real
+// working set throws all pages that are not locked out of memory (measured 26 December 2026: about 390,000 page
+// faults a token and 4 times slower; 4,000 to 9,000 with the maximum above). Windows does not enforce the maximum,
+// the call only uses it to trim: so it is kept at the total RAM or more and never lowered.
+// AIDEV_WS_KEEP_MAX=0: the three calls as they were before.
+constexpr bool WS_KEEP_MAX_DEFAULT = true;
+
 // ---------------------------------------------------------------------------------------------
 // env parsing (read once, cached, like the other AIDEV_* env flags)
 // ---------------------------------------------------------------------------------------------
@@ -236,7 +243,8 @@ size_t total_ram_bytes() {
 #elif defined(__linux__)
     struct sysinfo si;
     if (sysinfo(&si) == 0) {
-        return (size_t) si.totalram * (size_t) si.mem_unit;
+        // in a container sysinfo() shows the host's RAM
+        return limited_total_ram((size_t) si.totalram * (size_t) si.mem_unit, "/sys/fs/cgroup");
     }
     return 0;
 #else
@@ -468,6 +476,45 @@ bool do_set_working_set(size_t min_bytes, size_t max_bytes) {
 #endif
 }
 
+size_t do_total_ram() {
+    if (g_using_test_lock_ops.load(std::memory_order_relaxed) && g_test_lock_ops.total_ram) {
+        return g_test_lock_ops.total_ram();
+    }
+    return total_ram_bytes(); // 0 = unknown
+}
+
+std::atomic<int> g_ws_keep_max_override{-1}; // -1 = as AIDEV_WS_KEEP_MAX says (test seam)
+
+bool ws_keep_max() {
+    const int override_value = g_ws_keep_max_override.load(std::memory_order_relaxed);
+    if (override_value >= 0) {
+        return override_value != 0;
+    }
+    static const bool from_env = [] {
+        const char * v = getenv("AIDEV_WS_KEEP_MAX");
+        if (v != nullptr && strcmp(v, "0") == 0) {
+            return false;
+        }
+        if (v != nullptr && strcmp(v, "1") == 0) {
+            return true;
+        }
+        return WS_KEEP_MAX_DEFAULT;
+    }();
+    return from_env;
+}
+
+// lock_range_best_effort()'s growth by increment. With ws_keep_max() the maximum is at least the total RAM; the
+// two values as before when the total is unknown or not larger, and when Windows refuses the large maximum.
+bool grow_working_set(size_t min_ws, size_t max_ws, size_t increment) {
+    if (ws_keep_max()) {
+        const size_t total = do_total_ram();
+        if (total > max_ws + increment && do_set_working_set(min_ws + increment, total)) {
+            return true;
+        }
+    }
+    return do_set_working_set(min_ws + increment, max_ws + increment);
+}
+
 void log_pinning_limit_once() {
     static std::atomic<bool> logged{false}; // "once per process", not once per call/range
     if (!logged.exchange(true)) {
@@ -489,6 +536,8 @@ void log_pinning_limit_once() {
 //                            for that specific range when it is released, and only that much.
 // All four are guarded by g_ws_mu, a mutex private to this subsystem (never nested with
 // ram_tier's own mu_ -- these functions never call back into ram_tier).
+// Since v1.2.6 only the minimum goes back down (WS_KEEP_MAX_DEFAULT at the top of this file): the growth
+// that is tracked, capped and undone is that of the minimum, the maximum stays where it is.
 // ---------------------------------------------------------------------------------------------
 
 std::mutex            g_ws_mu;
@@ -560,7 +609,16 @@ void restore_ws_baseline() {
         base_max = g_ws_baseline_max;
     }
     if (captured) {
-        do_set_working_set(base_min, base_max); // best-effort; nothing more to do on failure
+        if (!ws_keep_max()) {
+            do_set_working_set(base_min, base_max); // best-effort; nothing more to do on failure
+        } else {
+            // the baseline maximum is far below the real working set: keep the current one, and make no
+            // call at all when it cannot be read
+            size_t min_ws = 0, max_ws = 0;
+            if (do_get_working_set(&min_ws, &max_ws)) {
+                do_set_working_set(base_min, max_ws);
+            }
+        }
     }
     clear_ws_growth_state();
 }
@@ -614,7 +672,10 @@ void release_range(const void * ptr, size_t len) {
     }
     const size_t increment = len + (1ull << 20); // same constant lock_range_best_effort() grew by
     const size_t new_min = min_ws >= baseline_min + increment ? min_ws - increment : baseline_min;
-    const size_t new_max = max_ws >= baseline_max + increment ? max_ws - increment : baseline_max;
+    size_t new_max = max_ws; // never lowered (ws_keep_max())
+    if (!ws_keep_max()) {
+        new_max = max_ws >= baseline_max + increment ? max_ws - increment : baseline_max;
+    }
     if (do_set_working_set(new_min, new_max)) {
         std::lock_guard<std::mutex> lk(g_ws_mu);
         g_ws_grown_bytes -= std::min(g_ws_grown_bytes, increment);
@@ -1394,6 +1455,19 @@ size_t auto_budget_bytes(size_t total_ram, size_t rss, size_t avail, size_t ws_c
     return budget > floor + MIN_EXPERT_BUDGET_BYTES ? budget - floor : MIN_EXPERT_BUDGET_BYTES;
 }
 
+size_t limited_total_ram(size_t host_total, const std::string & cgroup_dir) {
+    for (const char * name : { "/memory.max", "/memory/memory.limit_in_bytes" }) {
+        if (FILE * f = fopen((cgroup_dir + name).c_str(), "r")) {
+            unsigned long long limit  = 0;
+            const bool         number = fscanf(f, "%llu", &limit) == 1;
+            fclose(f);
+            // "max" is not a number; version 1 writes a huge one for no limit
+            return number && limit > 0 && limit < host_total ? (size_t) limit : host_total;
+        }
+    }
+    return host_total;
+}
+
 bool should_prefetch_whole_file(size_t model_bytes, size_t budget_bytes) {
     return budget_bytes == SIZE_MAX || model_bytes <= budget_bytes;
 }
@@ -1401,8 +1475,12 @@ bool should_prefetch_whole_file(size_t model_bytes, size_t budget_bytes) {
 void set_lock_ops_for_testing(const lock_ops & ops) {
     g_test_lock_ops      = ops;
     g_using_test_lock_ops.store(ops.lock != nullptr || ops.get_working_set != nullptr ||
-                                 ops.set_working_set != nullptr,
+                                 ops.set_working_set != nullptr || ops.total_ram != nullptr,
                                  std::memory_order_relaxed);
+}
+
+void set_ws_keep_max_for_testing(int keep) {
+    g_ws_keep_max_override.store(keep, std::memory_order_relaxed);
 }
 
 bool lock_range_best_effort(const void * ptr, size_t len) {
@@ -1454,7 +1532,7 @@ bool lock_range_best_effort(const void * ptr, size_t len) {
                 return false;
             }
         }
-        if (!do_set_working_set(min_ws + increment, max_ws + increment)) {
+        if (!grow_working_set(min_ws, max_ws, increment)) {
             log_pinning_limit_once();
             return false;
         }

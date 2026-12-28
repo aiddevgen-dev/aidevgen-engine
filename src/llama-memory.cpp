@@ -119,17 +119,33 @@ llama_memory_bufs::~llama_memory_bufs() {
     }
 }
 
-bool llama_memory_lazy_clear(ggml_backend_buffer_t buf) {
+bool llama_memory_lazy_clear(ggml_backend_buffer_t buf, size_t * n_bytes) {
     void * base = ggml_backend_buffer_get_base(buf);
     const size_t size = base != nullptr ? lazy_find(base) : 0;
     if (size == 0) {
         return false;
     }
+    const size_t n = n_bytes != nullptr ? lazy_in_use(base, size) : 0;
     if (!lazy_zero(base, size)) {
         // should not happen: clear it the usual way
         return false;
     }
+    if (n_bytes != nullptr) {
+        *n_bytes = n;
+    }
     return true;
+}
+
+size_t llama_memory_lazy_give_back(ggml_backend_buffer_t buf, void * p, size_t size) {
+    void * base = ggml_backend_buffer_get_base(buf);
+    const size_t size_all = base != nullptr ? lazy_find(base) : 0;
+    if (size_all == 0) {
+        return 0;
+    }
+    const size_t offs = (char *) p - (char *) base;
+    GGML_ASSERT(offs <= size_all && size <= size_all - offs);
+
+    return lazy_zero_inside(p, size);
 }
 
 void llama_memory_out_of_memory() {

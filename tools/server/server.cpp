@@ -5,6 +5,7 @@
 #include "server-service.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
+#include "server-chat-store.h"
 #include "server-tools.h"
 
 #include "arg.h"
@@ -788,6 +789,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),
         server_stream_make_delete_handler());
+    // v1.2.6: the chats that are stored on the drive, see server-chat-store.h
+    ctx_http.get("/v1/stored-chats", ex_wrapper(server_chat_store_make_get_handler()));
+    ctx_http.del("/v1/stored-chats", ex_wrapper(server_chat_store_make_delete_handler()));
     if (!managed) {
         ctx_http.get("/models/sse", ex_wrapper(sse.make_handler([&sse_stopping]() {
             return sse_stopping.load(std::memory_order_relaxed);

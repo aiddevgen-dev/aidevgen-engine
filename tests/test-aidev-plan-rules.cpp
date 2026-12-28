@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 
 using namespace aidev_plan;
@@ -203,6 +204,19 @@ static void test_threads() {
     CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(16, 4, 8)).threads == 4);
     CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(16, 0, 16)).threads == 8); // cores unknown
     CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(16, 0, 0)).threads == 4);
+    // never more than the PC has processors: a thread that waits for another one keeps its processor busy
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 2, 2)).threads == 2);
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 1, 2)).threads == 2);
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 1, 1)).threads == 1);
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 0, 2)).threads == 2); // cores unknown
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 3, 3)).threads == 3);
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 4, 4)).threads == 4);
+    CHECK(ruled(cpu_setup("kiwi", "balanced"), no_card(8, 2, 2), 4).threads == 4); // a number typed by hand still wins
+    pc_facts two = test_pc();
+    two.cores   = 2;
+    two.logical = 2;
+    CHECK(ruled(card_setup("cherry", "exact", 5000), two).threads == 1 && ruled(card_setup("cherry", "exact", 5000), two).threads_batch == 2);
+    CHECK(ruled(card_setup("durian", "balanced", 0), two).threads == 2); // the processor computes the experts
 
     // an NVIDIA card that does the work: more reply threads only wait
     s = ruled(card_setup("cherry", "exact", 7056), pc);
@@ -1161,7 +1175,745 @@ static void test_chat_length() {
     }
 }
 
+//
+// v1.2.6: chats that go on past their memory, and --chats auto. these ask for the plan with forgetting by hand, so they
+// hold whatever V126_FORGET says
+//
+
+// every field of a setup but `places`
+static bool same_all(const setup & a, const setup & b) {
+    return a.model == b.model && a.where == b.where && a.profile == b.profile && a.chats == b.chats && a.context == b.context &&
+           a.changed_where == b.changed_where && a.backend == b.backend && a.devices == b.devices &&
+           a.every_word_on_card == b.every_word_on_card && a.guess_experts_on_card == b.guess_experts_on_card &&
+           a.card_cache_mib == b.card_cache_mib && a.cpu_share == b.cpu_share && a.experts_on_card == b.experts_on_card &&
+           a.model_mapped == b.model_mapped && a.ram_tier == b.ram_tier && a.lazy_lookup == b.lazy_lookup &&
+           a.prompt_cache_mib == b.prompt_cache_mib && a.from_card == b.from_card && a.from_ram == b.from_ram && a.from_ssd == b.from_ssd &&
+           a.experts_in_memory == b.experts_in_memory && a.ram_for_full_speed == b.ram_for_full_speed &&
+           a.card_for_full_speed == b.card_for_full_speed && a.guesses == b.guesses && a.spec_type == b.spec_type &&
+           a.use_helper == b.use_helper && a.threads == b.threads && a.threads_batch == b.threads_batch &&
+           a.cpu_mask_batch == b.cpu_mask_batch && a.poll0 == b.poll0 && a.chat_bits == b.chat_bits &&
+           a.chat_bits_typed == b.chat_bits_typed && a.read_batch == b.read_batch && a.guess_cap == b.guess_cap &&
+           a.grow_chat_memory == b.grow_chat_memory && a.saved_states == b.saved_states && a.low_page_file == b.low_page_file &&
+           a.fits_at_4_bit == b.fits_at_4_bit && a.longest_chat == b.longest_chat && a.gave_up == b.gave_up &&
+           a.draft_p_min == b.draft_p_min && a.est_tok_s_full_chat == b.est_tok_s_full_chat && a.est_read_tok_s == b.est_read_tok_s &&
+           a.speed_source == b.speed_source && a.est_tok_s_plan == b.est_tok_s_plan && a.chat_memory == b.chat_memory &&
+           a.chat_length == b.chat_length && a.chat_store_dir == b.chat_store_dir && a.chat_store_limit_mb == b.chat_store_limit_mb &&
+           a.chat_store_small == b.chat_store_small && a.give_back == b.give_back && a.ans == b.ans && a.est_tok_s == b.est_tok_s &&
+           a.chat_over_ram == b.chat_over_ram && a.tested_kind == b.tested_kind && a.in_memory == b.in_memory && a.reason == b.reason &&
+           a.next == b.next && a.to_download == b.to_download;
+}
+
+static bool same_plan(const plan_result & a, const plan_result & b, bool places_too = true) {
+    bool same = a.setups.size() == b.setups.size() && a.recommended == b.recommended;
+    for (size_t i = 0; same && i < a.setups.size(); ++i) {
+        same = same_all(a.setups[i], b.setups[i]) && (!places_too || a.setups[i].places == b.setups[i].places);
+    }
+    return same;
+}
+
+static user_choice want(const char * model, place where, const char * profile, int context) {
+    user_choice c;
+    c.model   = model;
+    c.where   = where;
+    c.profile = profile;
+    c.context = context;
+    return c;
+}
+
+static setup only(const pc_facts & pc, const user_choice & c, bool may_forget = true) {
+    const plan_result r = make_plan(pc, c, may_forget);
+    CHECK(r.setups.size() == 1);
+    return r.setups.empty() ? setup() : r.setups[0];
+}
+
+// a PC whose card has this much free
+static pc_facts with_card(int ram_gb, int free_mib, const char * backend = "CUDA") {
+    pc_facts pc = test_pc();
+    pc.ram_total         = ram_gb * GiB - 100 * MiB;
+    pc.cards[0].mem_free = free_mib * MiB;
+    if (std::string(backend) != "CUDA") {
+        pc.cards[0].backend       = backend;
+        pc.cards[0].dev_name      = std::string(backend) + "0";
+        pc.cards[0].vendor        = "amd";
+        pc.cards[0].nvidia_series = 0;
+    }
+    return pc;
+}
+
+static void test_forgetting() {
+    const pc_facts big = with_card(64, 11366);
+
+    // N fits: the setup of v1.2.5, field for field
+    for (int n : { 2048, 8192, 10000, 32768 }) {
+        const user_choice c = want("kiwi", place::gpu, "balanced", n);
+        const setup s = only(big, c);
+        CHECK(s.where == place::gpu && s.context == n && s.chat_memory == 0 && s.chat_length == 0 && s.places == 0);
+        CHECK(same_all(s, only(big, c, false)));
+    }
+
+    // N does not fit: v1.2.5 moved a part of the model to RAM. now the place stays, and M is what fits there
+    const user_choice k64 = want("kiwi", place::gpu, "balanced", 65536);
+    const setup was = only(big, k64, false);
+    const setup s   = only(big, k64);
+    CHECK(was.where == place::hybrid && was.changed_where && was.chat_length == 0);
+    CHECK(s.where == place::gpu && !s.changed_where && s.experts_on_card && s.context == 65536);
+    CHECK(s.chat_memory == 32768 && s.chat_length == 65536 && s.longest_chat == 32768 && s.places == 0);
+    // every size and every speed is that of a chat of M tokens
+    const setup m = only(big, want("kiwi", place::gpu, "balanced", 32768));
+    CHECK(s.card_for_full_speed == m.card_for_full_speed && s.ram_for_full_speed == m.ram_for_full_speed);
+    CHECK(s.saved_states == m.saved_states && s.prompt_cache_mib == m.prompt_cache_mib && s.guesses == m.guesses);
+    CHECK(s.est_tok_s == m.est_tok_s && s.est_tok_s_full_chat == m.est_tok_s_full_chat && s.est_read_tok_s == m.est_read_tok_s);
+    CHECK(s.est_tok_s_full_chat < s.est_tok_s);
+
+    // card + RAM, and the processor alone
+    const setup h = only(with_card(64, 7270), want("durian", place::hybrid, "balanced", MAX_CONTEXT));
+    CHECK(h.where == place::hybrid && h.card_cache_mib > 0 && h.chat_length == MAX_CONTEXT && h.chat_memory >= 65536 && h.chat_memory < MAX_CONTEXT);
+    const setup p = only(no_card(16, 4, 8), want("kiwi", place::cpu, "balanced", MAX_CONTEXT));
+    CHECK(p.where == place::cpu && p.ans == answer::full_speed && p.chat_length == MAX_CONTEXT && p.chat_memory >= 65536 && !p.chat_over_ram);
+    CHECK(only(no_card(16, 4, 8), want("kiwi", place::cpu, "balanced", MAX_CONTEXT), false).ans == answer::very_slow);
+    // several chats: M is for each of them
+    user_choice c = want("kiwi", place::cpu, "balanced", MAX_CONTEXT);
+    c.chats = 4;
+    const setup four = only(no_card(16, 4, 8), c);
+    CHECK(four.chats == 4 && four.chat_length == MAX_CONTEXT && four.chat_memory < p.chat_memory && four.chat_memory >= 16384);
+
+    // `exact` never forgets, typed or picked. every other profile does, `exact_fast` too
+    for (const char * profile : { "exact", "" }) {
+        const user_choice e = want("kiwi", place::gpu, profile, 65536);
+        CHECK(only(big, e).profile == "exact" && only(big, e).chat_length == 0 && same_all(only(big, e), only(big, e, false)));
+    }
+    const user_choice e1 = want("kiwi", place::cpu, "exact", MAX_CONTEXT);
+    CHECK(same_all(only(no_card(16, 4, 8), e1), only(no_card(16, 4, 8), e1, false)));
+    for (const auto & pr : profiles()) {
+        const setup o = only(big, want("kiwi", place::gpu, pr.name.c_str(), 65536));
+        CHECK(o.chat_length == (pr.name == "exact" ? 0 : 65536) && o.chat_memory == (pr.name == "exact" ? 0 : 32768));
+    }
+
+    // too little to forget with: 8k is all that fits on the card, so the setup is the one of v1.2.5. with 16k it forgets
+    const int all_8k = (int) (full_speed_need(big, M("kiwi"), P("balanced"), place::gpu, 1, true).card / MiB) - 922 + 1024;
+    const pc_facts little = with_card(64, all_8k + 50);
+    CHECK(only(little, want("kiwi", place::gpu, "balanced", 8192)).where == place::gpu);
+    CHECK(only(little, want("kiwi", place::gpu, "balanced", 8192)).longest_chat == 8192);
+    for (int n : { 16384, 65536, MAX_CONTEXT }) {
+        const user_choice l = want("kiwi", place::gpu, "balanced", n);
+        CHECK(only(little, l).chat_length == 0 && only(little, l).where != place::gpu && same_all(only(little, l), only(little, l, false)));
+    }
+    CHECK(only(with_card(64, all_8k + 150), k64).chat_memory == 16384 && only(with_card(64, all_8k + 150), k64).chat_length == 65536);
+
+    // a card without room for a cache of experts is no faster than the processor, so nothing is forgotten to stay on it
+    const user_choice far = want("kiwi", place::hybrid, "balanced", MAX_CONTEXT);
+    const user_choice near8 = want("kiwi", place::hybrid, "balanced", 8192);
+    CHECK(only(with_card(64, 3000), near8).where == place::hybrid && only(with_card(64, 3000), near8).card_cache_mib == 0);
+    CHECK(only(with_card(64, 3000), far).where == place::cpu && same_all(only(with_card(64, 3000), far), only(with_card(64, 3000), far, false)));
+
+    // --context auto gives a length that fits, so nothing is forgotten
+    user_choice longest = want("kiwi", place::gpu, "balanced", 65536);
+    longest.context_auto = true;
+    CHECK(only(big, longest).context == 32768 && same_all(only(big, longest), only(big, longest, false)));
+}
+
+// nothing is forgotten while the chat fits: a setup that only lost its cache on the card to the chat stays as v1.2.5 makes
+// it, with a place typed and without
+static void test_whole_chat_stays() {
+    // 24 GB of RAM and a hard disk: only Ternberry on card + RAM holds a chat of 256k at full speed, without a cache
+    pc_facts pc = with_card(24, 7270);
+    pc.windows            = false;
+    pc.model_drive        = drive_kind::hdd;
+    pc.cards[0].mem_total = 8 * GiB;
+    for (const char * profile : { "", "balanced" }) {
+        user_choice c = want("", place::any, profile, 262144);
+        c.chat_bits = 8;
+        const plan_result was = make_plan(pc, c, false);
+        const plan_result now = make_plan(pc, c, true);
+        CHECK(was.setups[0].where == place::hybrid && was.setups[0].card_cache_mib == 0 && was.setups[0].ans == answer::full_speed);
+        CHECK(same_all(now.setups[0], was.setups[0]));
+        for (place w : { place::hybrid, place::gpu }) { // Ternberry runs on card + RAM either way
+            c.model = was.setups[0].model;
+            c.where = w;
+            CHECK(only(pc, c).where == place::hybrid && only(pc, c).card_cache_mib == 0 && only(pc, c).chat_length == 0);
+            CHECK(same_all(only(pc, c), only(pc, c, false)));
+            c.model.clear();
+            CHECK(same_all(make_plan(pc, c, true).setups[0], make_plan(pc, c, false).setups[0]));
+        }
+    }
+    // the same with an SSD and enough RAM: the 6 GB that are free hold the chat but no cache. one step longer and v1.2.5 left the card
+    const pc_facts six = with_card(64, 4400);
+    int lost_cache = 0, left_card = 0;
+    for (int n : { 65536, 100000, 131072, 200000, 262144, 524288, MAX_CONTEXT }) {
+        const user_choice c = want("durian", place::hybrid, "balanced", n);
+        const setup was = only(six, c, false);
+        const setup now = only(six, c);
+        if (was.where == place::hybrid) {
+            lost_cache += was.card_cache_mib == 0;
+            CHECK(now.chat_length == 0 && same_all(now, was));
+        } else {
+            ++left_card;
+            CHECK(now.where == place::hybrid && now.card_cache_mib > 0 && now.chat_length == n);
+        }
+    }
+    CHECK(lost_cache > 0 && left_card > 0);
+}
+
+// what a chat forgets never decides the model: another one is a download of many GB. with no model typed the pick is the
+// model of v1.2.5, and only its own setup may change
+static void test_forgetting_keeps_the_model() {
+    int stays = 0, moved_back = 0, tempted = 0;
+    for (int ram_gb : { 16, 32, 64 }) {
+        for (int free_mib : { 3700, 5200, 7270, 11366 }) {
+            for (const char * backend : { "CUDA", "Vulkan" }) {
+                for (place w : { place::any, place::hybrid, place::gpu }) {
+                    for (int n : { 65536, 262144, MAX_CONTEXT }) {
+                        const pc_facts    pc  = with_card(ram_gb, free_mib, backend);
+                        const user_choice c   = want("", w, "balanced", n);
+                        const plan_result was = make_plan(pc, c, false);
+                        const plan_result now = make_plan(pc, c, true);
+                        const setup & a = was.setups[0];
+                        const setup & b = now.setups[0];
+                        CHECK_EQ_STR(b.model, a.model);
+                        CHECK(b.ans <= a.ans && b.profile == a.profile);
+                        if (b.chat_length == 0) {
+                            CHECK(same_all(a, b));
+                            ++stays;
+                            continue;
+                        }
+                        // it forgets, so v1.2.5 had left the place, or did not have the memory for so long a chat
+                        CHECK(b.where != a.where || b.ans < a.ans || a.chat_over_ram);
+                        moved_back += w != place::any && a.changed_where && !b.changed_where;
+                        // another model holds the whole chat at the same answer: it was the pick before this rule
+                        tempted += std::any_of(now.setups.begin(), now.setups.end(), [&](const setup & o) {
+                            return o.chat_length == 0 && o.ans == b.ans && o.model != b.model && find_model(o.model)->auto_pick;
+                        });
+                    }
+                }
+            }
+        }
+    }
+    printf("the model stays: %d picks as before, %d back at the typed place, %d where another model holds the whole chat\n", stays, moved_back, tempted);
+    CHECK(stays > 0 && moved_back > 0 && tempted > 0);
+}
+
+// many PCs and choices: what a setup that forgets has to be, that nothing else changed, and the switch
+static void test_forgetting_everywhere() {
+    std::vector<pc_facts> pcs = { no_card(8, 4, 8), no_card(16, 4, 8), no_card(64, 12, 24), with_card(16, 5200), with_card(64, 5200),
+                                  with_card(16, 11366), with_card(64, 11366), with_card(32, 11366, "Vulkan") };
+    pc_facts no_room = with_card(64, 11366);
+    no_room.downloads_known = true;
+    no_room.drive_free      = 1 * GiB;
+    pcs.push_back(no_room);
+    int forgets = 0, as_before = 0;
+    bool default_on = true, default_off = true;
+    for (const pc_facts & pc : pcs) {
+        for (const char * profile : { "", "exact", "exact_fast", "balanced" }) {
+            for (int n : { 0, 16384, 65536, 100000, 262144, MAX_CONTEXT }) {
+                for (int bits : { 0, 16 }) {
+                    // one model at one place at a time
+                    for (const char * id : { "kiwi", "mango" }) {
+                        for (place w : { place::cpu, place::hybrid, place::gpu }) {
+                            user_choice c = want(id, w, profile, n);
+                            c.chat_bits = bits;
+                            const setup s   = only(pc, c);
+                            const setup was = only(pc, c, false);
+                            CHECK(was.chat_length == 0 && was.chat_memory == 0 && s.places == 0 && was.places == 0);
+                            if (s.chat_length == 0) {
+                                CHECK(same_all(s, was));
+                                ++as_before;
+                                continue;
+                            }
+                            ++forgets;
+                            CHECK(s.profile != "exact" && s.ans != answer::cannot_run);
+                            CHECK(s.profile == was.profile || (*profile == '\0' && was.profile == "exact" && s.profile == "balanced"));
+                            CHECK(s.chat_length == n && s.context == n && s.chat_memory < n && s.chat_memory >= 16384 && s.chat_memory == s.longest_chat);
+                            // where it runs with the usual chat length, and as good an answer
+                            user_choice u = c;
+                            u.context = 0;
+                            u.profile = s.profile;
+                            const setup usual = only(pc, u);
+                            CHECK(s.where == usual.where && s.backend == usual.backend && s.ans <= usual.ans && s.ans <= was.ans);
+                            CHECK((s.card_cache_mib > 0) == (usual.card_cache_mib > 0) && s.experts_on_card == usual.experts_on_card);
+                            CHECK(s.where == place::cpu || s.card_cache_mib > 0 || s.experts_on_card);
+                            CHECK(!s.chat_over_ram && s.grow_chat_memory);
+                            CHECK(s.est_tok_s_full_chat == est_full(s, pc) && s.est_tok_s_full_chat <= s.est_tok_s);
+                            CHECK(has(s.reason, "A chat length of ") && has(s.reason, " is forgotten."));
+                        }
+                    }
+                }
+                // nothing but the profile and the length typed: the list
+                const user_choice c = want("", place::any, profile, n);
+                const plan_result now = make_plan(pc, c, true);
+                const plan_result was = make_plan(pc, c, false);
+                // a setup of another model has a better answer because it forgets: the pick stays all the same, a chat never
+                // decides the model. everywhere else no better answer is passed over (check_plan), whatever is forgotten for it
+                bool passed_over = false;
+                for (const auto & o : now.setups) {
+                    if (o.ans < now.setups[0].ans && find_model(o.model)->auto_pick) {
+                        passed_over = true;
+                        CHECK(o.chat_length > 0 && o.model != now.setups[0].model);
+                    }
+                }
+                if (!passed_over) {
+                    check_plan(pc, c);
+                }
+                default_on  = default_on && same_plan(make_plan(pc, c), now);
+                default_off = default_off && same_plan(make_plan(pc, c), was);
+                CHECK(now.setups[0].ans <= was.setups[0].ans);
+                if (was.setups[0].ans == answer::full_speed) { // the pick holds the whole chat already: it stays
+                    CHECK(same_all(now.setups[0], was.setups[0]));
+                }
+                CHECK(now.setups[0].model == was.setups[0].model);
+                for (const auto & o : was.setups) {
+                    CHECK(o.chat_length == 0 && o.chat_memory == 0);
+                }
+            }
+        }
+    }
+    CHECK(forgets > 50 && as_before > 50);
+    CHECK(default_on || default_off); // V126_FORGET is one or the other for every plan
+    printf("forgetting: %d setups forget, %d are as before, switched %s\n", forgets, as_before, default_on ? "on" : "off");
+}
+
+// the smallest cases that a sweep over made-up PCs found (2026-12-27). as there: 8 cores, an SSD that was not measured, and a
+// screen that holds a part of the card
+static pc_facts made_up(int ram_gb, int card_gb) {
+    pc_facts pc = test_pc();
+    pc.ram_total          = ram_gb * GiB - 100 * MiB;
+    pc.ram_free           = 0;
+    pc.cores              = 8;
+    pc.logical            = 16;
+    pc.drive_read_mib_s   = 0;
+    pc.cards[0].mem_total = card_gb * GiB;
+    pc.cards[0].mem_free  = card_gb * GiB - 922 * MiB;
+    return pc;
+}
+
+static bool card_computes_here(const setup & s) {
+    return s.experts_on_card || s.card_cache_mib > 0;
+}
+
+// a card that holds all of the model is not "very slow" because the saved states of a long chat do not fit the RAM
+static void test_large_card_little_ram() {
+    const plan_result r = make_plan(made_up(8, 16), want("", place::any, "exact", 131072));
+    const setup & s = r.setups[0];
+    CHECK(s.model == "kiwi" && s.where == place::gpu && s.ans == answer::full_speed && s.chat_over_ram && s.chat_length == 0);
+    CHECK(near(s.est_tok_s, 104, 0.01));
+    for (const auto & o : r.setups) {
+        CHECK(o.ans >= s.ans);
+    }
+    // more RAM: no warning either
+    const setup more = make_plan(made_up(12, 16), want("", place::any, "exact", 131072)).setups[0];
+    CHECK(more.model == "kiwi" && more.where == place::gpu && more.ans == answer::full_speed && !more.chat_over_ram);
+}
+
+// all of the chat goes before a part of it at the same answer only: a setup of the model with a better answer is the pick
+static void test_better_answer_first() {
+    // 24 GB of RAM, 6 GB card, Cherry, 128k: the processor holds the chat and reads experts from the drive, the card
+    // runs at full speed with the newest 64k
+    for (const char * profile : { "", "balanced" }) {
+        const plan_result r = make_plan(made_up(24, 6), want("cherry", place::any, profile, 131072));
+        const setup & s = r.setups[0];
+        CHECK(s.where == place::hybrid && s.ans == answer::full_speed && s.chat_memory == 65536 && s.chat_length == 131072);
+        CHECK(near(s.est_tok_s, 49.7, 0.01));
+        CHECK(std::any_of(r.setups.begin(), r.setups.end(), [](const setup & o) {
+            return o.where == place::cpu && o.ans == answer::slower && o.chat_length == 0; // it is still in the list
+        }));
+    }
+    // two 12 GB cards, 1m: the processor was the pick, both cards hold Cherry with 64k
+    pc_facts two = made_up(24, 12);
+    two.cards.push_back(two.cards[0]);
+    two.cards[1].dev_name = "CUDA1";
+    const setup t = make_plan(two, want("cherry", place::any, "", MAX_CONTEXT)).setups[0];
+    CHECK(t.where == place::gpu && t.devices.size() == 2 && t.ans == answer::full_speed && t.chat_memory == 65536);
+    // the same answer: the whole chat stays the pick, also where a setup that forgets is faster. 32 GB hold Cherry and the chat
+    const plan_result w = make_plan(made_up(32, 6), want("cherry", place::any, "balanced", 131072));
+    CHECK(w.setups[0].ans == answer::full_speed && w.setups[0].chat_length == 0);
+
+    // on many PCs: no setup of the picked model that may be picked has a better answer than the pick
+    int forgets = 0;
+    for (int ram_gb : { 8, 12, 16, 24, 32, 64 }) {
+        for (int card_gb : { 4, 6, 8, 12, 16, 24, 32 }) {
+            for (const char * model : { "", "mango", "cherry", "kiwi", "ternberry" }) {
+                for (const char * profile : { "", "exact", "balanced" }) {
+                    for (int n : { 8192, 32768, 131072, MAX_CONTEXT }) {
+                        const plan_result r = make_plan(made_up(ram_gb, card_gb), want(model, place::any, profile, n));
+                        for (const auto & o : r.setups) {
+                            CHECK(o.model != r.setups[0].model || o.ans >= r.setups[0].ans);
+                        }
+                        forgets += r.setups[0].chat_length > 0;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(forgets > 50);
+}
+
+// nobody typed a profile: `exact` stays only when the plan with it is not worse than the one with `balanced`
+static void test_exact_gives_way() {
+    // 8 GB of RAM, 8 GB card, 128k: with exact the chat and the experts have no room, "very slow"
+    const plan_result a = make_plan(made_up(8, 8), want("", place::any, "", 131072));
+    CHECK(a.setups[0].model == "kiwi" && a.setups[0].where == place::hybrid && a.setups[0].profile == "balanced");
+    CHECK(a.setups[0].ans == answer::slower && a.setups[0].chat_memory == 65536 && !a.setups[0].chat_over_ram);
+    CHECK(near(a.setups[0].est_tok_s, 13.8, 0.01));
+    // 16 GB, 32 GB card, 1m: "very slow" and "may stop" with exact
+    const plan_result b = make_plan(made_up(16, 32), want("", place::any, "", MAX_CONTEXT));
+    CHECK(b.setups[0].model == "kiwi" && b.setups[0].where == place::gpu && b.setups[0].profile == "balanced");
+    CHECK(b.setups[0].ans == answer::full_speed && b.setups[0].chat_memory == 524288 && !b.setups[0].chat_over_ram);
+    // 24 GB, 32 GB card, 1m: exact left the card to the processor
+    const plan_result c = make_plan(made_up(24, 32), want("", place::any, "", MAX_CONTEXT));
+    CHECK(c.setups[0].model == "kiwi" && c.setups[0].where == place::gpu && c.setups[0].profile == "balanced");
+    CHECK(c.setups[0].ans == answer::full_speed && c.setups[0].chat_length == 0 && !c.setups[0].chat_over_ram); // all of the chat
+    // 8 GB, 16 GB card, 128k: 40 of the 2036 MiB for the saved states of a full chat are missing. that is no reason to forget
+    // half of the chat: exact stays, with its warning
+    const plan_result d = make_plan(made_up(8, 16), want("", place::any, "", 131072));
+    CHECK(d.setups[0].model == "kiwi" && d.setups[0].where == place::gpu && d.setups[0].profile == "exact");
+    CHECK(d.setups[0].ans == answer::full_speed && d.setups[0].chat_length == 0 && d.setups[0].chat_over_ram);
+    CHECK(same_all(d.setups[0], make_plan(made_up(8, 16), want("", place::any, "exact", 131072)).setups[0]));
+    // up to 10% (203 of 2036 MiB; 4096 are the share of Windows, 2000 the engine's work space), and one MiB more
+    pc_facts edge  = made_up(8, 16);
+    edge.ram_total = (4096 + 2000 + 2036 - 203) * MiB;
+    const setup in = make_plan(edge, want("", place::any, "", 131072)).setups[0];
+    CHECK(in.profile == "exact" && in.where == place::gpu && in.ans == answer::full_speed && in.chat_length == 0 && in.chat_over_ram);
+    edge.ram_total -= MiB;
+    const plan_result above = make_plan(edge, want("", place::any, "", 131072));
+    CHECK(above.setups[0].profile == "balanced" && above.setups[0].where == place::gpu && above.setups[0].ans == answer::full_speed);
+    CHECK(above.setups[0].chat_memory == 65536 && !above.setups[0].chat_over_ram);
+    CHECK(same_plan(above, make_plan(edge, want("", place::any, "balanced", 131072))));
+    // 8 GB, 48 GB card, 1m: GBs are missing
+    const setup far = make_plan(made_up(8, 48), want("", place::any, "", MAX_CONTEXT)).setups[0];
+    CHECK(far.profile == "balanced" && far.where == place::gpu && far.ans == answer::full_speed && far.chat_length > 0 && !far.chat_over_ram);
+    // then it is the plan of --profile balanced, in every row
+    CHECK(same_plan(a, make_plan(made_up(8, 8), want("", place::any, "balanced", 131072))));
+    CHECK(same_plan(c, make_plan(made_up(24, 32), want("", place::any, "balanced", MAX_CONTEXT))));
+
+    // exact with a warning that is no reason to leave it
+    const auto nearly_fits = [](const setup & s) {
+        return s.profile == "exact" && s.chat_over_ram && s.ans < answer::very_slow && s.chat_ram_missing <= 0.10;
+    };
+    int exact_stays = 0, gives_way = 0, nearly = 0;
+    for (int ram_gb : { 8, 12, 16, 24, 32, 64 }) {
+        for (int card_gb : { 4, 6, 8, 12, 16, 24, 32, 48 }) {
+            for (const char * model : { "", "mango", "kiwi" }) {
+                for (place w : { place::any, place::gpu, place::hybrid, place::cpu }) {
+                    for (int n : { 0, 4096, 8192, 32768, 131072, MAX_CONTEXT }) {
+                        const pc_facts pc = made_up(ram_gb, card_gb);
+                        const setup s = make_plan(pc, want(model, w, "", n)).setups[0];
+                        const setup e = make_plan(pc, want(model, w, "exact", n)).setups[0];
+                        const setup o = make_plan(pc, want(model, w, "balanced", n)).setups[0];
+                        // a typed profile is never changed
+                        CHECK(e.profile == "exact" && o.profile == "balanced");
+                        // never worse than what typing balanced gives: the answer, then the card, then the warning
+                        if (n > DEFAULT_CONTEXT) {
+                            CHECK(s.ans <= o.ans);
+                            CHECK(s.ans < o.ans || s.where != place::cpu || o.where == place::cpu);
+                            CHECK(s.ans < o.ans || (s.where != place::cpu && o.where == place::cpu) || !s.chat_over_ram || o.chat_over_ram ||
+                                  nearly_fits(s));
+                        }
+                        // where exact is as good it stays, with the usual chat length always (one place typed: with none, the
+                        // processor with balanced can be the pick beside a card with exact)
+                        if (w != place::any && card_computes_here(e) && (n <= DEFAULT_CONTEXT || (e.ans <= o.ans && (!e.chat_over_ram || nearly_fits(e))))) {
+                            CHECK_EQ_STR(s.profile, "exact");
+                            ++exact_stays;
+                        }
+                        gives_way += s.profile == "balanced" && s.where != place::cpu && n > DEFAULT_CONTEXT;
+                        nearly += nearly_fits(s);
+                    }
+                }
+            }
+        }
+    }
+    printf("exact stays in %d plans and gives way in %d\n", exact_stays, gives_way);
+    CHECK(exact_stays > 100 && gives_way > 100 && nearly > 10);
+}
+
+// a setup that may stop as the chat grows does not hold the whole chat: one that forgets, and says so at the start, goes first at
+// the same answer. PCs of the random sweep, with an NVIDIA card beside a larger one of another maker
+static void test_may_stop_is_not_whole() {
+    pc_facts pc = with_card(16, 6451);
+    pc.ram_total          = 14161 * MiB;
+    pc.cards[0].mem_total = 15360 * MiB;
+    pc.cards.push_back(with_card(16, 64350, "Vulkan").cards[0]);
+    pc.cards[1].mem_total = 79445 * MiB;
+    user_choice u = want("kiwi", place::any, "balanced", 524288);
+    u.chats     = 5;
+    u.chat_bits = 4; // what a card of another maker gets by itself; the tests start with that default off
+    const plan_result r = make_plan(pc, u);
+    CHECK(r.setups[0].where == place::gpu && r.setups[0].backend == "Vulkan" && r.setups[0].ans == answer::full_speed);
+    CHECK(r.setups[0].chat_memory == 65536 && !r.setups[0].chat_over_ram && near(r.setups[0].est_tok_s, 40.4, 0.01));
+    CHECK(std::any_of(r.setups.begin(), r.setups.end(), [](const setup & o) { // the one that was the pick is still in the list
+        return o.where == place::hybrid && o.ans == answer::full_speed && o.chat_over_ram && o.chat_length == 0;
+    }));
+
+    pc.ram_total          = 15984 * MiB;
+    pc.cards[0].mem_total = 12288 * MiB;
+    pc.cards[0].mem_free  = 6266 * MiB;
+    pc.cards[1].mem_total = pc.cards[1].mem_free = 53649 * MiB;
+    u           = want("ternberry", place::any, "balanced", 200000);
+    u.chats     = 6;
+    u.chat_bits = 4;
+    const setup t = make_plan(pc, u).setups[0];
+    CHECK(t.where == place::gpu && t.ans == answer::full_speed && t.chat_memory == 65536 && !t.chat_over_ram);
+}
+
+static void test_chats_auto() {
+    const auto with_auto = [](user_choice c) {
+        c.chats_auto = true;
+        return c;
+    };
+    const auto with_chats = [](user_choice c, int chats) {
+        c.chats = chats;
+        return c;
+    };
+
+    // SPEC A1: Kiwi on the processor of the test PC, 8k: two places
+    const pc_facts big = with_card(64, 11366);
+    const user_choice a1 = want("kiwi", place::cpu, "", 8192);
+    const setup s = only(big, with_auto(a1));
+    CHECK(s.places == 2 && s.chats == 2 && s.context == 8192 && tokens_kept(s) == 8192 && s.guesses == 3);
+    CHECK(same_all(s, only(big, with_chats(a1, 2)))); // what --chats 2 gives
+    CHECK(only(big, with_auto(with_chats(a1, 5))).chats == 2); // `chats` is not looked at
+
+    // SPEC A2: Mango on a card held to 4 or 6 GB, 64k: a second chat does not keep the setup, so the plan is the one without --chats
+    for (int free_mib : { 4096, 5200, 6144 }) {
+        for (const char * profile : { "", "balanced" }) {
+            for (place w : { place::gpu, place::hybrid }) {
+                const user_choice a2 = want("mango", w, profile, 65536);
+                const setup one = only(with_card(64, free_mib), with_auto(a2));
+                if (only(with_card(64, free_mib), a2).where != place::cpu) {
+                    CHECK(one.places == 1 && one.chats == 1);
+                    CHECK(same_all(one, only(with_card(64, free_mib), a2)));
+                }
+            }
+        }
+    }
+
+    // SPEC A4: no --chats: the field stays 0. and for every PC: with auto each setup is the one of one chat or of two,
+    // two only when nothing else moved, and the pick is the same
+    for (const pc_facts & pc : { no_card(8, 4, 8), no_card(16, 4, 8), no_card(64, 12, 24), with_card(16, 5200), big, with_card(32, 11366, "Vulkan") }) {
+        for (const char * profile : { "", "balanced" }) {
+            for (int n : { 0, 65536, MAX_CONTEXT }) {
+                const user_choice c     = want("", place::any, profile, n);
+                const plan_result one   = make_plan(pc, c, true);
+                const plan_result both  = make_plan(pc, with_auto(c), true);
+                CHECK(one.setups.size() == both.setups.size() && one.recommended == both.recommended);
+                for (size_t i = 0; i < std::min(one.setups.size(), both.setups.size()); ++i) {
+                    const setup & a = one.setups[i];
+                    const setup & b = both.setups[i];
+                    CHECK(a.places == 0 && a.chats == 1 && (b.places == 1 || b.places == 2) && b.chats == b.places);
+                    CHECK(a.model == b.model && a.where == b.where && a.profile == b.profile && tokens_kept(a) == tokens_kept(b) && a.context == b.context);
+                    CHECK(a.card_cache_mib == b.card_cache_mib && a.ans == b.ans && a.guesses == b.guesses && a.gave_up == b.gave_up);
+                    CHECK(b.places == 2 || same_all(a, b));
+                    CHECK(b.places == 1 || (b.ans == answer::full_speed && b.from_ssd == 0));
+                    CHECK(b.places == 1 || (!b.chat_over_ram && !b.low_page_file && b.est_tok_s >= a.est_tok_s * 0.999));
+                }
+            }
+        }
+    }
+
+    // the conditions one by one, as a PC brings them (each of them alone: test-aidev-plan-place).
+    // (a) the cache takes what the card has left, so a second chat makes it smaller. everything on the card: both fit, or not
+    CHECK(only(big, with_auto(want("mango", place::hybrid, "", 0))).places == 1);
+    CHECK(only(with_card(64, 11366), with_auto(want("kiwi", place::gpu, "balanced", 8192))).places == 2);
+    CHECK(only(with_card(64, 11366), with_auto(want("kiwi", place::gpu, "balanced", 32768))).places == 1);
+    // (c) RAM: Kiwi with one chat of 128k just fits 16 GB, with two it is read from the drive
+    const user_choice k128 = want("kiwi", place::cpu, "balanced", 131072);
+    CHECK(only(no_card(16, 4, 8), k128).ans == answer::full_speed && only(no_card(16, 4, 8), k128).chat_length == 0);
+    CHECK(only(no_card(16, 4, 8), with_chats(k128, 2), false).ans == answer::slower);
+    CHECK(only(no_card(16, 4, 8), with_auto(k128)).places == 1);
+    CHECK(only(no_card(16, 4, 8), with_auto(want("kiwi", place::cpu, "balanced", 65536))).places == 2); // two of 64k fit
+    // (f) Mango on 16 GB reads experts from the drive with one chat and with two: the second would take RAM from them
+    const user_choice m16 = want("mango", place::cpu, "balanced", 8192);
+    CHECK(only(no_card(16, 4, 8), m16).ans == answer::slower && only(no_card(16, 4, 8), with_chats(m16, 2)).ans == answer::slower);
+    CHECK(only(no_card(16, 4, 8), with_auto(m16)).places == 1);
+    // (d) what Windows can still promise: enough for one chat of 64k at 16 bit, not for two
+    pc_facts page = no_card(64, 12, 24);
+    user_choice wide = want("kiwi", place::cpu, "balanced", 65536);
+    wide.chat_bits = 16;
+    int limit_one = 0, limit_two = 0; // GiB from which there is no warning
+    for (int gib = 80; gib > 0; --gib) {
+        page.commit_limit = gib * GiB;
+        limit_one = only(page, wide).low_page_file ? limit_one : gib;
+        limit_two = only(page, with_chats(wide, 2)).low_page_file ? limit_two : gib;
+    }
+    CHECK(limit_two > limit_one && limit_one > 0);
+    page.commit_limit = limit_one * GiB;
+    CHECK(only(page, with_auto(wide)).places == 1);
+    page.commit_limit = limit_two * GiB;
+    CHECK(only(page, with_auto(wide)).places == 2);
+    page.commit_limit = (limit_one - 1) * GiB; // one place warns already
+    CHECK(only(page, with_auto(wide)).places == 1);
+
+    // with a chat that forgets, both places get M, and with --context auto both get the length that one chat got
+    const user_choice far = want("kiwi", place::cpu, "balanced", MAX_CONTEXT);
+    const setup f = only(no_card(24, 8, 16), with_auto(far));
+    CHECK(f.chat_length == MAX_CONTEXT && f.chat_memory == only(no_card(24, 8, 16), far).chat_memory && f.chats == f.places);
+    user_choice longest = want("kiwi", place::gpu, "balanced", 0);
+    longest.context_auto = true;
+    CHECK(only(big, with_auto(longest)).context == only(big, longest).context);
+
+    // this PC's own speeds: a setup with two places was not measured, so it shows the estimate times the PC's factor, once
+    pc_facts seen = big;
+    const setup k = only(big, a1);
+    measured_speed row;
+    row.model = "kiwi"; row.where = "cpu"; row.profile = k.profile; row.chat_bits = k.chat_bits;
+    row.tok_s = k.est_tok_s * 1.5; row.est_tok_s = k.est_tok_s; row.threads = k.threads; row.guesses = k.guesses;
+    seen.measured = { row };
+    const setup two = only(seen, with_auto(a1));
+    CHECK_EQ_STR(only(seen, a1).speed_source, "measured");
+    CHECK_EQ_STR(two.speed_source, "corrected");
+    CHECK(two.places == 2 && std::fabs(two.est_tok_s - s.est_tok_s * 1.5) < 1e-9 && two.est_tok_s_plan == s.est_tok_s);
+}
+
+//
+// v1.2.6: guessing by its price (V126_GUESS_BY_PRICE)
+//
+
+// what this PC measured for this setup: ms per token without guessing, and ms per step, words tried and words kept per
+// step with it
+static measured_speed price_of(const setup & s, double no_guess, double step, double tried, double kept) {
+    measured_speed m;
+    m.model             = s.model;
+    m.where             = place_word(s.where);
+    m.profile           = s.profile;
+    m.context           = s.context;
+    m.chats             = s.chats;
+    m.chat_bits         = s.chat_bits;
+    m.threads           = s.threads;
+    m.guesses           = s.guesses;
+    m.card_cache_mib    = s.card_cache_mib;
+    m.read_batch        = s.read_batch;
+    m.tok_s             = 40;
+    m.est_tok_s         = 40;
+    m.no_guess_ms_token = no_guess;
+    m.guess_ms_step     = step;
+    m.guess_tried_step  = tried;
+    m.guess_kept_step   = kept;
+    return m;
+}
+
+static void test_guess_by_price() {
+    const pc_facts pc = test_pc();
+    for (const setup & base : { cpu_setup("durian", "balanced"), card_setup("durian", "balanced", 4000), kiwi_card("balanced") }) {
+        all_later_defaults_off();
+        const setup today = ruled(base, pc);
+        CHECK(today.guesses == 3);
+        // a step with guessing takes as long as 2 words without and writes 1.5: guessing does not pay
+        pc_facts seen = pc;
+        seen.measured = { price_of(today, 10, 20, 1.5, 0.5) };
+        CHECK(same_all(ruled(base, seen), today)); // the switch is off: the numbers change nothing
+        defaults_in_use().guess_by_price = true;
+        const setup off = ruled(base, seen);
+        CHECK(off.guesses == 0 && off.spec_type.empty() && !off.use_helper && off.draft_p_min == 0);
+        CHECK(off.threads == today.threads && off.card_cache_mib == today.card_cache_mib);
+        CHECK(same_all(ruled(base, pc), today)); // no numbers: the rule as before
+
+        seen.measured = { price_of(today, 10, 20, 1.5, 1.2) }; // 2.2 words in the time of 2: it pays
+        CHECK(same_all(ruled(base, seen), today));
+        // the margin of 1.10: 1.5 words are written, so guessing goes off above 1.65 steps' worth of time
+        seen.measured = { price_of(today, 10, 16.4, 1.5, 0.5) };
+        CHECK(same_all(ruled(base, seen), today));
+        seen.measured = { price_of(today, 10, 16.6, 1.5, 0.5) };
+        CHECK(ruled(base, seen).guesses == 0);
+        // no guess was ever right: measured, and the clearest "does not pay"
+        seen.measured = { price_of(today, 10, 20, 1.5, 0) };
+        CHECK(ruled(base, seen).guesses == 0);
+
+        // a number that is missing or cannot be one: the rule as before. words kept may be 0, the other three not
+        const double none = std::numeric_limits<double>::quiet_NaN();
+        const double huge = std::numeric_limits<double>::infinity();
+        for (double measured_speed::* field : { &measured_speed::no_guess_ms_token, &measured_speed::guess_ms_step,
+                                                &measured_speed::guess_tried_step, &measured_speed::guess_kept_step }) {
+            for (const double bad : { 0.0, -1.0, none, huge }) {
+                if (field == &measured_speed::guess_kept_step && bad == 0) {
+                    continue;
+                }
+                measured_speed row = price_of(today, 10, 20, 1.5, 0.5);
+                row.*field         = bad;
+                seen.measured      = { row };
+                CHECK(ruled(base, seen).guesses == 3);
+            }
+        }
+        // the row of another setup says nothing about this one
+        const auto other = [&](void (*change)(measured_speed &)) {
+            measured_speed row = price_of(today, 10, 20, 1.5, 0.5);
+            change(row);
+            pc_facts p = pc;
+            p.measured = { row };
+            return ruled(base, p).guesses;
+        };
+        CHECK(other([](measured_speed & m) { m.model = "mango"; }) == 3);
+        CHECK(other([](measured_speed & m) { m.profile = "fast"; }) == 3);
+        CHECK(other([](measured_speed & m) { m.context = 65536; }) == 3);
+        CHECK(other([](measured_speed & m) { m.chats = 2; }) == 3);
+        CHECK(other([](measured_speed & m) { m.chat_bits = 8; }) == 3);
+        CHECK(other([](measured_speed & m) { m.threads += 1; }) == 3);
+        // the number of guesses in the row does not matter, and neither does a run that gave no speed
+        CHECK(other([](measured_speed & m) { m.guesses = 0; }) == 0);
+        CHECK(other([](measured_speed & m) { m.tok_s = 0; }) == 0);
+        // the newest row that has the numbers
+        seen.measured = { price_of(today, 10, 20, 1.5, 0.5), price_of(today, 10, 20, 1.5, 1.2) };
+        CHECK(ruled(base, seen).guesses == 3);
+    }
+    // exact keeps guessing, whatever the price says
+    for (const setup & base : { cpu_setup("durian", "exact"), kiwi_card("exact") }) {
+        all_later_defaults_off();
+        const setup today = ruled(base, pc);
+        CHECK(today.guesses == 3);
+        defaults_in_use().guess_by_price = true;
+        for (const double kept : { 0.5, 0.0 }) {
+            pc_facts seen = pc;
+            seen.measured = { price_of(today, 10, 20, 1.5, kept) };
+            CHECK(same_all(ruled(base, seen), today));
+        }
+    }
+    // where a card computes, only the same cache on the card
+    all_later_defaults_off();
+    const setup card = ruled(card_setup("durian", "balanced", 4000), pc);
+    pc_facts    seen = pc;
+    seen.measured    = { price_of(card, 10, 20, 1.5, 0.5) };
+    defaults_in_use().guess_by_price = true;
+    CHECK(ruled(card_setup("durian", "balanced", 2000), seen).guesses == 3);
+    CHECK(ruled(card_setup("durian", "balanced", 4200), seen).guesses == 0);
+    all_later_defaults_off();
+}
+
+// the whole plan: a setup without guessing shows the speed this PC measured without it
+static void test_guess_by_price_in_the_plan() {
+    const pc_facts    pc = no_card(64, 12, 24);
+    const user_choice c  = want("durian", place::cpu, "balanced", 8192);
+    all_later_defaults_off();
+    const setup today = only(pc, c);
+    CHECK(today.guesses == 3);
+    measured_speed row = price_of(today, 20, 50, 1.3, 0.9); // 1.9 words in the time of 2.5: it does not pay
+    row.tok_s          = today.est_tok_s;
+    row.est_tok_s      = today.est_tok_s;
+    pc_facts seen      = pc;
+    seen.measured      = { row };
+    const setup was    = only(seen, c);
+    CHECK(was.guesses == 3 && was.speed_source == "measured" && was.est_tok_s == row.tok_s);
+    CHECK(only(pc, c).est_tok_s == today.est_tok_s);
+
+    defaults_in_use().guess_by_price = true;
+    CHECK(same_all(only(pc, c), today)); // nothing measured: the plan as before
+    const setup now = only(seen, c);
+    CHECK(now.guesses == 0 && now.speed_source == "measured" && std::fabs(now.est_tok_s - 1000.0 / 20) < 1e-9);
+    CHECK(now.est_tok_s > was.est_tok_s && now.est_tok_s_full_chat > 0 && now.est_tok_s_full_chat < now.est_tok_s);
+    CHECK(now.where == today.where && now.ans == today.ans && now.est_tok_s_plan < today.est_tok_s_plan);
+    // a later benchmark of the setup without guessing: its own speed is shown
+    measured_speed later = row;
+    later.guesses        = 0;
+    later.tok_s          = 47;
+    pc_facts again       = pc;
+    again.measured       = { later };
+    CHECK(only(again, c).guesses == 0 && only(again, c).est_tok_s == 47);
+    // --chats auto: a second place does not bring guessing back, so it is taken as before
+    user_choice two = c;
+    two.chats_auto  = true;
+    const setup s = only(seen, two);
+    CHECK(s.places == 2 && s.chats == 2 && s.guesses == 0 && s.spec_type.empty());
+    all_later_defaults_off();
+}
+
 int main() {
+    all_later_defaults_off();
     test_words_per_step();
     test_threads();
     test_profile();
@@ -1179,5 +1931,16 @@ int main() {
     test_gave_up_guessing();
     test_fixed_place();
     test_chat_length();
+    test_forgetting();
+    test_whole_chat_stays();
+    test_forgetting_keeps_the_model();
+    test_forgetting_everywhere();
+    test_large_card_little_ram();
+    test_exact_gives_way();
+    test_may_stop_is_not_whole();
+    test_better_answer_first();
+    test_chats_auto();
+    test_guess_by_price();
+    test_guess_by_price_in_the_plan();
     return test_summary("test-aidev-plan-rules");
 }

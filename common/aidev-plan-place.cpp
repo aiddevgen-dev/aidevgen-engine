@@ -1,5 +1,6 @@
 // aidevgen v1.2.4: where the parts of a model go on this PC (the ladder) and the four answers.
 // v1.2.5: the chat memory by precision, what a short card gives up, the longest chat.
+// v1.2.6: a chat that is longer than its memory: how much of it stays, and the setup that goes on with it.
 // see aidev-plan.h for the contract. "notes x.y" = section x.y of our measurement notes of 2026-12-25 (not in this repository), measured on the
 // test PC (Ryzen 9 5900X, 64 GB, RTX 3060 12 GB, Windows 10) in December 2026.
 //
@@ -238,8 +239,9 @@ static card_look look_at_backend(const pc_facts & pc, const std::string & backen
     // the option that pins the guessing layer's experts to the card is for CUDA only; with Vulkan they stay in
     // RAM like the others
     r.vulkan = backend == "Vulkan";
-    // 8 and 4 bit were run on NVIDIA cards only: another card keeps 16 bit unless the person typed a value
-    r.bits = r.vulkan && !valid_chat_bits(user_bits) ? 16 : chat_bits_of(p, user_bits);
+    // 8 and 4 bit were run on NVIDIA cards only: another card keeps 16 bit unless the person typed a value. v1.2.6: with
+    // V126_VULKAN_4BIT it takes the profile's own, as an NVIDIA card does (16 for exact)
+    r.bits = other_card_keeps_16_bit(backend) && !valid_chat_bits(user_bits) ? 16 : chat_bits_of(p, user_bits);
     // this is the END of a reply with a full chat: the work space was read from the card after replies, and the engine
     // takes the chat memory for the whole length. so a card that holds it at the start never overflows later. Windows
     // would move what does not fit to RAM without a word, and a reply is then 2.5 to 3.2 times slower (notes 2.5)
@@ -372,6 +374,19 @@ static int64_t ram_always(const model_row & m, const profile_row & p, place wher
                                  HYBRID_WORK_MIB + chat_ram(p, where, chats, context, bits);
 }
 
+// every expert has its place on the card (all of the model is there, or a cache that holds them all): no reply waits for
+// RAM or the drive. the saved states of a long chat are written while the chat grows and only read when it goes back, so
+// where they do not fit the replies are as fast and the chat may stop: a warning (chat_over_ram), not a slow setup
+static bool all_on_card(const model_row & m, const setup & s) {
+    return s.experts_on_card || (m.experts_mib > 0 && s.card_cache_mib >= m.experts_mib);
+}
+
+// RAM that the chats alone may take, of the `usable` MiB that programs have. beside a card that holds every expert it is
+// what the engine's own work space leaves (where not even that fits the setup is very slow, and that says enough)
+static int64_t room_for_chats(const model_row & m, const setup & s, int64_t usable) {
+    return std::max<int64_t>(0, usable - (all_on_card(m, s) && usable >= HYBRID_WORK_MIB ? HYBRID_WORK_MIB : 0));
+}
+
 // RAM besides the experts of the 40 layers, the lookup table and the saved states
 static int64_t ram_base(const model_row & m, place where, int chats, int context, int bits, bool guess_on_card) {
     if (where == place::cpu) {
@@ -455,13 +470,31 @@ static bool no_room_on_drive(const pc_facts & pc, const model_row & m) {
 // sentences
 //
 
-// the chat length as people read it: "64k", "10000 tokens"
+// a chat length as people read it: "64k", "10000 tokens"
+static std::string length_text(int tokens) {
+    return context_text(tokens) + (tokens % 1024 == 0 ? "" : " tokens");
+}
 static std::string chat_length(const setup & s) {
-    return context_text(s.context) + (s.context % 1024 == 0 ? "" : " tokens");
+    return length_text(s.context);
+}
+
+// v1.2.6: a chat that goes on past its memory: how much of it stays and where that is. the system prompt at its start is
+// kept too, so it is not only the newest part
+static std::string forget_sentence(const setup & s) {
+    const std::string size = chat_gb_text(s.chat_memory, s.chats, s.chat_bits, s.where != place::cpu);
+    return (s.chats > 1 ? std::to_string(s.chats) + " chats of " + length_text(s.chat_length) + " each are" :
+                          "A chat length of " + length_text(s.chat_length) + " is") +
+           " more than there is room for here, so " + length_text(s.chat_memory) + (s.chats > 1 ? " of each stay" : " of it stay") +
+           " word for word: the start and the newest part (" + size + " of " +
+           (s.where == place::cpu ? "RAM" : s.experts_on_card && s.devices.size() > 1 ? "the cards" : "the card") +
+           "). What is between them is forgotten.";
 }
 
 // what the chat length takes, said only when it is not the usual one. `so` = what it changed, "" = nothing to add
 static std::string chat_sentence(const setup & s, const std::string & so = "") {
+    if (s.chat_length > 0) {
+        return forget_sentence(s);
+    }
     if (s.context == DEFAULT_CONTEXT) {
         return "";
     }
@@ -472,6 +505,9 @@ static std::string chat_sentence(const setup & s, const std::string & so = "") {
 
 // in front of a card size that a model needs: another chat length is part of that number
 static std::string with_chat_length(const setup & s) {
+    if (s.chat_length > 0) {
+        return "With " + length_text(s.chat_memory) + (s.chats > 1 ? " of each chat" : " of a chat") + " in memory, ";
+    }
     if (s.context == DEFAULT_CONTEXT) {
         return "";
     }
@@ -589,6 +625,9 @@ static std::string drive_sentence(const pc_facts & pc, const setup & s) {
 //
 
 static bool was_run_on_test_pc(const pc_facts & pc, const setup & s, const card_look & look) {
+    if (s.chat_length > 0) {
+        return false; // v1.2.6: a chat that forgets was run by a test program, not yet as a whole start
+    }
     const bool long_chat = s.context > DEFAULT_CONTEXT;
     if (slow_drive(pc) || s.chats > TESTED_CHATS || (long_chat && s.chats > 1) ||
         s.context > (s.where == place::cpu ? TESTED_CONTEXT_CPU : TESTED_CONTEXT_CARD) ||
@@ -634,15 +673,21 @@ static std::vector<std::string> given_up(const setup & s, const card_look & look
     return v;
 }
 
-// everything but `next`, `longest_chat` and `fits_at_4_bit`. user_bits = what was typed with --chat-bits, 0 = nothing
+// everything but `next`, `longest_chat` and `fits_at_4_bit`. user_bits = what was typed with --chat-bits, 0 = nothing.
+// v1.2.6: goes_on_to > 0 = a chat that may get this long with a memory of `context` tokens: every size is counted with
+// `context`, and only the sentences and the finished setup know the longer number
 static setup place_at(const pc_facts & pc, const model_row & m, const profile_row & p, place asked, int chats, int context, int user_bits,
-                      const step_limits & lim) {
+                      const step_limits & lim, int goes_on_to = 0) {
     setup s;
     s.model   = m.id;
     s.where   = asked == place::any ? place::cpu : asked;
     s.profile = p.name;
     s.chats   = std::max(1, chats);
     s.context = context_or_default(context);
+    if (goes_on_to > 0) {
+        s.chat_memory = s.context;
+        s.chat_length = goes_on_to;
+    }
 
     // 1. does the asked place work out? if not, the next lower one, never a refusal
     const card_look look = look_at_cards(pc, m, p, s.chats, s.context, user_bits, s.where, lim);
@@ -731,7 +776,7 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
     s.from_ssd  = 1.0 - s.from_card - s.from_ram;
 
     // 5. the answer
-    if (pc.ram_total > 0 && usable < ram_always(m, p, s.where, s.chats, s.context, s.chat_bits)) {
+    if (pc.ram_total > 0 && usable < (all_on_card(m, s) ? HYBRID_WORK_MIB : ram_always(m, p, s.where, s.chats, s.context, s.chat_bits))) {
         s.ans = answer::very_slow;
     } else if (s.experts_in_memory < 1 || (ram_short && !s.lazy_lookup)) {
         s.ans = answer::slower; // experts, or on a hard disk rows of the lookup table, are read while replying
@@ -753,7 +798,8 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
     // the chat itself is never read from the drive: when it alone is more than the RAM, the start may fail. where a card
     // computes it starts, and the saved states fill the RAM as the chat grows
     const int64_t for_chat = chat_ram(p, s.where, s.chats, s.context, s.chat_bits);
-    s.chat_over_ram    = !chat.empty() && pc.ram_total > 0 && for_chat > std::max<int64_t>(0, usable);
+    s.chat_over_ram    = !chat.empty() && pc.ram_total > 0 && for_chat > room_for_chats(m, s, usable);
+    s.chat_ram_missing = s.chat_over_ram ? (double) (for_chat - room_for_chats(m, s, usable)) / for_chat : 0;
     s.grow_chat_memory = !s.chat_over_ram; // then it fails at the start, not in the middle of a chat (no effect on a card)
     s.reason += chat.empty() ? "" : " " + chat;
     if (s.chat_over_ram) {
@@ -778,6 +824,9 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
                     "The " + m.name + " file is " + size) +
                    " and the drive has " + tenth_gb(pc.drive_free / 1e9, false) + " free.";
     }
+    if (goes_on_to > 0) {
+        s.context = goes_on_to; // what the person asked for
+    }
     return s;
 }
 
@@ -796,7 +845,8 @@ static std::string better_choice(const pc_facts & pc, const model_row & m, const
         if (o.id == m.id || !o.auto_pick) {
             continue;
         }
-        const answer ans  = place_at(pc, o, p, asked, s.chats, s.context, user_bits, step_limits()).ans;
+        const setup  t    = place_at(pc, o, p, asked, s.chats, tokens_kept(s), user_bits, step_limits());
+        const answer ans  = t.chat_over_ram ? std::max(t.ans, answer::very_slow) : t.ans; // it may stop: nothing to advise
         const double loss = o.kl_exact.empty() ? 1e9 : std::atof(o.kl_exact.c_str());
         if (ans <= worst && (best == nullptr || ans < best_ans || (ans == best_ans && loss < best_loss))) {
             best      = &o;
@@ -825,12 +875,13 @@ static pc_facts main_card_only(const pc_facts & pc, const setup & s) {
 }
 
 // the placement with the cards that are worth using. everything but `next`, `longest_chat` and `fits_at_4_bit`
-static setup place_on_cards(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int context, int user_bits) {
-    setup s = place_at(pc, m, p, where, chats, context, user_bits, step_limits());
+static setup place_on_cards(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int context, int user_bits,
+                            int goes_on_to = 0) {
+    setup s = place_at(pc, m, p, where, chats, context, user_bits, step_limits(), goes_on_to);
     // several cards, and the largest one alone already gives full speed at the same place: only that one is used.
     // one card is simpler, and several were never run
     if (s.devices.size() > 1) {
-        setup one = place_at(main_card_only(pc, s), m, p, where, chats, context, user_bits, step_limits());
+        setup one = place_at(main_card_only(pc, s), m, p, where, chats, context, user_bits, step_limits(), goes_on_to);
         if (one.ans == answer::full_speed && one.where == s.where) {
             if (one.where == place::hybrid) {
                 // when --where gpu was asked, why it became hybrid is still about all the cards
@@ -848,27 +899,41 @@ static int card_help(const setup & s) {
     return s.experts_on_card ? 2 : s.card_cache_mib > 0 ? 1 : 0;
 }
 
+// a start with chats of `c` tokens keeps the place and the answer of `placed`. it is placed as such a start would be: a
+// precision that nobody typed (user_bits 0) may be another one there, on the card of another maker
+static bool keeps_setup(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & placed, int c, int user_bits) {
+    const int64_t usable = pc.ram_total == 0 ? INT64_MAX : (int64_t) (pc.ram_total / MiB) - system_share(pc);
+    const setup   s      = place_on_cards(pc, m, p, placed.where, placed.chats, c, user_bits);
+    // the chats alone must fit the RAM, the usual length too (chat_over_ram does not say it there)
+    return s.where == placed.where && card_help(s) >= card_help(placed) && s.ans <= placed.ans &&
+           chat_ram(p, s.where, s.chats, c, s.chat_bits) <= room_for_chats(m, s, usable);
+}
+
 int longest_chat(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & placed) {
     if (placed.ans == answer::cannot_run) {
         return 0; // nothing starts here, whatever the length
     }
-    // each length is placed as a start with it would be: a precision that nobody typed may be another one there, on the
-    // card of another maker
-    const int     user_bits = placed.chat_bits_typed ? placed.chat_bits : 0;
-    const int64_t usable    = pc.ram_total == 0 ? INT64_MAX : std::max<int64_t>(0, (int64_t) (pc.ram_total / MiB) - system_share(pc));
     // a longer chat never takes less memory, so the first length that does not work ends the search. place_at counts
     // the end of a reply with a full chat
     int best = 0;
     for (int c = DEFAULT_CONTEXT; c <= MAX_CONTEXT; c *= 2) {
-        const setup s = place_on_cards(pc, m, p, placed.where, placed.chats, c, user_bits);
-        // the chats alone must fit the RAM, the usual length too (chat_over_ram does not say it there)
-        if (s.where != placed.where || card_help(s) < card_help(placed) || s.ans > placed.ans ||
-            chat_ram(p, s.where, s.chats, c, s.chat_bits) > usable) {
+        if (!keeps_setup(pc, m, p, placed, c, placed.chat_bits_typed ? placed.chat_bits : 0)) {
             break;
         }
         best = c;
     }
     return best;
+}
+
+int chat_memory_for(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & usual, int length) {
+    if (usual.ans == answer::cannot_run) {
+        return 0;
+    }
+    // the length itself first: it need not be one of the steps (100000 between 64k and 128k)
+    if (length <= DEFAULT_CONTEXT || keeps_setup(pc, m, p, usual, length, usual.chat_bits_typed ? usual.chat_bits : 0)) {
+        return length;
+    }
+    return std::min(longest_chat(pc, m, p, usual), length);
 }
 
 // the plan never lowers the precision of the chat memory by itself. this only finds out whether 4 bit would run at full
@@ -878,10 +943,10 @@ static bool fits_at_4_bit(const pc_facts & pc, const model_row & m, const profil
         return false;
     }
     const setup b = place_on_cards(pc, m, p, where, s.chats, s.context, 4);
-    if (b.backend == "Vulkan") {
+    if (other_card_keeps_16_bit(b.backend)) {
         return false; // 4 bit was never run on such a card
     }
-    return b.ans == answer::full_speed && (s.ans != answer::full_speed || card_help(b) > card_help(s));
+    return b.ans == answer::full_speed && !b.chat_over_ram && (s.ans != answer::full_speed || card_help(b) > card_help(s));
 }
 
 setup place_parts(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int context, int chat_bits) {
@@ -895,12 +960,48 @@ setup place_parts(const pc_facts & pc, const model_row & m, const profile_row & 
     return s;
 }
 
+setup place_forgetting(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int memory, int length,
+                       int chat_bits) {
+    setup s = place_on_cards(pc, m, p, where, chats, memory, chat_bits, length);
+    s.longest_chat = longest_chat(pc, m, p, s);
+    // would the whole chat stay in memory at 4 bit, with everything else as it is? never run on a card of another maker
+    s.fits_at_4_bit = s.chat_bits != 4 && !other_card_keeps_16_bit(s.backend) && s.ans != answer::cannot_run &&
+                      keeps_setup(pc, m, p, s, length, 4);
+    if (s.fits_at_4_bit) {
+        s.reason += " With 4 bit chat memory all of it would stay.";
+    }
+    s.next = better_choice(pc, m, p, where, s);
+    return s;
+}
+
+bool second_place_fits(const setup & one, const setup & two) {
+    // (a) the model stays where it is: the same place, the same parts on the card, the same cache
+    const bool same_place = two.where == one.where && two.backend == one.backend && two.devices == one.devices &&
+                            two.every_word_on_card == one.every_word_on_card && two.guess_experts_on_card == one.guess_experts_on_card &&
+                            two.experts_on_card == one.experts_on_card && two.card_cache_mib == one.card_cache_mib;
+    // (d) a warning that already holds for one place is a reason to stay at one
+    const auto warns = [](const setup & s) { return s.chat_over_ram || s.low_page_file; };
+    return same_place &&
+           two.gave_up == one.gave_up &&     // (b) the card gives nothing up for it
+           two.ans == one.ans &&             // (c) the same answer
+           !warns(one) && !warns(two) &&     // (d)
+           two.guesses == one.guesses &&     // (e) one chat is as fast as before
+           two.ans == answer::full_speed;    // (f) else the second chat takes RAM from experts that are read from the drive then
+}
+
 std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & failed) {
     std::vector<setup> steps;
     const int user_bits = failed.chat_bits_typed ? failed.chat_bits : 0;
+    // v1.2.6: a chat that forgets keeps its two numbers. the second place of --chats auto was only taken because there
+    // was room for it, and a start that failed says that there was not
+    const int kept   = tokens_kept(failed);
+    const int length = failed.chat_length;
+    const int places = std::min(failed.places, 1);
+    const int chats  = failed.places > 0 ? 1 : failed.chats;
     auto add = [&](setup s, const std::string & what) {
         s.longest_chat  = longest_chat(pc, m, p, s);
         s.changed_where = failed.changed_where || s.where != failed.where;
+        s.places        = places;
         s.next          = better_choice(pc, m, p, s.where, s);
         s.reason        = what + (s.reason.empty() ? "" : " " + s.reason);
         steps.push_back(s);
@@ -911,7 +1012,7 @@ std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const pro
         if (!failed.model_mapped) {
             step_limits lim;
             lim.map_file = true;
-            setup s = place_at(pc, m, p, place::cpu, failed.chats, failed.context, user_bits, lim);
+            setup s = place_at(pc, m, p, place::cpu, chats, kept, user_bits, lim, length);
             s.reason = chat_sentence(s); // nothing else: the numbers said that it fits, and it did not start
             add(s, "This time less of " + m.name + " is loaded into RAM, and the rest is read from the drive when needed.");
         }
@@ -921,10 +1022,10 @@ std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const pro
     // from here on only the main card counts
     const pc_facts one = main_card_only(pc, failed);
 
-    const setup hybrid = place_at(one, m, p, place::hybrid, failed.chats, failed.context, user_bits, step_limits());
+    const setup hybrid = place_at(one, m, p, place::hybrid, chats, kept, user_bits, step_limits(), length);
     int         cache  = hybrid.card_cache_mib;
     if (failed.devices.size() > 1) {
-        const setup s = place_at(one, m, p, failed.where, failed.chats, failed.context, user_bits, step_limits());
+        const setup s = place_at(one, m, p, failed.where, chats, kept, user_bits, step_limits(), length);
         if (s.where != place::cpu) {
             add(s, "This time only the main graphics card is used.");
         }
@@ -938,12 +1039,12 @@ std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const pro
     if (cache > 0) {
         step_limits lim;
         lim.max_cache = cache / 2;
-        const setup s = place_at(one, m, p, place::hybrid, failed.chats, failed.context, user_bits, lim);
+        const setup s = place_at(one, m, p, place::hybrid, chats, kept, user_bits, lim, length);
         if (s.where == place::hybrid) {
             add(s, "This time less of the graphics card is used.");
         }
     }
-    add(place_at(pc, m, p, place::cpu, failed.chats, failed.context, user_bits, step_limits()), "This time the processor does the work.");
+    add(place_at(pc, m, p, place::cpu, chats, kept, user_bits, step_limits(), length), "This time the processor does the work.");
     return steps;
 }
 

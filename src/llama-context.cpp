@@ -10,6 +10,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -3173,6 +3174,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // the picks of the index, for the pick log of forgetting. only a memory that keeps one has them (AIDEV_FORGET_RULE=B)
+        if (!res->t_idx_picks.empty()) {
+            static_cast<llama_memory_hybrid_idx_context *>(mctx.get())->picks_count(res->t_idx_picks, sched.get());
+        }
+
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -4327,6 +4333,16 @@ public:
         buf_size -= size;
     }
 
+    bool read_if(uint32_t magic) override {
+        if (buf_size < sizeof(magic) || memcmp(ptr, &magic, sizeof(magic)) != 0) {
+            return false;
+        }
+        ptr += sizeof(magic);
+        size_read += sizeof(magic);
+        buf_size -= sizeof(magic);
+        return true;
+    }
+
     void discard() override {
         rinfos.clear();
     }
@@ -4388,6 +4404,19 @@ public:
         temp_buffer.resize(size);
         read(temp_buffer.data(), size);
         ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+    }
+
+    bool read_if(uint32_t magic) override {
+        const size_t pos = file->tell();
+        if (file->size() < pos + sizeof(magic)) {
+            return false;
+        }
+        if (file->read_u32() != magic) {
+            file->seek(pos, SEEK_SET);
+            return false;
+        }
+        size_read += sizeof(magic);
+        return true;
     }
 
     size_t n_bytes() override {
@@ -4695,6 +4724,16 @@ public:
     void discard() override {
         rinfos.clear();
         buf_size = 0;
+    }
+
+    bool read_if(uint32_t magic) override {
+        if (buf_size < sizeof(magic) || memcmp(ptr, &magic, sizeof(magic)) != 0) {
+            return false;
+        }
+        ptr += sizeof(magic);
+        size_read += sizeof(magic);
+        buf_size -= sizeof(magic);
+        return true;
     }
 
     size_t n_bytes() override {
@@ -5828,6 +5867,48 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     mem->clear(data);
 }
 
+// AIDEV_KV_GIVE_BACK, see llama_kv_cache::give_back(). A memory that cannot give anything back returns 0
+size_t llama_memory_seq_give_back(llama_memory_t mem, llama_seq_id seq_id) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->give_back(seq_id);
+}
+
+int32_t llama_memory_seq_forget_auto(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+               int32_t n_tokens,
+             llama_pos p_keep_start,
+               int32_t n_keep_newest) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->seq_forget_auto(seq_id, n_tokens, p_keep_start, n_keep_newest);
+}
+
+int32_t llama_memory_seq_gaps(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos * gaps,
+               int32_t n_max) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->seq_gaps(seq_id, gaps, n_max);
+}
+
+int32_t llama_memory_seq_rm_keep_newest(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->seq_rm_keep_newest();
+}
+
 bool llama_memory_seq_rm(
         llama_memory_t mem,
           llama_seq_id seq_id,
@@ -6005,6 +6086,188 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+// v1.2.6: the state of one sequence in parts
+
+// a long chat has hundreds of MB in one tensor, they go through a small buffer
+static constexpr size_t LLAMA_STATE_PARTS_BUF = 4*1024*1024;
+
+class llama_io_write_cb : public llama_io_write_i {
+public:
+    llama_io_write_cb(llama_state_seq_write_cb cb, void * user_data) : cb(cb), user_data(user_data) {}
+
+    void write(const void * src, size_t size) override {
+        if (cb && !cb(src, size, user_data)) {
+            throw std::runtime_error("the write was ended");
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (!cb) {
+            size_written += size;
+            return;
+        }
+        buf.resize(std::max(buf.size(), std::min(size, LLAMA_STATE_PARTS_BUF)));
+        for (size_t i = 0; i < size; i += buf.size()) {
+            const size_t n = std::min(size - i, buf.size());
+            ggml_backend_tensor_get(tensor, buf.data(), offset + i, n);
+            write(buf.data(), n);
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+private:
+    const llama_state_seq_write_cb cb;
+    void * const user_data;
+
+    size_t size_written = 0;
+    std::vector<uint8_t> buf;
+};
+
+class llama_io_read_cb : public llama_io_read_i {
+public:
+    llama_io_read_cb(llama_state_seq_read_cb cb, void * user_data) : cb(cb), user_data(user_data) {}
+
+    // dst == nullptr: read over them
+    void read(void * dst, size_t size) override {
+        if (!cb(dst, size, user_data)) {
+            throw std::runtime_error("the state ends too early");
+        }
+        size_read += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        buf.resize(std::max(buf.size(), std::min(size, LLAMA_STATE_PARTS_BUF)));
+        for (size_t i = 0; i < size; i += buf.size()) {
+            const size_t n = std::min(size - i, buf.size());
+            read(buf.data(), n);
+            ggml_backend_tensor_set(tensor, buf.data(), offset + i, n);
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_read;
+    }
+
+private:
+    const llama_state_seq_read_cb cb;
+    void * const user_data;
+
+    size_t size_read = 0;
+    std::vector<uint8_t> buf;
+};
+
+// only the memory of the models that this engine is made for, the others save a chat in one piece
+static llama_memory_hybrid_idx * state_parts_memory(llama_context * ctx) {
+    ctx->synchronize();
+
+    return dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory());
+}
+
+// a read that failed leaves nothing of the sequence behind. returns what the read returns then
+static size_t state_parts_read_failed(llama_context * ctx, llama_seq_id seq_id) {
+    if (seq_id < 0 || (uint32_t) seq_id >= ctx->n_seq_max()) {
+        return 0; // there is no such sequence
+    }
+    if (auto * mem = state_parts_memory(ctx)) {
+        mem->state_parts_drop(seq_id);
+    } else if (ctx->get_memory()) {
+        ctx->get_memory()->seq_rm(seq_id, -1, -1);
+    }
+    return 0;
+}
+
+uint32_t llama_state_seq_parts_tokens(llama_context * ctx, llama_seq_id seq_id) {
+    const auto * mem = state_parts_memory(ctx);
+
+    return mem ? mem->state_parts_tokens(seq_id) : 0;
+}
+
+size_t llama_state_seq_rows_write(llama_context * ctx, llama_seq_id seq_id, uint32_t n0, uint32_t n1, llama_state_seq_write_cb cb, void * user_data) {
+    const auto * mem = state_parts_memory(ctx);
+
+    if (!mem || n0 > n1 || n1 > mem->state_parts_tokens(seq_id)) {
+        return 0;
+    }
+
+    try {
+        llama_io_write_cb io(cb, user_data);
+        for (const auto & part : mem->state_rows(seq_id, n0, n1, n1)) {
+            for (const auto & r : part.rows) {
+                io.write_tensor(part.t, r.first*part.size_row, (r.second - r.first)*part.size_row);
+            }
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving the rows of a sequence: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_rest_write(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_write_cb cb, void * user_data) {
+    const auto * mem = state_parts_memory(ctx);
+
+    if (!mem || mem->state_parts_tokens(seq_id) == 0) {
+        return 0;
+    }
+
+    try {
+        llama_io_write_cb io(cb, user_data);
+        mem->state_rest_write(io, seq_id);
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving the state of a sequence: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_rest_read(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_read_cb cb, void * user_data) {
+    auto * mem = state_parts_memory(ctx);
+
+    if (!mem || !cb || seq_id < 0 || (uint32_t) seq_id >= ctx->n_seq_max()) {
+        return state_parts_read_failed(ctx, seq_id);
+    }
+
+    try {
+        llama_io_read_cb io(cb, user_data);
+        mem->state_rest_read(io, seq_id);
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading the state of a sequence: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_rows_read(llama_context * ctx, llama_seq_id seq_id, uint32_t n0, uint32_t n1, uint32_t n_use, llama_state_seq_read_cb cb, void * user_data) {
+    auto * mem = state_parts_memory(ctx);
+
+    if (!mem || !cb || seq_id < 0 || (uint32_t) seq_id >= ctx->n_seq_max() || n0 > n_use || n_use > n1 || n_use > mem->state_parts_tokens(seq_id)) {
+        return state_parts_read_failed(ctx, seq_id);
+    }
+
+    try {
+        llama_io_read_cb io(cb, user_data);
+        for (const auto & part : mem->state_rows(seq_id, n0, n1, n_use)) {
+            size_t n_rows = part.n_rows;
+            for (const auto & r : part.rows) {
+                io.read_tensor(part.t, r.first*part.size_row, (r.second - r.first)*part.size_row);
+                n_rows -= r.second - r.first;
+            }
+            if (n_rows > 0) {
+                io.read(nullptr, n_rows*part.size_row);
+            }
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading the rows of a sequence: %s\n", __func__, err.what());
+        mem->state_parts_drop(seq_id);
         return 0;
     }
 }

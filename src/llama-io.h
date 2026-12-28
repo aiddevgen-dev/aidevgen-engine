@@ -33,6 +33,10 @@ public:
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
 
+    // reads the next 4 bytes only if they are there and equal to magic, else nothing is read: a part at the end that a state can
+    // have or not have. a reader that cannot look ahead says no
+    virtual bool read_if(uint32_t /*magic*/) { return false; }
+
     // bytes read so far
     virtual size_t n_bytes() = 0;
 

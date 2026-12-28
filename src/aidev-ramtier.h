@@ -50,6 +50,11 @@
 //                               aidev-ramtier.cpp) after steps 1, 2, 4, ... 256, then every 256 steps, and when
 //                               a model is freed. Changes nothing else. On whenever one of the three above is.
 //
+// v1.2.6, Windows only, on by default, read once:
+//   AIDEV_WS_KEEP_MAX=0         the working-set calls as before. Without it (or with 1) the working-set maximum is
+//                               kept at the total RAM or more and never lowered: a maximum below the real working
+//                               set makes each of these calls throw all unlocked pages out of memory.
+//
 // Policy: colibri's demand-frequency score (qcp_score/qcp_admit, aidev-ramtier-policy.h) decides
 // which (layer, expert) to keep resident under the budget. Prediction: colibri's expert ledger
 // (aidev-ramtier-ledger.h, EL_REPEAT source only in this first version -- see that file's header
@@ -57,6 +62,7 @@
 // see licenses/LICENSE-colibri and licenses/NOTICE-colibri.
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -126,6 +132,10 @@ void commit_model_floor();
 // SIZE_MAX (fail open to today's unmanaged-mmap behaviour) regardless of floor.
 size_t auto_budget_bytes(size_t total_ram, size_t rss, size_t avail, size_t ws_cap, size_t floor);
 
+// In a container the system's RAM reading is the host's. host_total, or the cgroup memory limit of the folder
+// `cgroup_dir` (version 2, else version 1) when that is smaller; the Linux total RAM reading goes through this.
+size_t limited_total_ram(size_t host_total, const std::string & cgroup_dir);
+
 // llama-model.cpp's two floor call sites (sizing, and the floor lock): true if the named tensor is
 // part of the model's always-read floor -- the tensors every token reads in full, which the
 // floor-sizing pass subtracts from the expert budget and lock_floor_ranges() pins. False for:
@@ -182,15 +192,20 @@ struct lock_ops {
     bool (*lock)(void * ptr, size_t len)                      = nullptr;
     bool (*get_working_set)(size_t * min_bytes, size_t * max_bytes) = nullptr;
     bool (*set_working_set)(size_t min_bytes, size_t max_bytes)     = nullptr;
+    size_t (*total_ram)()                                           = nullptr; // bytes, 0 = unknown
 };
 void set_lock_ops_for_testing(const lock_ops & ops);
+
+// Overrides AIDEV_WS_KEEP_MAX: 0 = off, 1 = on, -1 = as the environment says (production).
+void set_ws_keep_max_for_testing(int keep);
 
 // Best-effort VirtualLock on Windows (false, no-op on POSIX -- "POSIX release has no paired lock
 // step", per this file's original header comment; RLIMIT_MEMLOCK's 8 MiB default makes a paired
 // mlock-style retry loop there a near-certain failure anyway, so it is out of scope here). On a
 // first failure, mirrors --mlock's own grow-working-set-and-retry (src/llama-mmap.cpp's
 // llama_mlock::impl::raw_lock, lines ~1038-1062): reads this process's current working-set quota,
-// grows both the min and max by len + 1 MiB, and retries VirtualLock exactly once more. Returns
+// grows the min by len + 1 MiB and the max by at least that (see AIDEV_WS_KEEP_MAX above), and
+// retries VirtualLock exactly once more. Returns
 // true the moment any attempt succeeds; false (logging "expert pinning limit reached, running
 // unpinned" once per process, not once per call) if the retry also fails, or if the working-set
 // quota could not be read/grown at all. Every OS call goes through the lock_ops seam above, so

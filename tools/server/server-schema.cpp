@@ -197,6 +197,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     // Speculative decoding params
     //
 
+    // aidevgenengine (v1.2.6)
+    add((new field_bool("aidev_no_guess", params.no_guess))
+        ->set_desc("Write this reply without any guessed (drafted) token. Changes nothing when the server runs without speculative decoding"));
+
     // TODO: to keep things simple, we disable speculative parameter adjustments for now
 #if 0
     // TODO: for now, be able to adjust only the draft-model based speculative parameters

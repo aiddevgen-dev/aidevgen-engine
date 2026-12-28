@@ -9,9 +9,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <system_error>
 #include <thread>
 
@@ -385,6 +387,8 @@ aidev_plan::pc_facts make_pc_facts(const hw_info & hw, const card_probe & probe,
     f.card_message     = probe.message;
     f.cards            = cards_from_probe(probe);
     f.windows          = windows;
+    f.ram_host         = hw.ram_host_bytes;
+    f.cores_host       = hw.cores_host;
     return f;
 }
 
@@ -474,6 +478,123 @@ bool apply_intel_hybrid(std::vector<linux_cpu_info> & cpus, const std::string & 
         cpus[i].capacity = capacity[i];
     }
     return true;
+}
+
+// one file of the cgroup folder, without the end of the line; "" when it is not there
+static std::string cgroup_file(const std::string & dir, const char * name) {
+    std::ifstream     f(dir + "/" + name);
+    std::stringstream text;
+    text << f.rdbuf();
+    return trimmed(text.str());
+}
+
+// a whole number of at most 19 digits; false for "max", "-1", "" and any other text
+static bool cgroup_number(const std::string & s, uint64_t & out) {
+    if (s.empty() || s.size() > 19 || s.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+    }
+    out = 0;
+    for (char c : s) {
+        out = out * 10 + (uint64_t) (c - '0');
+    }
+    return true;
+}
+
+container_limits read_container_limits(const std::string & dir) {
+    container_limits l;
+
+    std::string memory = cgroup_file(dir, "memory.max");
+    if (memory.empty()) {
+        memory = cgroup_file(dir, "memory/memory.limit_in_bytes");
+    }
+    uint64_t bytes = 0;
+    if (cgroup_number(memory, bytes)) {
+        l.mem_bytes = bytes;
+    }
+
+    // CPU time: "<quota or max> <period>" in one file, or (version 1) one file for each, quota -1 = no limit
+    std::string       quota_text;
+    std::string       period_text;
+    const std::string both = cgroup_file(dir, "cpu.max");
+    if (both.empty()) {
+        quota_text  = cgroup_file(dir, "cpu/cpu.cfs_quota_us");
+        period_text = cgroup_file(dir, "cpu/cpu.cfs_period_us");
+    } else if (both.find(' ') != std::string::npos) {
+        quota_text  = both.substr(0, both.find(' '));
+        period_text = trimmed(both.substr(both.find(' ')));
+    }
+    uint64_t quota  = 0;
+    uint64_t period = 0;
+    if (cgroup_number(quota_text, quota) && cgroup_number(period_text, period) && quota > 0 && period > 0) {
+        l.quota_cpus = (int) std::max<uint64_t>(1, std::min<uint64_t>(quota / period, 8192));
+    }
+
+    for (const char * name : { "cpuset.cpus.effective", "cpuset/cpuset.effective_cpus", "cpuset/cpuset.cpus" }) {
+        const std::string set = cgroup_file(dir, name);
+        if (!set.empty()) {
+            parse_cpu_list(set, l.cpus); // empty when the text is broken
+            break;
+        }
+    }
+    return l;
+}
+
+// the rule for the cores. CPU time (quota) lets the threads run on any core: at most that many. an allowed set
+// (cpuset) counts the cores it covers, from the topology; without a topology that adds up to the host's cores,
+// its logical processors. never more than the host's cores, and never raised
+void apply_container_limits(hw_info & hw, const container_limits & limits, const std::vector<int> & online,
+                            const std::vector<linux_cpu_info> & topology) {
+    const uint64_t host_ram = hw.ram_bytes;
+    if (limits.mem_bytes > 0 && limits.mem_bytes < hw.ram_bytes) {
+        hw.ram_bytes = limits.mem_bytes;
+    }
+
+    // the cores as make_pc_facts() counts them
+    const int host_cores = hw.physical_cores > 0 ? hw.physical_cores : (hw.smt ? hw.logical_cores / 2 : hw.logical_cores);
+    int       cores      = host_cores;
+    int       logical    = hw.logical_cores;
+
+    std::vector<int> allowed; // the online processors of the set
+    for (int cpu : online) {
+        if (std::find(limits.cpus.begin(), limits.cpus.end(), cpu) != limits.cpus.end()) {
+            allowed.push_back(cpu);
+        }
+    }
+    // a set that names a processor which is not online holds another numbering (lxcfs --enable-cfs shows 0..n-1 as
+    // online, the set keeps the host's numbers): it is not used
+    if (!allowed.empty() && allowed.size() == limits.cpus.size() && allowed.size() < online.size()) {
+        std::vector<linux_cpu_info> inside; // the topology of the allowed processors; empty when not known
+        if ((int) group_linux_cpus(topology).size() == host_cores) {
+            for (const auto & c : topology) {
+                if (std::find(allowed.begin(), allowed.end(), c.cpu) != allowed.end()) {
+                    inside.push_back(c);
+                }
+            }
+        }
+        cores   = std::min(cores, inside.empty() ? (int) allowed.size() : (int) group_linux_cpus(inside).size());
+        logical = std::min(logical, (int) allowed.size());
+        // the fast cores and their mask may only name allowed processors
+        if (hw.perf_cores > 0) {
+            detect_perf_cores(group_linux_cpus(inside), hw.perf_cores, hw.perf_core_mask);
+        }
+    }
+    if (limits.quota_cpus > 0) {
+        cores   = std::min(cores, limits.quota_cpus);
+        logical = std::min(logical, limits.quota_cpus);
+    }
+
+    if (cores < host_cores) {
+        hw.perf_cores = std::min(hw.perf_cores, cores);
+    }
+    if (cores < host_cores || logical < hw.logical_cores) {
+        hw.physical_cores = cores;
+        hw.logical_cores  = logical;
+        hw.smt            = logical > cores;
+    }
+    if (hw.ram_bytes < host_ram || cores < host_cores) {
+        hw.ram_host_bytes = host_ram;
+        hw.cores_host     = host_cores;
+    }
 }
 
 std::string model_cache_dir(const std::function<std::string(const char *)> & getenv, bool windows) {

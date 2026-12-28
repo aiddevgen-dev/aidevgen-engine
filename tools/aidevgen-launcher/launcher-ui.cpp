@@ -1,5 +1,6 @@
 // aidevgen launcher v1.2.4: what people see (see launcher-ui.h). pure text: nothing here reads or prints.
 // v1.2.5: chats up to 1m, --help chat-bits, and --dothemath with the longest chat and what a card gave up.
+// v1.2.6: the folder for finished chats, a chat that goes on past its memory, and the pages of the new options.
 // every name, number and option comes from the plan, the two tables and the options list, so the screen,
 // --dothemath, --help and the messages say the same things in the same words.
 // the words: short plain sentences; "graphics card", "processor", "memory", "drive". technical numbers only on
@@ -186,12 +187,25 @@ std::string chat_gb(int tokens, int chats, int chat_bits, bool in_card_memory) {
     return aidev_plan::chat_gb_text(tokens, chats, chat_bits, in_card_memory);
 }
 
+// v1.2.6: a chat that can go on past its memory has two numbers: "Looks back 128k tokens word for word, the chat can
+// go on to 1m."; "" when everything is kept, as always with exact
+std::string looks_back_text(const setup & s) {
+    if (s.chat_memory <= 0 || s.chat_length <= s.chat_memory) {
+        return "";
+    }
+    const std::string kept = s.chat_memory % 1024 == 0 ? aidev_plan::context_text(s.chat_memory) : number_text(s.chat_memory);
+    return "Looks back " + kept + " tokens word for word, the chat can go on to " + aidev_plan::context_text(s.chat_length) + ".";
+}
+
 // "Remembers about 49,000 words of a chat (64k)."; "" for the usual length
 std::string remembers_text(const setup & s) {
+    if (!looks_back_text(s).empty()) {
+        return looks_back_text(s);
+    }
     if (s.context == aidev_plan::DEFAULT_CONTEXT) {
         return "";
     }
-    return "Remembers " + context_words(s.context) + (s.chats > 1 ? " of each chat (" : " of a chat (") +
+    return "Remembers " + context_words(s.context) + (chats_started(s) > 1 ? " of each chat (" : " of a chat (") +
            aidev_plan::context_text(s.context) + ").";
 }
 
@@ -377,7 +391,7 @@ std::string answer_line(const setup & s) {
 std::string short_command(const pc_facts & pc, const setup & s) {
     user_choice c;
     c.model   = s.model;
-    c.chats   = s.chats;
+    c.chats   = chats_started(s);
     c.context = s.context;
     c.chat_bits = s.chat_bits_typed ? s.chat_bits : 0;
 
@@ -417,8 +431,8 @@ std::string short_command(const pc_facts & pc, const setup & s) {
     if (s.chat_bits_typed) {
         cmd += " --chat-bits " + std::to_string(s.chat_bits); // a typed one is always said, as setup_command() does
     }
-    if (s.chats > 1) {
-        cmd += " --chats " + std::to_string(s.chats);
+    if (chats_started(s) > 1) {
+        cmd += " --chats " + std::to_string(chats_started(s));
     }
     if (hand_threads) {
         cmd += " --threads " + std::to_string(s.threads);
@@ -611,7 +625,10 @@ std::string typed(const std::string & line) {
 const char * const TOPICS[] = {
     "model", "where", "profile", "context", "chats", "threads", "benchmark", "dothemath", "details",
     "json", "no-browser", "port", "help", "exact", "force", "redetect", "chat-bits",
+    "chat-store", "chat-store-size", "self-measure", // v1.2.6
 };
+// the pages that `--help help` names in the line of v1.2.5; the later ones have a line of their own
+constexpr size_t FIRST_TOPICS = 17;
 
 // one layout for all pages: the option and what it does, its values, then the facts ("Left out:", "Example:")
 std::string help_page(const std::string & first, const std::vector<std::string> & values,
@@ -669,8 +686,9 @@ std::string profile_page() {
         cost += (cost.empty() ? "" : ", ") + m.name + " " + m.kl_exact + " and " + m.kl_balanced;
     }
     return help_page("--profile NAME     quality against speed", values, {
-        // recommended_profile() in aidev-plan-rules.cpp
-        { "Left out:", "exact when an NVIDIA graphics card does the work, else balanced." },
+        // recommended_profile() and make_plan() in aidev-plan-rules.cpp
+        { "Left out:", "exact when an NVIDIA graphics card does the work, else balanced. A long chat can get balanced there too, when "
+                       "exact has too little room for it." },
         { "The cost:", "difference from the original model with exact and with balanced. Smaller is better.\n" + cost + "." },
         { "Example:", "aidevgen --model kiwi --profile balanced" },
     });
@@ -721,8 +739,12 @@ std::string chat_bits_page() {
         { "Costs:", "with 4 or 8 a graphics card is a little slower, and replies can be worded differently.\n"
                     "We measured no loss of quality." },
         { "exact:", "with 4 or 8 its replies can differ from the model's own output." },
-        // 4 and 8 bit were never run on another card, so the engine keeps 16 there
-        { "Not NVIDIA:", "a graphics card of another make keeps 16." },
+        // 4 and 8 bit were never run on an AMD or Intel card. V126_VULKAN_4BIT off: 16 is kept on a card that is not
+        // NVIDIA. on: it gets the profile's precision, as run on one NVIDIA card through Vulkan
+        { "Not NVIDIA:", aidev_plan::defaults_in_use().vulkan_4bit
+              ? "a graphics card of another make gets the same default. That was tested on one\n"
+                "NVIDIA card driven through Vulkan, not on an AMD or Intel card."
+              : "a graphics card of another make keeps 16." },
         { "Example:", "aidevgen --model kiwi --chat-bits 16" },
     });
 }
@@ -730,11 +752,55 @@ std::string chat_bits_page() {
 std::string chats_page() {
     return help_page("--chats N     N chats at the same time", {
         "N     a whole number from 1 to " + std::to_string(aidev_plan::MAX_WORDS_PER_STEP),
+        "auto  2 when this PC has the memory for a second chat and stays as fast with it, else 1", // v1.2.6
     }, {
         { "Left out:", "1." },
         { "Speed:", "the chats share the speed of this PC." },
         { "Memory:", "every chat needs memory of its own. See aidevgen --help context." },
         { "Example:", "aidevgen --model kiwi --chats 2" },
+    });
+}
+
+// v1.2.6
+std::string chat_store_page() {
+    return help_page("--chat-store FOLDER     where finished chats are kept on the drive", {
+        pad("--chat-store FOLDER", 21) + "keeps them in this folder; it is made when it is not there",
+        pad("--chat-store off", 21) + "keeps nothing on the drive",
+    }, {
+        { "Left out:", "the folder chats, next to the files of the AI model that runs. aidevgen shows the full path when "
+                       "it starts, and so does aidevgen --dothemath." },
+        { "What for:", "a chat whose reply is finished is written to the drive, so its memory is free for another chat. "
+                       "When you go on with it, it is loaded. That is much faster than reading the whole chat again." },
+        { "Size:", "see aidevgen --help chat-store-size." },
+        { "Private:", "the files hold what was said in your chats. To remove them all, close aidevgen and delete the folder." },
+        { "Example:", "aidevgen --model kiwi --chat-store off" },
+    });
+}
+
+std::string chat_store_size_page() {
+    // decimal GB, as file managers show the files
+    const auto file = [](int tokens) { return download_size(chat_file_bytes(tokens, USUAL_CHAT_BITS)); };
+    return help_page("--chat-store-size N     the most drive space for finished chats", {
+        pad("--chat-store-size 20g", 25) + "20 GB",
+        pad("--chat-store-size 500m", 25) + "500 MB",
+    }, {
+        // chat_store_limit() in launcher-options.cpp
+        { "Left out:", "what is free on that drive at the start, less 16 GB or a tenth of the drive, whichever is more." },
+        { "One chat:", "about " + file(8 * 1024) + " for a full 8k chat and " + file(64 * 1024) + " for a full 64k chat, with the "
+                       "usual 4 bit chat memory. These are estimates." },
+        { "Full:", "aidevgen deletes no chat by itself. A chat that finds no room is not written; it is read again when you "
+                   "go on with it. That is slower, and nothing is lost." },
+        { "Folder:", "see aidevgen --help chat-store." },
+        { "Example:", "aidevgen --model kiwi --chat-store-size 20g" },
+    });
+}
+
+std::string self_measure_page() {
+    return help_page("--self-measure     with --json: runs the short speed check at a first start too", {}, {
+        { "Left out:", "with --json a first start runs no speed check, so that an app does not have to wait for it." },
+        { "What for:", "the speeds that aidevgen shows are then corrected by what this PC really does." },
+        { "Without:", "without --json the check runs by itself, so the option changes nothing there." },
+        { "Example:", "aidevgen --model kiwi --self-measure --no-browser --json" },
     });
 }
 
@@ -797,15 +863,18 @@ std::string json_page() {
 }
 
 std::string help_help_page() {
-    std::string pages;
-    for (const char * t : TOPICS) {
-        pages += (pages.empty() ? "" : ", ") + std::string(t);
+    std::string pages; // the line of v1.2.5
+    std::string later;
+    for (size_t i = 0; i < sizeof(TOPICS) / sizeof(TOPICS[0]); ++i) {
+        std::string & line = i < FIRST_TOPICS ? pages : later;
+        line += (line.empty() ? "" : ", ") + std::string(TOPICS[i]);
     }
     return help_page("--help     shows all options", {
         "--help          all options on one page",
         "--help NAME     the page of one option",
     }, {
         { "Left out:", "aidevgen starts." },
+        { "New pages:", later + "." },
         { "Pages:", pages + "." },
         { "Example:", "aidevgen --help model" },
     });
@@ -1014,6 +1083,15 @@ std::string help_topic_text(const std::string & topic) {
     if (t == "chat-bits") {
         return chat_bits_page();
     }
+    if (t == "chat-store") {
+        return chat_store_page();
+    }
+    if (t == "chat-store-size") {
+        return chat_store_size_page();
+    }
+    if (t == "self-measure") {
+        return self_measure_page();
+    }
     return "";
 }
 
@@ -1129,14 +1207,15 @@ std::string answer_text(const setup & s) {
 std::string start_text(const setup & s) {
     std::string speed = "There is no speed estimate for this setup.";
     if (s.est_tok_s > 0) {
-        speed = speed_words(s) + (s.chats > 1 ? " for all " + std::to_string(s.chats) + " chats together" : "") + " (estimate).";
+        const int chats = chats_started(s);
+        speed = speed_words(s) + (chats > 1 ? " for all " + std::to_string(chats) + " chats together" : "") + " (estimate).";
         speed[0] = (char) std::toupper((unsigned char) speed[0]);
     }
     std::string out = "Starting " + setup_title(s) + ".";
     for (const std::string & line : { speed + " " + download_text(s), remembers_text(s) }) {
         out += line.empty() ? "" : "\n" + wrap(line);
     }
-    return out;
+    return out + (s.chat_store_dir.empty() ? "" : "\n" + chat_store_text(s)); // v1.2.6
 }
 
 std::string download_first_text(const setup & s) {
@@ -1163,8 +1242,38 @@ std::string chat_nearly_full_text(int used, int limit) {
            " tokens). Start a new chat soon, or start aidevgen with a larger --context.";
 }
 
+// v1.2.6: with several chats open the full one need not be the one a person looks at, so it does not say "this chat"
 std::string chat_full_text(int limit) {
-    return "This chat is full (" + number_text(limit) + " tokens). Start a new chat, or start aidevgen with a larger --context.";
+    return "A chat is full (" + number_text(limit) + " tokens) and its reply was cut. With several chats open it may not be "
+           "the one on screen. Start a new chat there, or start aidevgen with a larger --context.";
+}
+
+// "134.7 GB"; "500 MB" below 1 GB
+static std::string store_size_words(uint64_t bytes) {
+    if (bytes < aidev_plan::GiB) {
+        return std::to_string((long long) (bytes / aidev_plan::MiB)) + " MB";
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.1f GB", (double) bytes / (double) aidev_plan::GiB);
+    return buf;
+}
+
+std::string chat_store_text(const setup & s) {
+    if (s.chat_store_dir.empty()) {
+        return "";
+    }
+    // the folder on a line of its own and as it is: it is there to be found and copied
+    return "Finished chats are kept on the drive, up to " +
+           store_size_words((uint64_t) s.chat_store_limit_mb * aidev_plan::MiB) + ", in this folder:\n" + s.chat_store_dir;
+}
+
+std::string chat_store_small_text(const setup & s) {
+    if (s.chat_store_dir.empty() || !s.chat_store_small) {
+        return "";
+    }
+    return wrap("The drive space for finished chats (" + store_size_words((uint64_t) s.chat_store_limit_mb * aidev_plan::MiB) +
+                ") is smaller than one full chat (about " + store_size_words(chat_file_bytes(chat_tokens_kept(s), s.chat_bits)) +
+                "), so a long chat is not kept there; free space on the drive, or choose another folder with --chat-store.");
 }
 
 bool shows_screen(const cli_request & req, bool console) {
@@ -1220,11 +1329,16 @@ std::string screen_text(const pc_facts & pc, const plan_result & plan) {
         out += "   " + answer_line(s) + "\n"; // not wrapped, so that its column stays
     }
     add(changed_place_text(s));
-    if (s.chats > 1) {
-        add(std::to_string(s.chats) + " chats at the same time. The speed is for all of them together.");
+    if (chats_started(s) > 1) {
+        add(std::to_string(chats_started(s)) + " chats at the same time. The speed is for all of them together.");
     }
     add(download_text(s));
     add(remembers_text(s));
+    if (!s.chat_store_dir.empty() && s.ans != answer::cannot_run) { // v1.2.6
+        std::string store = chat_store_text(s);
+        store.insert(store.find('\n') + 1, "   "); // not wrapped: a folder is one piece
+        out += "   " + store + "\n";
+    }
     out += "   Same as typing:  " + short_command(pc, s) + "\n";
     return out + "\n" + KEYS;
 }
@@ -1246,6 +1360,10 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         return out + "\n" + NOTHING + "Start aidevgen with no options to let it pick.";
     }
     const setup & any = plan.setups.front(); // the chats are the same in every setup, their length unless --context auto
+    const int  any_chats  = chats_started(any);
+    // v1.2.6: with --chats auto each setup has its own number of chats
+    const bool own_chats  = std::any_of(plan.setups.begin(), plan.setups.end(),
+                                        [any_chats](const setup & s) { return chats_started(s) != any_chats; });
     const bool own_length = std::any_of(plan.setups.begin(), plan.setups.end(),
                                         [&any](const setup & s) { return s.context != any.context; });
     if (own_length) {
@@ -1253,9 +1371,9 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
     } else if (any.context != aidev_plan::DEFAULT_CONTEXT) {
         // the GB are those of the best setup; another one may keep its chat memory elsewhere or in another precision
         const setup & best = plan.recommended >= 0 ? plan.setups[(size_t) plan.recommended] : any;
-        const auto    size = [](const setup & s) { return chat_gb(s.context, s.chats, s.chat_bits, on_card(s)); };
+        const auto    size = [](const setup & s) { return chat_gb(chat_tokens_kept(s), chats_started(s), s.chat_bits, on_card(s)); };
         out += wrap("Chat length: " + aidev_plan::context_text(any.context) + " (" + context_words(any.context) + ")" +
-                    (any.chats > 1 ? " for each of " + std::to_string(any.chats) + " chats" : "") + ". It takes about " +
+                    (chats_started(best) > 1 ? " for each of " + std::to_string(chats_started(best)) + " chats" : "") + ". It takes about " +
                     size(best) + " of memory" +
                     (any.context > aidev_plan::DEFAULT_CONTEXT ? ", so less is left for speed." : ".")) + "\n";
         for (const int i : table_order(plan)) {
@@ -1263,6 +1381,17 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
                 out += "That is for the first setup below; others can take more or less.\n";
                 break;
             }
+        }
+    }
+
+    // v1.2.6: the folder for finished chats. with the folder of --chat-store it is the same for every setup
+    const setup & first = plan.recommended >= 0 && plan.recommended < (int) plan.setups.size() ?
+                          plan.setups[(size_t) plan.recommended] : any;
+    if (!first.chat_store_dir.empty()) {
+        out += chat_store_text(first) + "\n";
+        if (std::any_of(plan.setups.begin(), plan.setups.end(),
+                        [&first](const setup & s) { return s.chat_store_dir != first.chat_store_dir; })) {
+            out += "That is for the first setup below; every AI model has a folder of its own.\n";
         }
     }
 
@@ -1275,6 +1404,10 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
             t += text.empty() ? "" : wrap(text, indent, indent.size()) + "\n";
         };
         note(speed_mark(s));
+        if (own_chats && chats_started(s) > 1) {
+            note(std::to_string(chats_started(s)) + " chats at the same time. The speed is for all of them together.");
+        }
+        note(looks_back_text(s));
         note(full_chat_text(s));
         if (s.ans != answer::full_speed) {
             t += indent + answer_line(s) + "\n";
@@ -1379,8 +1512,8 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
 
     out += shown(measured_here) ? "\nSpeeds are estimates unless marked measured on this PC. A token is a piece of a word."
                                 : "\nSpeeds are estimates. A token is a piece of a word.";
-    if (any.chats > 1) {
-        out += "\nThe speed is for all " + std::to_string(any.chats) + " chats together.";
+    if (any_chats > 1 && !own_chats) {
+        out += "\nThe speed is for all " + std::to_string(any_chats) + " chats together.";
     }
     if (shown([](const setup & s) { return std::max(s.context, s.longest_chat) > MEASURED_CONTEXT; })) {
         out += "\nChats longer than " + aidev_plan::context_text(MEASURED_CONTEXT) + " are not measured by us.";
