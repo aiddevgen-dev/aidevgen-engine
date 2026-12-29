@@ -32,6 +32,7 @@ std::string card_vendor_from_name(const std::string & description);
 struct card_probe {
     aidev_plan::probe_state   state = aidev_plan::probe_state::not_run;
     std::vector<hw_info::gpu> gpus;     // as parse_list_devices() gives them (integrated cards left out)
+    std::vector<hw_info::gpu> other_gpus; // v1.2.7: the rest of the list, as parse_other_devices() gives it
     std::string               message;  // one plain sentence for the user; "" = nothing to say
     std::vector<std::string>  unusable_devices; // "-dev" names the output says this build cannot use
 };
@@ -72,7 +73,8 @@ std::vector<hw_info::gpu> usable_gpus(const std::vector<hw_info::gpu> & gpus,
                                       const std::vector<aidev_plan::card_fact> & cards);
 
 // everything the plan needs, from what the launcher detected. ram_free / drive_read_mib_s / drive_free
-// are 0 when not known. downloads_known / downloaded are left unset: see find_downloads()
+// are 0 when not known. downloads_known / downloaded are left unset: see find_downloads().
+// v1.2.7: cards holds probe.other_gpus too. without them it is, in this order, the list of v1.2.6
 aidev_plan::pc_facts make_pc_facts(const hw_info & hw, const card_probe & probe, uint64_t ram_free,
                                    double drive_read_mib_s, uint64_t drive_free, bool windows);
 
@@ -118,8 +120,10 @@ bool parse_card_counter_instance(const std::string & instance, uint64_t & luid, 
 // puts it into the facts: commit_limit / commit_used, and in every card that can be matched with certainty
 // mem_free = the smaller of the card check's number and (card total - what all programs hold), 1 MiB for a card
 // that is full. a card that cannot be matched, or with an answer that makes no sense, keeps its number. returns
-// the lines for the log
+// the lines for the log. v1.2.7: a card that shares the RAM is left out: the counter knows only memory of a card's own
 std::vector<std::string> apply_system_memory(aidev_plan::pc_facts & facts, const system_memory & m);
+// v1.2.7: true when a card in the facts has its own memory, so that the counter has something to say about it
+bool has_card_memory(const aidev_plan::pc_facts & facts);
 
 // runs `read` on its own thread and waits at most limit_ms. false: no answer in time, `out` is untouched and
 // the thread is left to end by itself

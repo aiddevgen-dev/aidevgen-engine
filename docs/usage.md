@@ -6,12 +6,12 @@ is expected to work but was not measured. **The Linux build has no speed measure
 has only been functionally tested by running it in a clean Ubuntu 22.04 container, not benchmarked.
 
 **Which version do I have?** Run `llama-server.exe --version` (Linux: `./llama-server --version`) in the aidevgen folder.
-This guide describes the **current release, v1.2.6**. It is the one to use. v1.2.5 was released at the same
-time, and v1.2.6 holds everything in it. What the guide marks "v1.2.6" does **not** exist on v1.2.5 or older,
-and what it marks "v1.2.5" does **not** exist on v1.2.4
+This guide describes the **current release, v1.2.7**. It is the one to use. It holds everything of v1.2.6 and
+v1.2.5. What the guide marks "v1.2.7" does **not** exist on v1.2.6 or older, what it marks "v1.2.6" does **not**
+exist on v1.2.5 or older, and what it marks "v1.2.5" does **not** exist on v1.2.4
 or older. Anywhere it says "needs v1.2.4", that behavior does not exist on v1.2.3prod or older; where it
 says "as of v1.2.2" or "requires v1.2.2", it does not exist on a build older than v1.2.2. If `--version`
-doesn't print `aidevgen: 1.2.6` or newer,
+doesn't print `aidevgen: 1.2.7` or newer,
 download the [latest release](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest) to get it.
 On **v1.2.3** (without "prod"), the Kiwi and Durian models could download the small drafter file
 instead of the model; v1.2.3prod and newer fix that.
@@ -130,7 +130,7 @@ Examples:
   aidevgen --model kiwi --where cpu --profile balanced --context 64k
 
 Help on one option:   aidevgen --help model
-More options:         --threads N  --benchmark  --help
+More options:         --threads N  --benchmark  --library NAME  --help
 For apps:             --json  --no-browser  --port N  --self-measure
 Older options:        --exact  --force <plan>  --redetect
 ```
@@ -151,6 +151,10 @@ by name. Each model has its own page at [huggingface.co/aidevgen](https://huggin
 
 If the card cannot hold what `--where gpu` needs, aidevgen does not stop: it runs with the next setup down
 (hybrid, or the processor) and says so.
+
+From v1.2.7, on a PC whose only graphics are built-in or belong to another card library (OpenVINO excepted),
+`--where gpu` and `--where hybrid` use that graphics when the model can run there, as an untested card type (see
+[Other card types](#other-card-types-v127)).
 
 **Profile.** `--profile NAME`:
 
@@ -187,6 +191,8 @@ A value you type wins. With 4 or 8 bit, replies can differ in wording from 16 bi
 in our tests (chats up to 131k tokens). Until v1.2.5 a card that is not NVIDIA kept 16 bit. From v1.2.6 it
 gets the same default as an NVIDIA card; that was tested on one NVIDIA card driven through Vulkan, not on an
 AMD or Intel card.
+From v1.2.7, a card used through AMD ROCm, Intel SYCL, Apple Metal, OpenCL or OpenVINO keeps 16 bit unless you
+type a value. Built-in graphics through Vulkan follow the Vulkan default. None of these was run on a real device.
 From v1.2.6, where the processor alone or a graphics card alone does the work and the chat memory is 4 bit,
 aidevgen also keeps the memory of the part that guesses words ahead at 4 bit (before: 16). On the processor the
 replies stayed the same word for word in our test, at the same speed. With a card, replies can differ in wording
@@ -266,10 +272,72 @@ card, not on real small cards.
   adds the technical reason, the memory numbers and the full command under every choice.
 - `aidevgen --help model` explains one option. The pages are `model`, `where`, `profile`, `context`,
   `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`. From v1.2.6 the help also
-  covers the new options.
+  covers the new options, and from v1.2.7 `library`.
+- `--library NAME` (v1.2.7) takes only the cards of one card library (see
+  [Other card types](#other-card-types-v127)).
 - The older options `--exact`, `--force <plan>` and `--redetect` still work. `--threads N` and
   `--benchmark` work as before. From v1.2.5 what `--benchmark` measures is also saved on your PC, and
   `--dothemath` uses it: that choice shows the measured speed, and the other estimates are corrected with it.
+
+### Other card types (v1.2.7)
+
+Until v1.2.6 the launcher used NVIDIA cards (CUDA), Vulkan cards with their own memory, and the processor. In a
+package with another card library it ran on the processor, and the card was used only by starting `llama-server`
+by hand. From v1.2.7 the launcher also knows:
+
+- cards used through AMD ROCm, Intel SYCL, Intel OpenVINO, OpenCL (Snapdragon / Adreno graphics) and Apple Metal;
+- built-in (integrated) graphics that share the memory with the processor, through Vulkan, and Apple chips through
+  Metal.
+
+**None of these card types was run on a real device. All of them are untested.**
+
+Which card libraries are there depends on the download. The two tested downloads (Windows x64, Linux x64) hold
+CUDA and Vulkan, so there this matters for built-in graphics. The other libraries are in the UNTESTED packages
+for other systems.
+
+**Listed, not picked.** Such a card is listed and marked "untested card type": nobody at aidevgen has run it on
+such a card. It gets no speed estimate, and aidevgen does not pick it by itself.
+
+**Used when you ask.**
+
+| You type | What happens |
+|---|---|
+| `aidevgen --library NAME` | Only the cards of that card library are used. `NAME`: `cuda`, `vulkan`, `rocm`, `sycl`, `metal`, `opencl`, `openvino` |
+| `aidevgen --where gpu` | Such a card is also used when the PC has no other usable card (no NVIDIA card and no Vulkan card with its own memory). Not for OpenVINO |
+
+An OpenVINO card is used only with `--library openvino`. With no card for the library you name, the processor
+does the work, and aidevgen says so. `--library` cannot be used together with the older `--force`.
+
+An NVIDIA card that aidevgen uses through CUDA is a `cuda` card only: `--library vulkan` leaves it out and takes
+only other cards, for example built-in graphics. On a PC with only that NVIDIA card, `--library vulkan` therefore
+puts the work on the processor.
+
+**Not every model on every library.** Some card libraries (Metal, SYCL, OpenCL, OpenVINO) cannot compute the
+weight format of some models on the card. Then the processor does the work, and aidevgen says so.
+
+**Shared memory.** Where the graphics share the memory with the processor, aidevgen puts the whole model on the
+graphics or on the processor, never a part on each.
+
+**Measured on your PC.** `aidevgen --benchmark` with the same choices measures the setup. After that the measured
+speed is shown, and aidevgen can pick that setup by itself. A setup on an untested card type is not measured by
+itself when it first starts; only `--benchmark` measures it.
+
+**If the start on such a card fails,** aidevgen goes on with the processor. A `--benchmark` run tries nothing else.
+
+**Chat memory.** A card used through ROCm, SYCL, Metal, OpenCL or OpenVINO keeps 16 bit unless you type
+`--chat-bits`. Built-in graphics through Vulkan follow the Vulkan default.
+
+**OpenVINO.** aidevgen sets `GGML_OPENVINO_DEVICE` itself for that start; a value you set by hand is replaced.
+
+**On the screen.** `aidevgen --dothemath` lists the setups of untested card types that your PC has not measured in
+a last block, each with "not measured" and the command that starts it. `aidevgen --help library` explains the
+option, and `--help` lists `--library NAME` among the further options.
+
+**What behaves differently from v1.2.6.** With `--where gpu` or `--where hybrid` on a PC whose only graphics are
+built-in or belong to one of the new libraries (OpenVINO excepted), v1.2.6 put the work on the processor and said so. v1.2.7 uses that
+graphics when the model can run there, and the processor otherwise or when that start fails. Without `--where` and
+without `--library`, and as long as you have not measured an untested card, v1.2.7 picks exactly what v1.2.6
+picked. This was checked by comparing 3,248,000 plans of 10,150 made-up PCs: all identical.
 
 ### Chats (v1.2.6)
 
@@ -350,6 +418,13 @@ word costs on your PC, so the first start takes one short reply longer. `aidevge
 (X, Y, T and K are numbers), and `aidevgen-measured.txt` gets two more `setup` lines for each measured setup
 (with `est_tok_s=0.00`; older versions of aidevgen ignore them). Nothing uses these numbers to change a setup
 yet.
+
+### What was tested (v1.2.7)
+
+None of the new card types was run on a real device: no AMD card through ROCm, no Intel card through SYCL or
+OpenVINO, no Snapdragon graphics through OpenCL, no Mac, no built-in graphics. The tested downloads are still
+Windows x64 and Linux x64, checked on one PC with one NVIDIA RTX 3060. There is no speed figure for any untested
+card type.
 
 ### What was tested (v1.2.6)
 
@@ -761,7 +836,7 @@ because they're the closest real data point for 4-6 core PCs):
 - **Intel i5-7500T (4C/4T, 16 GB RAM, integrated graphics), 2026-12-17**: the closest real 4-core
   data point. The one-click launcher of that time refused to start on this PC because of its RAM
   (v1.2.4 does not refuse for RAM size), and the integrated GPU is correctly ignored (no discrete-GPU fallback exists for
-  it). Hand-run with Durian: **1.3-3.6 tok/s plain**, improving to **2.1 tok/s** with
+  it; from v1.2.7 aidevgen still does not pick it by itself, but you can ask for it, untested). Hand-run with Durian: **1.3-3.6 tok/s plain**, improving to **2.1 tok/s** with
   `AIDEV_RAM_TIER=auto AIDEV_EXPERT_PREFETCH=1` set (the low-memory flags from the section above —
   the RAM budget hit this engine's 256 MiB floor on this specific PC, so the improvement is modest).
   **This was before `--dld-profile`/`--mtp-override` existed** — not yet re-tested with either flag
@@ -903,6 +978,8 @@ aidevgen --model kiwi --where cpu --port 8090 --no-browser --json
 - `--self-measure` (v1.2.6): let aidevgen run its short speed check the first time it starts a setup, as it does
   for a person. The check runs before the `ready` line, so `ready` comes a little later that once. It adds no
   new event and no `speed` lines for the test's own replies.
+- `--library NAME` (v1.2.7): only the cards of one card library (see
+  [Other card types](#other-card-types-v127)).
 
 The events of `--json`. Words in capitals stand for values. The names are a promise from now on: new
 fields may be added later, none will be renamed.
@@ -946,6 +1023,29 @@ From v1.2.6 on Linux, inside a container with a memory or CPU limit, PC shows th
 `cores` and has two more fields, `ram_host_gb` and `cores_host`, for the PC around the container. Without a
 limit these two fields are not there. `longest_chat` can be lower than `context`: the chat then goes on by
 forgetting, as described above.
+
+From v1.2.7 the launcher can also use other card types (see [Other card types](#other-card-types-v127); none of
+them was run on a real device). Four new fields tell your program about them. Each is written only where it says
+something:
+
+| Field | Where | When it is written | When it is absent |
+|---|---|---|---|
+| `shared_memory` (`true` or `false`) | At the end of a card in `cards` | On every card of the list, when the list holds at least one card of an untested type | It is `false` |
+| `tested` (`true` or `false`) | At the end of a card in `cards` | As `shared_memory` | It is `true` |
+| `untested_card` (`true` or `false`) | At the end of a SETUP | On a setup that uses an untested card type or a card that shares the memory. In `choices`, on every setup as soon as one setup has them | It is `false` |
+| `shared_card` (`true` or `false`) | At the end of a SETUP | As `untested_card` | It is `false` |
+
+- On a PC without such a card the output is the same as in v1.2.6, byte for byte.
+- On a PC with built-in graphics or a card of another library, `cards` holds more entries than before and the
+  `choices` list holds more setups, at its end. Do not expect one card or a fixed number of setups.
+- `backend` of a card can also be `ROCm`, `SYCL`, `Metal`, `OpenCL` or `OpenVINO`.
+- `tested` `true` means a kind of card that v1.2.6 already used (NVIDIA through CUDA, or a card with its own memory
+  through Vulkan). It does not mean that we ran your card: AMD and Intel cards were not tried by us.
+- `speed_estimate` is `0.0` for a setup on an untested card type that this PC has not measured, and the `command`
+  of such a setup ends with `--library NAME`.
+- No event, field or exit code was renamed or removed. A wrong `--library` name ends with exit code 2, like every
+  wrong option value: "--library needs cuda, vulkan, rocm, sycl, metal, opencl or openvino." `--library` cannot be
+  used together with the older `--force`.
 
 - `aidevgen --dothemath --json` prints exactly one line, `{"event":"choices","pc":PC,"setups":[...]}`,
   and stops with exit code 0. Each entry of `setups` is a SETUP with two more fields: `"n"` (its number,

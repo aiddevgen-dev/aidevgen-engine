@@ -240,4 +240,140 @@ std::string chat_gb_text(int tokens, int chats, int chat_bits, bool on_card) {
     return gb_text((int64_t) chat_memory_mib(tokens, chat_bits, on_card) * (chats < 1 ? 1 : chats));
 }
 
+//
+// v1.2.7: the card libraries
+//
+
+// in the order aidevgen prefers them where a PC has cards of several: the two that v1.2.6 planned first, then the
+// libraries of the card makers, OpenVINO last (it is planned only when asked for by name)
+const std::vector<std::string> & libraries() {
+    static const std::vector<std::string> v = { "CUDA", "Vulkan", "ROCm", "SYCL", "Metal", "OpenCL", "OpenVINO" };
+    return v;
+}
+
+static std::string lower_ascii(std::string s) {
+    for (char & c : s) {
+        c = c >= 'A' && c <= 'Z' ? (char) (c - 'A' + 'a') : c;
+    }
+    return s;
+}
+
+std::string library_option(const std::string & backend) {
+    for (const auto & l : libraries()) {
+        if (l == backend) {
+            return lower_ascii(l);
+        }
+    }
+    return "";
+}
+
+std::string library_of_option(const std::string & typed) {
+    const std::string t = lower_ascii(typed);
+    for (const auto & l : libraries()) {
+        if (lower_ascii(l) == t) {
+            return l;
+        }
+    }
+    return "";
+}
+
+namespace {
+
+struct model_formats {
+    const char * id;
+    const char * experts;
+    const char * guess_experts;
+};
+const model_formats MODEL_FORMATS[] = {
+#define AIDEV_MODEL_FORMATS(id_, experts_, guess_) { #id_, experts_, guess_ },
+#include "aidev-model-formats.inc"
+#undef AIDEV_MODEL_FORMATS
+};
+
+// the formats of experts that each library computes on the card. sources: the library's own document in docs/backend
+// (OPENCL.md "DataType Supports", column MoE; OPENVINO.md "Supported Model Precisions") and, for Metal and SYCL, the
+// formats their source names. none of it was run by us on such a card: these setups are marked untested
+const char * const K_AND_I_FORMATS = "Q2_K,Q3_K,Q4_K,Q5_K,Q6_K,Q8_0,Q4_0,Q4_1,Q5_0,Q5_1,"
+                                     "IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_XS,IQ4_NL";
+const char * const OPENCL_NEW_CHIP_FORMATS = "Q4_0,Q8_0,Q4_1,Q5_0,Q5_1,Q4_K,Q5_K,Q6_K,IQ1_M,IQ4_XS,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S";
+const char * const OPENVINO_FORMATS = "Q4_0,Q4_1,Q4_K,Q5_0,Q5_1,Q5_K,Q6_K,Q8_0,Q2_0,Q3_K,IQ4_NL,IQ4_XS,IQ3_XXS,IQ3_S";
+
+std::vector<std::string> split_list(const char * list) {
+    std::vector<std::string> v;
+    std::string cur;
+    for (const char * c = list; ; ++c) {
+        if (*c == ',' || *c == 0) {
+            if (!cur.empty()) {
+                v.push_back(cur);
+            }
+            cur.clear();
+            if (*c == 0) {
+                break;
+            }
+        } else {
+            cur += *c;
+        }
+    }
+    return v;
+}
+
+// the first format of `needed` that `known` does not hold; "" = all are there
+std::string first_missing(const char * needed, const char * known) {
+    const std::vector<std::string> have = split_list(known);
+    for (const auto & f : split_list(needed)) {
+        bool found = false;
+        for (const auto & h : have) {
+            found = found || h == f;
+        }
+        if (!found) {
+            return f;
+        }
+    }
+    return "";
+}
+
+} // namespace
+
+std::string card_cannot_run(const card_fact & c, const model_row & m) {
+    if (c.backend == "CUDA" || c.backend == "Vulkan") {
+        return ""; // as v1.2.6 planned them
+    }
+    const model_formats * f = nullptr;
+    for (const auto & row : MODEL_FORMATS) {
+        if (m.id == row.id) {
+            f = &row;
+        }
+    }
+    if (f == nullptr) {
+        return "The weight formats of " + m.name + " are not listed for the " + c.backend + " library, so it runs on the processor here.";
+    }
+    if (c.backend == "ROCm") {
+        return ""; // the NVIDIA code, compiled for AMD cards: every format of it
+    }
+    const char * known = K_AND_I_FORMATS; // Metal, SYCL
+    if (c.backend == "OpenCL") {
+        if (c.chip != "adreno-a8x" && c.chip != "adreno-x") {
+            return "The OpenCL library computes a model of this kind on the card only on Adreno 8xx, X1 and X2 chips, so " + m.name +
+                   " runs on the processor here.";
+        }
+        known = OPENCL_NEW_CHIP_FORMATS;
+    } else if (c.backend == "OpenVINO") {
+        known = OPENVINO_FORMATS;
+    } else if (c.backend != "Metal" && c.backend != "SYCL") {
+        return "The card library " + c.backend + " is not known to this version, so " + m.name + " runs on the processor here.";
+    }
+    std::string missing = first_missing(f->experts, known);
+    if (missing.empty()) {
+        missing = first_missing(f->guess_experts, known);
+    }
+    if (missing.empty()) {
+        return "";
+    }
+    if (missing == "PTQ1_S") {
+        return m.name + "'s weight format is computed on the card only by NVIDIA cards and by AMD cards through ROCm, so it runs on the processor here.";
+    }
+    return "The " + c.backend + " library cannot compute the weight format " + missing + " of " + m.name +
+           "'s experts on the card, so it runs on the processor here.";
+}
+
 } // namespace aidev_plan

@@ -1912,6 +1912,659 @@ static void test_guess_by_price_in_the_plan() {
     all_later_defaults_off();
 }
 
+//
+// v1.2.7: the cards of the other libraries, and cards that share the RAM
+//
+
+static card_fact any_card(const char * library, const char * dev, double gib, bool shared, const char * chip = "", const char * setting = "") {
+    card_fact c;
+    c.backend        = library;
+    c.dev_name       = dev;
+    c.mem_total      = (uint64_t) (gib * 1024) * MiB;
+    c.mem_free       = c.mem_total;
+    c.shared_memory  = shared;
+    c.chip           = chip;
+    c.engine_setting = setting;
+    if (c.backend == "CUDA") {
+        c.vendor        = "nvidia";
+        c.nvidia_series = 30;
+        c.mem_free     -= 860 * MiB;
+    }
+    return c;
+}
+
+static pc_facts pc_of(int ram_gb, bool windows, const std::vector<card_fact> & cards) {
+    pc_facts pc = test_pc();
+    pc.ram_total        = ram_gb * GiB - (windows ? 200 * MiB : 0);
+    pc.ram_free         = pc.ram_total / 2;
+    pc.cores            = 10;
+    pc.logical          = 10;
+    pc.drive_read_mib_s = 0;
+    pc.windows          = windows;
+    pc.cards            = cards;
+    return pc;
+}
+
+static pc_facts tested_only(const pc_facts & pc) {
+    pc_facts some = pc;
+    some.cards.erase(std::remove_if(some.cards.begin(), some.cards.end(), [](const card_fact & c) { return !card_tested(c); }), some.cards.end());
+    return some;
+}
+
+static const setup & picked(const plan_result & r) {
+    static const setup none;
+    CHECK(r.recommended == 0 && !r.setups.empty());
+    return r.setups.empty() ? none : r.setups[0];
+}
+
+// the card setups of the untested types as "model place backend" in the order of the list
+static std::vector<std::string> untested_rows(const plan_result & r) {
+    std::vector<std::string> v;
+    for (const setup & s : r.setups) {
+        if (s.untested_card) {
+            v.push_back(s.model + " " + place_word(s.where) + " " + s.backend);
+        }
+    }
+    return v;
+}
+static std::vector<std::string> sorted(std::vector<std::string> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+// what every setup of an untested card must be, whatever was typed
+static void check_untested_rows(const pc_facts & pc, const user_choice & c, const plan_result & r) {
+    bool after = false; // a setup that nobody measured was seen: none of a tested card may follow, unless a card was asked for
+    for (const setup & s : r.setups) {
+        if (!s.untested_card) {
+            CHECK(!after || !c.library.empty() || c.where == place::gpu || c.where == place::hybrid);
+            CHECK(!s.shared_card && !s.no_host && s.engine_env.empty());
+            continue;
+        }
+        after = after || s.speed_source != "measured";
+        const auto card = std::find_if(pc.cards.begin(), pc.cards.end(), [&](const card_fact & o) {
+            return o.backend == s.backend && !s.devices.empty() && o.dev_name == s.devices[0];
+        });
+        CHECK(card != pc.cards.end());
+        if (card == pc.cards.end()) {
+            continue;
+        }
+        const bool shared = card->shared_memory || s.backend == "OpenVINO";
+        CHECK(!card_tested(*card) && card->usable && card_cannot_run(*card, M(s.model.c_str())).empty());
+        CHECK(s.where == place::gpu || s.where == place::hybrid);
+        CHECK(!s.tested_kind && !s.poll0 && (s.profile == "balanced" || !c.profile.empty()));
+        CHECK(s.speed_source == "measured" || (s.speed_source == "estimate" && s.est_tok_s == 0 && s.est_tok_s_full_chat == 0 && s.est_read_tok_s == 0));
+        CHECK(s.est_tok_s_plan > 0); // what a benchmark row is compared with, else the row would not count
+        CHECK(estimate_tok_s(s, pc, M(s.model.c_str()), P(s.profile.c_str())) == 0 && estimate_read_tok_s(s, pc, M(s.model.c_str()), P(s.profile.c_str())) == 0);
+        CHECK(s.chat_bits_typed || s.backend == "Vulkan" || s.chat_bits == 16);
+        CHECK(s.shared_card == shared && s.no_host == (shared && (s.backend == "Vulkan" || s.backend == "ROCm")));
+        CHECK(!shared || (s.where == place::gpu && s.experts_on_card && s.card_cache_mib == 0 && !s.model_mapped && !s.ram_tier && s.cpu_share == 0 &&
+                          s.ram_for_full_speed <= pc.ram_total && !s.chat_over_ram));
+        CHECK(s.model != "ternberry" || s.backend == "ROCm" || s.backend == "Vulkan");
+        CHECK(s.engine_env.size() == (s.backend == "OpenVINO" ? 1u : 0u) && (s.backend != "OpenVINO" || c.library == "OpenVINO"));
+        CHECK(s.engine_env.empty() || (s.engine_env[0].first == "GGML_OPENVINO_DEVICE" && s.engine_env[0].second == card->engine_setting));
+        CHECK(c.library.empty() || s.backend == c.library);
+        CHECK(!s.reason.empty() && s.reason.back() == '.' && !has(s.reason, "  "));
+        // the next start after a failed one
+        const std::vector<setup> steps = step_down(pc, M(s.model.c_str()), P(s.profile.c_str()), s);
+        CHECK(steps.size() == 1 && steps[0].where == place::cpu && !steps[0].untested_card);
+    }
+}
+
+static plan_result checked(const pc_facts & pc, const user_choice & c) {
+    const plan_result r = make_plan(pc, c);
+    check_untested_rows(pc, c, r);
+    // a library was typed, and one of its cards can run a model that aidevgen may pick: that card, not the processor. a chat that
+    // goes on past its memory never decides the model (v1.2.6), so without a typed model only a whole chat counts
+    const bool can = std::any_of(r.setups.begin(), r.setups.end(), [&](const setup & s) {
+        return s.untested_card && s.ans < answer::very_slow && (s.experts_on_card || s.card_cache_mib > 0) && (!c.model.empty() || (M(s.model.c_str()).auto_pick && s.chat_length == 0));
+    });
+    CHECK(c.library.empty() || r.setups.empty() || !can || r.setups[0].untested_card || (r.setups[0].backend != "CPU" && c.library == "Vulkan"));
+    return r;
+}
+
+struct odd_pc {
+    const char *             name;
+    pc_facts                 pc;
+    std::string              library;       // --library in the test
+    std::string              usual;         // backend of the pick with nothing typed
+    std::string              on_gpu;        // backend of the pick with --where gpu
+    std::string              by_library;    // backend of the pick with --library
+    std::vector<std::string> rows;          // the setups of untested cards with nothing typed, sorted
+    std::vector<std::string> library_rows;  // with --library, sorted
+};
+
+static std::vector<odd_pc> odd_pcs() {
+    const auto metal = [](double gib) { return any_card("Metal", "MTL0", gib, true); };
+    const auto arc   = any_card("SYCL", "SYCL0", 16, false);
+    const auto chip  = [](const char * name) { return any_card("OpenCL", "GPUOpenCL", 30, true, name); };
+    const auto on    = [](const char * library, std::vector<std::string> v) {
+        for (auto & s : v) {
+            s += std::string(" ") + library;
+        }
+        return sorted(v);
+    };
+    const std::vector<std::string> everywhere = { "mango gpu", "mango hybrid", "cherry gpu", "cherry hybrid", "kiwi gpu", "kiwi hybrid",
+                                                  "durian gpu", "durian hybrid", "ternberry gpu", "ternberry hybrid" };
+    const auto mac  = on("Metal", { "mango gpu", "cherry gpu", "kiwi gpu", "durian gpu" });
+    const auto igpu = on("Vulkan", { "kiwi gpu", "ternberry gpu" });
+    const auto all_vulkan = on("Vulkan", { "mango gpu", "cherry gpu", "kiwi gpu", "durian gpu", "ternberry gpu" });
+    const auto rocm = on("ROCm", everywhere);
+    const auto snap = on("OpenCL", { "mango gpu", "durian gpu" });
+    return {
+        { "(i) Mac 64 GB", pc_of(64, false, { metal(48) }), "Metal", "CPU", "Metal", "Metal", mac, mac },
+        { "(ii) Mac 16 GB", pc_of(16, false, { metal(10.6) }), "Metal", "CPU", "CPU", "CPU", {}, {} },
+        { "(iii) built-in Vulkan", pc_of(32, true, { any_card("Vulkan", "Vulkan0", 16, true) }), "Vulkan", "CPU", "Vulkan", "Vulkan", igpu, igpu },
+        { "(iv) RTX 3060 + built-in", pc_of(64, true, { any_card("CUDA", "CUDA0", 12, false), any_card("Vulkan", "Vulkan0", 32, true) }), "Vulkan",
+          "CUDA", "CUDA", "Vulkan", all_vulkan, all_vulkan },
+        { "(v) ROCm 24 GB", pc_of(64, false, { any_card("ROCm", "ROCm0", 24, false) }), "ROCm", "CPU", "ROCm", "ROCm", rocm, rocm },
+        { "(vi) ROCm and Vulkan", pc_of(64, true, { any_card("ROCm", "ROCm0", 24, false), any_card("Vulkan", "Vulkan0", 24, false) }), "ROCm",
+          "Vulkan", "Vulkan", "ROCm", rocm, rocm },
+        { "(vii) adreno-x", pc_of(32, true, { chip("adreno-x") }), "OpenCL", "CPU", "OpenCL", "OpenCL", snap, snap },
+        { "(viii) adreno-old", pc_of(32, true, { chip("adreno-old") }), "OpenCL", "CPU", "CPU", "CPU", {}, {} },
+        { "(ix) OpenVINO + Arc", pc_of(32, false, { any_card("OpenVINO", "OPENVINO0", 30, true, "", "GPU"), arc }), "OpenVINO", "CPU", "SYCL", "OpenVINO",
+          on("SYCL", { "kiwi gpu", "kiwi hybrid", "mango hybrid", "cherry hybrid", "durian hybrid" }), on("OpenVINO", { "mango gpu", "cherry gpu" }) },
+    };
+}
+
+static void test_odd_pcs() {
+    for (const bool as_published : { false, true }) {
+        if (as_published) {
+            defaults_in_use() = later_defaults();
+        }
+        for (const odd_pc & t : odd_pcs()) {
+            const int  before = g_failed;
+            const auto old    = [&](const user_choice & c) { return make_plan(tested_only(t.pc), c); };
+
+            // nothing typed: the plan of the cards that v1.2.6 knew, and the others after it
+            user_choice c;
+            plan_result r = checked(t.pc, c);
+            CHECK_EQ_STR(picked(r).backend, t.usual);
+            CHECK(same_all(picked(r), picked(old(c))) && !picked(r).untested_card);
+            CHECK(sorted(untested_rows(r)) == t.rows);
+            CHECK(r.setups.size() == old(c).setups.size() + t.rows.size());
+
+            // the processor: no card is named at all
+            c.where = place::cpu;
+            CHECK(same_plan(checked(t.pc, c), old(c)));
+
+            // the card
+            c.where = place::gpu;
+            r       = checked(t.pc, c);
+            CHECK_EQ_STR(picked(r).backend, t.on_gpu);
+            CHECK(picked(r).untested_card == (t.on_gpu != "CPU" && t.on_gpu != "CUDA" && t.name != std::string("(vi) ROCm and Vulkan")));
+            for (const setup & s : r.setups) {
+                CHECK(s.untested_card || s.where != place::cpu || (s.changed_where && s.reason.find("No graphics card") == std::string::npos));
+            }
+
+            // card + processor. on shared memory everything goes to one place, and it says why
+            c.where = place::hybrid;
+            r       = checked(t.pc, c);
+            CHECK_EQ_STR(picked(r).backend, t.on_gpu);
+            for (const setup & s : r.setups) {
+                CHECK(!s.shared_card || (s.changed_where && has(s.reason, "A split between card and processor is slower there")));
+            }
+
+            // --library: this library's cards and the processor
+            c         = user_choice();
+            c.library = t.library;
+            r         = checked(t.pc, c);
+            CHECK_EQ_STR(picked(r).backend, t.by_library);
+            CHECK(sorted(untested_rows(r)) == t.library_rows);
+            CHECK(r.setups.size() == models().size() + t.library_rows.size());
+            for (const setup & s : r.setups) {
+                CHECK(s.backend == "CPU" || s.backend == t.library);
+                // the processor's row says why the card does not run the model
+                const bool there = std::any_of(r.setups.begin(), r.setups.end(), [&](const setup & o) { return o.model == s.model && o.untested_card; });
+                const bool says  = has(s.reason, "so it runs on the processor here.") || has(s.reason, "runs on the processor here.") ||
+                                   has(s.reason, "so the processor runs it.");
+                CHECK(s.where != place::cpu || (!s.changed_where && says == !there));
+            }
+            user_choice same = c;
+            same.library     = library_option(t.library); // as typed, "metal"
+            CHECK(same_plan(make_plan(t.pc, same), r));
+
+            // one model with the library: that model, whatever it runs on
+            for (const auto & m : models()) {
+                c.model = m.id;
+                r       = checked(t.pc, c);
+                const bool there = std::any_of(t.library_rows.begin(), t.library_rows.end(), [&](const std::string & s) { return s.find(m.id + " ") == 0; });
+                CHECK(picked(r).model == m.id && picked(r).untested_card == there);
+                c.where = place::gpu;
+                CHECK(picked(checked(t.pc, c)).untested_card == there);
+                c.where = place::any;
+            }
+            // longer chats, more chats, a typed precision
+            for (int context : { 65536, 1048576 }) {
+                for (const auto & l : { std::string(), t.library }) {
+                    for (place w : { place::any, place::gpu, place::hybrid }) {
+                        user_choice o;
+                        o.library = l;
+                        o.where   = w;
+                        o.context = context;
+                        checked(t.pc, o);
+                        o.chats = 2;
+                        checked(t.pc, o);
+                        o.chats      = 0;
+                        o.chats_auto = true;
+                        checked(t.pc, o);
+                        o.chats_auto = false;
+                        o.chat_bits  = 4;
+                        for (const setup & s : checked(t.pc, o).setups) {
+                            CHECK(s.chat_bits == 4);
+                        }
+                        o.context_auto = true;
+                        checked(t.pc, o);
+                    }
+                }
+            }
+            if (g_failed != before) {
+                fprintf(stderr, "  ^ on %s%s\n", t.name, as_published ? ", with the published defaults" : "");
+            }
+        }
+        all_later_defaults_off();
+    }
+}
+
+// the order between groups: the plan, then a separate card before built-in graphics, then the order of libraries()
+static void test_order_of_groups() {
+    const pc_facts pc = pc_of(64, true, { any_card("SYCL", "SYCL1", 30, true), any_card("Vulkan", "Vulkan1", 30, true), any_card("SYCL", "SYCL0", 16, false),
+                                          any_card("ROCm", "ROCm0", 24, false), any_card("CUDA", "CUDA0", 12, false) });
+    user_choice c;
+    const auto groups = [](const plan_result & r) {
+        std::vector<std::string> v;
+        for (const setup & s : r.setups) {
+            const std::string g = s.untested_card ? s.backend + (s.shared_card ? " shared" : "") : "tested";
+            if (v.empty() || v.back() != g) {
+                v.push_back(g);
+            }
+        }
+        return v;
+    };
+    CHECK(groups(checked(pc, c)) == (std::vector<std::string>{ "tested", "ROCm", "SYCL", "Vulkan shared", "SYCL shared" }));
+    c.where = place::gpu;
+    CHECK(groups(checked(pc, c)) == (std::vector<std::string>{ "tested", "ROCm", "SYCL", "Vulkan shared", "SYCL shared" }));
+    c.where = place::hybrid; // a split is not for a card that shares the RAM
+    CHECK(groups(checked(pc, c)) == (std::vector<std::string>{ "tested", "ROCm", "SYCL" }));
+    c.where = place::cpu;
+    CHECK(groups(checked(pc, c)) == std::vector<std::string>{ "tested" });
+    // no card that v1.2.6 knew: the first that can do it leads, a separate card before built-in graphics
+    pc_facts other = pc;
+    other.cards.pop_back();
+    c.where = place::gpu;
+    CHECK(groups(checked(other, c)) == (std::vector<std::string>{ "ROCm", "SYCL", "Vulkan shared", "SYCL shared" }));
+    // one library, two kinds of card
+    c.where   = place::any;
+    c.library = "SYCL";
+    CHECK(picked(checked(other, c)).devices == std::vector<std::string>{ "SYCL0" });
+    // the first group cannot run this model
+    other.cards = { any_card("SYCL", "SYCL0", 16, false), any_card("Vulkan", "Vulkan1", 30, true) };
+    c.library.clear();
+    c.where = place::gpu;
+    c.model = "ternberry";
+    CHECK(picked(checked(other, c)).backend == "Vulkan" && picked(checked(other, c)).shared_card);
+    c.model = "kiwi";
+    CHECK(picked(checked(other, c)).backend == "SYCL");
+}
+
+// a library that is typed and not there, or not known
+static void test_library_not_there() {
+    const pc_facts pc = pc_of(64, true, { any_card("CUDA", "CUDA0", 12, false) });
+    user_choice c;
+    c.library = "Metal";
+    for (place w : { place::any, place::gpu, place::hybrid }) {
+        c.where = w;
+        const plan_result r = checked(pc, c);
+        CHECK(r.setups.size() == models().size() && picked(r).model == picked(make_plan(tested_only(pc_of(64, true, {})), user_choice())).model);
+        for (const setup & s : r.setups) {
+            CHECK(s.where == place::cpu && s.changed_where == (w != place::any));
+            CHECK(s.reason.find("No graphics card that the Apple Metal library can use was found, so the processor does the work. " + M(s.model.c_str()).name) == 0);
+        }
+    }
+    // the library of the card that is there: the plan as without the option
+    c         = user_choice();
+    c.library = "CUDA";
+    CHECK(same_plan(make_plan(pc, c), make_plan(pc, user_choice())));
+    // two makers, and the other one is typed: the plan of a PC with only that card
+    const card_fact amd = any_card("Vulkan", "Vulkan0", 16, false);
+    c.library           = "Vulkan";
+    CHECK(same_plan(make_plan(pc_of(64, true, { any_card("CUDA", "CUDA0", 12, false), amd }), c), make_plan(pc_of(64, true, { amd }), user_choice())));
+    c.library = "cuda2";
+    CHECK(make_plan(pc, c).setups.empty() && make_plan(pc, c).recommended == -1);
+    // a card that this build cannot use is not there
+    pc_facts broken        = pc_of(64, false, { any_card("ROCm", "ROCm0", 24, false) });
+    broken.cards[0].usable = false;
+    c.library              = "ROCm";
+    CHECK(picked(checked(broken, c)).where == place::cpu && has(picked(checked(broken, c)).reason, "the AMD ROCm library"));
+    c.library.clear();
+    CHECK(same_plan(make_plan(broken, c), make_plan(pc_of(64, false, {}), c)));
+}
+
+static bool same_everything(const setup & a, const setup & b) {
+    return same_all(a, b) && a.places == b.places && a.chat_ram_missing == b.chat_ram_missing && a.untested_card == b.untested_card &&
+           a.shared_card == b.shared_card && a.no_host == b.no_host && a.engine_env == b.engine_env;
+}
+
+// the rule above everything: the plan of v1.2.6 stays the plan, whatever other cards are in the list
+static void test_old_plans_stay() {
+    const std::vector<card_fact> others = { any_card("Vulkan", "Vulkan7", 40, true), any_card("Metal", "MTL0", 48, true),
+                                            any_card("OpenVINO", "OPENVINO0", 40, true, "", "GPU"), any_card("ROCm", "ROCm0", 48, false),
+                                            any_card("CUDA", "CUDA7", 60, true) };
+    const auto measured = [](pc_facts pc) {
+        measured_speed m;
+        m.model = "kiwi", m.where = "cpu", m.profile = "balanced", m.tok_s = 25, m.est_tok_s = 20, m.read_batch = 1024;
+        pc.measured.push_back(m);
+        m.where = "gpu", m.profile = "exact", m.tok_s = 80, m.est_tok_s = 100;
+        pc.measured.push_back(m);
+        m.where = "gpu", m.profile = "balanced", m.tok_s = 900, m.est_tok_s = 10, m.library = "SYCL"; // of a card that is gone
+        pc.measured.push_back(m);
+        return pc;
+    };
+    const std::vector<pc_facts> pcs = {
+        pc_of(16, true, {}), pc_of(64, true, {}), test_pc(), with_card(16, 7000), with_card(64, 3000), with_card(32, 15000, "Vulkan"), with_card(64, 23500, "Vulkan"),
+        pc_of(64, true, { any_card("CUDA", "CUDA0", 12, false), any_card("CUDA", "CUDA1", 12, false) }),
+        pc_of(32, true, { any_card("CUDA", "CUDA0", 4, false), any_card("Vulkan", "Vulkan0", 16, false) }), measured(test_pc()), measured(pc_of(32, true, {})),
+    };
+    std::vector<user_choice> typed;
+    std::vector<std::string> ids = { "" };
+    for (const auto & m : models()) {
+        ids.push_back(m.id);
+    }
+    for (const auto & id : ids) {
+        for (place w : { place::any, place::cpu, place::gpu, place::hybrid }) {
+            for (const char * profile : { "", "exact", "turbo" }) {
+                for (int context : { 0, 65536 }) {
+                    typed.push_back(want(id.c_str(), w, profile, context));
+                    if (id.empty() && profile[0] == 0) {
+                        user_choice c = typed.back();
+                        c.chats_auto  = true;
+                        typed.push_back(c);
+                        c.context_auto = true;
+                        typed.push_back(c);
+                    }
+                }
+            }
+        }
+    }
+    for (const bool as_published : { false, true }) {
+        if (as_published) {
+            defaults_in_use() = later_defaults();
+        }
+        for (const pc_facts & pc : pcs) {
+            const bool card = !tested_only(pc).cards.empty();
+            for (const user_choice & c : typed) {
+                const plan_result before = make_plan(pc, c);
+                for (size_t n = 1; n <= others.size(); n += 2) {
+                    if (!card && (c.where == place::gpu || c.where == place::hybrid)) {
+                        break; // a card was asked for and there is one now: that is what v1.2.7 changes on purpose
+                    }
+                    pc_facts more = pc;
+                    more.cards.insert(more.cards.begin(), others.begin(), others.begin() + n);
+                    const plan_result after = make_plan(more, c);
+                    CHECK(after.recommended == before.recommended && after.setups.size() >= before.setups.size());
+                    bool same = after.setups.size() >= before.setups.size();
+                    for (size_t i = 0; same && i < before.setups.size(); ++i) {
+                        same = same_everything(before.setups[i], after.setups[i]);
+                    }
+                    CHECK(same);
+                    for (size_t i = before.setups.size(); i < after.setups.size(); ++i) {
+                        CHECK(after.setups[i].untested_card && after.setups[i].est_tok_s == 0 && after.setups[i].backend != "OpenVINO");
+                    }
+                    CHECK(c.where != place::cpu || after.setups.size() == before.setups.size());
+                    CHECK(c.where != place::any || after.setups.size() > before.setups.size() || pc.ram_total < 24 * GiB || !c.profile.empty() || !c.model.empty());
+                }
+            }
+        }
+        all_later_defaults_off();
+    }
+}
+
+// a benchmark row of exactly this setup
+static measured_speed row_of(const setup & s, double tok_s) {
+    measured_speed m;
+    m.model          = s.model;
+    m.where          = place_word(s.where);
+    m.profile        = s.profile;
+    m.context        = s.context;
+    m.chats          = s.chats;
+    m.chat_bits      = s.chat_bits;
+    m.library        = s.untested_card ? s.backend : "";
+    m.tok_s          = tok_s;
+    m.threads        = s.threads;
+    m.guesses        = s.guesses;
+    m.card_cache_mib = s.card_cache_mib;
+    m.read_batch     = s.read_batch;
+    m.est_tok_s      = s.est_tok_s_plan;
+    return m;
+}
+
+static const setup * find_row(const plan_result & r, const char * model, place where, const char * backend) {
+    for (const setup & s : r.setups) {
+        if (s.model == model && s.where == where && s.backend == backend) {
+            return &s;
+        }
+    }
+    CHECK(!"the setup is in the list");
+    return nullptr;
+}
+
+static void test_measured_untested() {
+    const pc_facts    pc    = pc_of(64, false, { any_card("Metal", "MTL0", 48, true) });
+    const plan_result plain = make_plan(pc, user_choice());
+    const setup *     mango = find_row(plain, "mango", place::gpu, "Metal");
+    if (mango == nullptr) {
+        return;
+    }
+    CHECK(picked(plain).where == place::cpu && mango->speed_source == "estimate");
+
+    // measured and faster than the processor: it is the pick, and says that its speed was measured
+    pc_facts seen = pc;
+    seen.measured = { row_of(*mango, 60) };
+    plan_result r = checked(seen, user_choice());
+    CHECK(picked(r).untested_card && picked(r).model == "mango" && picked(r).backend == "Metal" && picked(r).speed_source == "measured" && picked(r).est_tok_s == 60);
+    CHECK(picked(r).est_tok_s_full_chat > 0 && picked(r).est_tok_s_full_chat < 60 && picked(r).est_read_tok_s == 0 && picked(r).est_tok_s_plan == mango->est_tok_s_plan);
+    CHECK(r.setups.size() == plain.setups.size());
+    for (const setup & s : r.setups) { // the others stay what they were: no factor of this card for them, nor for the processor
+        const bool it = s.model == "mango" && s.untested_card;
+        CHECK(it || s.speed_source == "estimate");
+        const setup * was = find_row(plain, s.model.c_str(), s.where, s.backend.c_str());
+        CHECK(it || (was != nullptr && same_everything(s, *was)));
+    }
+    // ... in the list by its speed, before every setup that is slower
+    CHECK(untested_rows(r)[0] == "mango gpu Metal");
+
+    // measured and slower than the processor: in the list by its speed, not the pick
+    seen.measured = { row_of(*mango, 3) };
+    r             = checked(seen, user_choice());
+    CHECK(same_everything(picked(r), picked(plain)));
+    const setup * slow = find_row(r, "mango", place::gpu, "Metal");
+    CHECK(slow != nullptr && slow->speed_source == "measured" && slow->est_tok_s == 3);
+    // a reading speed only when it was measured
+    seen.measured[0].read_tok_s = 210;
+    slow                        = find_row(r = checked(seen, user_choice()), "mango", place::gpu, "Metal");
+    CHECK(slow != nullptr && slow->est_read_tok_s == 210);
+
+    // rows of something else: another library, no library, another precision, another number of guesses
+    for (int i = 0; i < 4; ++i) {
+        seen.measured = { row_of(*mango, 60) };
+        measured_speed & m = seen.measured[0];
+        i == 0 ? (void) (m.library = "Vulkan") : i == 1 ? (void) m.library.clear() : i == 2 ? (void) (m.chat_bits = 4) : (void) (m.guesses = 1);
+        r = checked(seen, user_choice());
+        CHECK(picked(r).where == place::cpu && find_row(r, "mango", place::gpu, "Metal")->est_tok_s == 0);
+    }
+
+    // the processor was measured: its factor is for the processor only
+    seen.measured = { row_of(*find_row(plain, "mango", place::cpu, "CPU"), 12) };
+    r             = checked(seen, user_choice());
+    CHECK(find_row(r, "mango", place::cpu, "CPU")->speed_source == "measured" && find_row(r, "kiwi", place::cpu, "CPU")->speed_source == "corrected");
+    CHECK(find_row(r, "mango", place::gpu, "Metal")->est_tok_s == 0 && find_row(r, "kiwi", place::gpu, "Metal")->speed_source == "estimate");
+
+    // beside an NVIDIA card: a measured setup of the built-in graphics takes part, a slow one changes no pick, and the
+    // NVIDIA setups are not corrected by it
+    const pc_facts    both  = pc_of(64, true, { any_card("CUDA", "CUDA0", 12, false), any_card("Vulkan", "Vulkan0", 32, true) });
+    const plan_result usual = make_plan(both, user_choice());
+    const setup *     kiwi  = find_row(usual, "kiwi", place::gpu, "Vulkan");
+    if (kiwi == nullptr) {
+        return;
+    }
+    for (double speed : { 9.0, 400.0 }) {
+        pc_facts b = both;
+        b.measured = { row_of(*kiwi, speed) };
+        r          = checked(b, user_choice());
+        CHECK(r.setups.size() == usual.setups.size() && find_row(r, "kiwi", place::gpu, "Vulkan")->est_tok_s == speed);
+        CHECK(same_everything(*find_row(r, "kiwi", place::gpu, "CUDA"), *find_row(usual, "kiwi", place::gpu, "CUDA")));
+        if (speed < 100) {
+            CHECK(same_everything(picked(r), picked(usual)));
+        }
+        user_choice c;
+        c.model = "kiwi";
+        c.where = place::gpu;
+        CHECK_EQ_STR(picked(checked(b, c)).backend, speed < 100 ? "CUDA" : "Vulkan");
+        // a chat length that was not measured: no speed there
+        c.context = 65536;
+        for (const setup & s : checked(b, c).setups) {
+            CHECK(!s.untested_card || s.speed_source == "estimate");
+        }
+    }
+
+    // --library with a measured row, and --chats auto: the second place is not what was measured
+    seen.measured = { row_of(*mango, 60) };
+    user_choice c;
+    c.library = "Metal";
+    CHECK(picked(checked(seen, c)).model == "mango" || picked(checked(seen, c)).untested_card);
+    c.model = "mango";
+    CHECK(picked(checked(seen, c)).est_tok_s == 60);
+    c.chats_auto = true;
+    r            = checked(seen, c);
+    CHECK(picked(r).places == 1 || (picked(r).places == 2 && picked(r).est_tok_s == 0));
+}
+
+// a measured setup of an untested card is the pick itself, or the pick is the one without its row. whatever its speed: a fast
+// one raised the bar for the others and moved the pick from Cherry to Mango on the NVIDIA card (seen with a made-up fast row of such a card)
+static void test_measured_never_moves_the_pick() {
+    int won = 0, not_won = 0;
+    for (const bool as_published : { false, true }) {
+        if (as_published) {
+            defaults_in_use() = later_defaults();
+        }
+        std::vector<pc_facts> pcs;
+        for (const odd_pc & t : odd_pcs()) {
+            pcs.push_back(t.pc);
+        }
+        pc_facts found = pc_of(64, true, { any_card("Vulkan", "Vulkan1", 32000.0 / 1024, true), any_card("CUDA", "CUDA0", 12, false) });
+        found.cards[0].mem_free = 30000 * MiB;
+        found.cards[1].mem_free = 11000 * MiB;
+        found.cores             = 12;
+        found.logical           = 24;
+        pcs.push_back(found);
+        for (const pc_facts & pc : pcs) {
+            for (int context : { 0, 65536 }) {
+                for (place w : { place::any, place::gpu }) {
+                    for (const char * library : { "", "ROCm", "Metal" }) {
+                        user_choice c;
+                        c.context = context;
+                        c.where   = w;
+                        c.library = library;
+                        const plan_result before = checked(pc, c);
+                        for (const setup & s : before.setups) {
+                            if (!s.untested_card || s.model == "durian" || s.model == "ternberry") {
+                                continue;
+                            }
+                            for (double speed : { 1.0, 20.0, 44.0, 60.0, 83.0, 97.0, 100.0, 150.0, 500.0 }) {
+                                pc_facts seen = pc;
+                                seen.measured = { row_of(s, speed) };
+                                const plan_result after = checked(seen, c);
+                                const setup &     now   = picked(after);
+                                const bool        it    = now.untested_card && now.speed_source == "measured";
+                                CHECK(!it || (now.model == s.model && now.where == s.where && now.backend == s.backend && now.est_tok_s == speed));
+                                // the pick without the row was this very setup, and now it is known to be slow: another one may be it
+                                const bool was_it = before.setups[0].untested_card && before.setups[0].model == s.model && before.setups[0].where == s.where &&
+                                                    before.setups[0].backend == s.backend;
+                                CHECK(it || was_it || same_everything(now, before.setups[0]));
+                                ++(it ? won : not_won);
+                                // nothing is lost or doubled, the row is there with its speed, and every other setup is as before
+                                CHECK(after.setups.size() == before.setups.size());
+                                int rows = 0;
+                                for (const setup & o : after.setups) {
+                                    const bool row = o.untested_card && o.model == s.model && o.where == s.where && o.backend == s.backend;
+                                    rows += row && o.speed_source == "measured" && o.est_tok_s == speed && o.est_tok_s_full_chat > 0;
+                                    CHECK(row || std::any_of(before.setups.begin(), before.setups.end(), [&](const setup & b) { return same_everything(o, b); }));
+                                }
+                                CHECK(rows == 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the case as it was found
+        user_choice       c;
+        const plan_result first  = make_plan(found, c);
+        const setup *     cherry = find_row(first, "cherry", place::gpu, "Vulkan");
+        for (int speed = 90; cherry != nullptr && speed <= 500; speed += 5) {
+            pc_facts seen = found;
+            seen.measured = { row_of(*cherry, speed) };
+            const setup now = picked(make_plan(seen, c));
+            CHECK(now.model == "cherry" && (now.backend == "CUDA" || now.speed_source == "measured"));
+        }
+        all_later_defaults_off();
+    }
+    CHECK(won > 100 && not_won > 100);
+}
+
+// a setup of an untested card that nobody measured has none of the three speeds in the finished list, also beside a measured one,
+// with two places, and with a chat that goes on past its memory
+static void test_no_speed_in_the_final_list() {
+    int seen = 0, forgets = 0, two_places = 0;
+    for (const odd_pc & t : odd_pcs()) {
+        for (const bool with_row : { false, true }) {
+            for (const auto & library : { std::string(), t.library }) {
+                for (place w : { place::any, place::gpu, place::hybrid }) {
+                    for (int context : { 0, 65536, 1048576 }) {
+                        for (const bool chats_auto : { false, true }) {
+                            user_choice c;
+                            c.library    = library;
+                            c.where      = w;
+                            c.context    = context;
+                            c.chats_auto = chats_auto;
+                            pc_facts pc  = t.pc;
+                            if (with_row) {
+                                for (const setup & s : make_plan(pc, c).setups) {
+                                    if (s.untested_card && pc.measured.empty()) {
+                                        pc.measured = { row_of(s, 50) };
+                                    }
+                                }
+                            }
+                            for (const setup & s : make_plan(pc, c).setups) {
+                                if (s.untested_card && s.speed_source != "measured") {
+                                    CHECK(s.speed_source == "estimate");
+                                    CHECK(s.est_tok_s == 0);
+                                    CHECK(s.est_tok_s_full_chat == 0);
+                                    CHECK(s.est_read_tok_s == 0);
+                                    ++seen;
+                                    forgets += s.chat_length > 0;
+                                    two_places += s.places == 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(seen > 500 && forgets > 20 && two_places > 20);
+}
+
+// an NVIDIA chip that shares the RAM (a small computer): never seen, so untested, and by the rules of CUDA otherwise
+static void test_shared_cuda() {
+    const pc_facts pc = pc_of(64, false, { any_card("CUDA", "CUDA0", 58, true) });
+    CHECK(picked(make_plan(pc, user_choice())).where == place::cpu);
+    user_choice c;
+    c.where = place::gpu;
+    const setup s = picked(make_plan(pc, c));
+    CHECK(s.untested_card && s.shared_card && s.no_host && s.where == place::gpu && s.profile == "exact" && s.poll0 && s.est_tok_s == 0 && !s.tested_kind);
+}
+
 int main() {
     all_later_defaults_off();
     test_words_per_step();
@@ -1942,5 +2595,13 @@ int main() {
     test_chats_auto();
     test_guess_by_price();
     test_guess_by_price_in_the_plan();
+    test_odd_pcs();
+    test_order_of_groups();
+    test_library_not_there();
+    test_old_plans_stay();
+    test_measured_untested();
+    test_measured_never_moves_the_pick();
+    test_no_speed_in_the_final_list();
+    test_shared_cuda();
     return test_summary("test-aidev-plan-rules");
 }

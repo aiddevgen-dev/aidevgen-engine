@@ -83,8 +83,9 @@ static bool read_stages(const std::string & text, std::vector<std::pair<int, dou
 }
 
 // one "setup key=value ..." line, the keys in the order they are written; false = damaged. more = a file of v1.2.6,
-// whose lines may also be "tried ..." ones or have the stages at their end
-static bool read_row(const std::string & line, bool more, measured_speed & m) {
+// whose lines may also be "tried ..." ones or have the stages at their end. libraries = a file of v1.2.7, which may
+// also name a card library before the stages
+static bool read_row(const std::string & line, bool more, bool libraries, measured_speed & m) {
     static const char * const KEYS[] = { "model", "where", "profile", "context", "chats", "chat_bits", "threads",
                                          "guesses", "tok_s", "read_tok_s", "card_cache_mib", "read_batch", "est_tok_s" };
     static const int N = (int) (sizeof(KEYS) / sizeof(KEYS[0]));
@@ -104,6 +105,15 @@ static bool read_row(const std::string & line, bool more, measured_speed & m) {
         const size_t space = rest.find(' ');
         value[i] = rest.substr(0, space);
         rest.erase(0, value[i].size());
+    }
+    static const std::string LIBRARY = " library=";
+    if (libraries && rest.rfind(LIBRARY, 0) == 0) {
+        const size_t space = rest.find(' ', LIBRARY.size());
+        m.library = rest.substr(LIBRARY.size(), space == std::string::npos ? space : space - LIBRARY.size());
+        rest.erase(0, LIBRARY.size() + m.library.size());
+        if (m.library.empty() || aidev_plan::library_of_option(m.library) != m.library || value[1] == "cpu") {
+            return false;
+        }
     }
     if (more && !tried && rest.rfind(" chat=", 0) == 0) {
         if (!read_stages(rest.substr(6), m.chat_step_ms)) {
@@ -139,7 +149,7 @@ static bool read_row(const std::string & line, bool more, measured_speed & m) {
 // the setup a row is about: a newer measurement of it takes the older one's place
 static bool same_setup(const measured_speed & a, const measured_speed & b) {
     return a.model == b.model && a.where == b.where && a.profile == b.profile && a.context == b.context &&
-           a.chats == b.chats && a.chat_bits == b.chat_bits && a.threads == b.threads;
+           a.chats == b.chats && a.chat_bits == b.chat_bits && a.threads == b.threads && a.library == b.library;
 }
 
 static bool has_price(const measured_speed & m) {
@@ -166,6 +176,11 @@ static void take_price_row(measured_speed & m, const measured_speed & line) {
     }
 }
 
+// v1.2.7: a row that a launcher of v1.2.6 could not read
+static bool needs_127(const measured_speed & m) {
+    return !m.library.empty();
+}
+
 struct record {
     std::string                 pc;
     std::string                 cards; // as written: the cards part, or CARDS_UNKNOWN
@@ -180,7 +195,8 @@ static bool parse(const std::string & text, record & r) {
         lines.push_back(text.substr(at, end - at));
         at = end + 1;
     }
-    const bool more = !lines.empty() && lines.front() == FIRST_LINE_126;
+    const bool libraries = !lines.empty() && lines.front() == FIRST_LINE_127;
+    const bool more      = libraries || (!lines.empty() && lines.front() == FIRST_LINE_126);
     if (at != text.size() || lines.size() < 4 || (!more && lines.front() != FIRST_LINE) || lines.back() != "end" ||
         lines[1].rfind("pc ", 0) != 0 || lines[2].rfind("cards ", 0) != 0) {
         return false;
@@ -189,7 +205,7 @@ static bool parse(const std::string & text, record & r) {
     r.cards = lines[2].substr(6);
     for (size_t i = 3; i + 1 < lines.size(); ++i) {
         measured_speed m;
-        if (!read_row(lines[i], more, m)) {
+        if (!read_row(lines[i], more, libraries, m)) {
             return false;
         }
         if (!r.rows.empty() && m.est_tok_s == 0 && same_setup(r.rows.back(), m)) {
@@ -197,6 +213,10 @@ static bool parse(const std::string & text, record & r) {
             continue;
         }
         r.rows.push_back(m);
+    }
+    // v1.2.7: a file only says so when one of its lines needs it (add_to_record)
+    if (libraries && std::none_of(r.rows.begin(), r.rows.end(), needs_127)) {
+        return false;
     }
     for (auto & m : r.rows) {
         if (!has_price(m)) {
@@ -233,7 +253,7 @@ static std::string row_line(const measured_speed & m) {
     return std::string(m.tok_s > 0 ? "setup" : "tried") + " model=" + m.model + " where=" + m.where + " profile=" + m.profile +
            " context=" + std::to_string(m.context) + " chats=" + std::to_string(m.chats) +
            " chat_bits=" + std::to_string(m.chat_bits) + " threads=" + std::to_string(m.threads) +
-           " guesses=" + std::to_string(m.guesses) + speed + stages + "\n";
+           " guesses=" + std::to_string(m.guesses) + speed + (m.library.empty() ? "" : " library=" + m.library) + stages + "\n";
 }
 
 static bool can_be_written(double tok_s) {
@@ -294,13 +314,15 @@ std::string add_to_record(const std::string & old_text, const pc_print & now, co
 
     std::string s    = "pc " + now.pc + "\ncards " + cards + "\n";
     bool        more = needs_126(m);
+    bool        libraries = needs_127(m);
     for (const auto & r : old.rows) {
         if (!same_setup(r, m)) {
             s += row_lines(r);
-            more = more || needs_126(r);
+            more      = more || needs_126(r);
+            libraries = libraries || needs_127(r);
         }
     }
-    return std::string(more ? FIRST_LINE_126 : FIRST_LINE) + "\n" + s + row_lines(m) + "end\n";
+    return std::string(libraries ? FIRST_LINE_127 : more ? FIRST_LINE_126 : FIRST_LINE) + "\n" + s + row_lines(m) + "end\n";
 }
 
 bool benchmark_row(const aidev_plan::setup & s, const std::vector<double> & tok_s, bool forced, measured_speed & m) {
@@ -324,6 +346,9 @@ bool benchmark_row(const aidev_plan::setup & s, const std::vector<double> & tok_
     m.card_cache_mib = s.card_cache_mib;
     m.read_batch     = s.read_batch;
     m.est_tok_s      = s.est_tok_s_plan; // not est_tok_s: that may hold this PC's earlier measurement already
+    // v1.2.7: a speed of an untested card type counts for that library only. the tested ones stay without a name, as
+    // v1.2.6 wrote them
+    m.library        = s.untested_card ? s.backend : "";
     // no reading speed: the test's questions are one line each, and reading them says nothing about reading a
     // text (in v1.2.4 logs: 12 to 15 tokens in about half a second, some 25 "tokens per second"). v1.2.6 measures it
     // with a long text: chat_fill
@@ -499,8 +524,9 @@ bool self_measure_switch() {
 bool self_measure_due(bool switched_on, bool json, bool asked, const aidev_plan::setup & s,
                       const std::vector<measured_speed> & rows) {
     // no estimate: a --force start, or a lower setup after one that did not start. its row would never be used. and
-    // the check asks one chat at a time, as the benchmark (benchmark_row)
-    if (!switched_on || (json && !asked) || s.chats != 1 || !(s.est_tok_s_plan > 0)) {
+    // the check asks one chat at a time, as the benchmark (benchmark_row). v1.2.7: a setup on an untested card type is
+    // left to --benchmark: once it has a speed aidevgen may pick it by itself, and the person should have asked for that
+    if (!switched_on || (json && !asked) || s.chats != 1 || !(s.est_tok_s_plan > 0) || s.untested_card) {
         return false;
     }
     const measured_speed now = self_measure_row(s, 0);

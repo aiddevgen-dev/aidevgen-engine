@@ -190,6 +190,7 @@ card_probe check_cards(const std::function<probe_run(bool engine_test)> & run, b
     }
     card_probe p = classify_card_probe(last.lines, last.timed_out, last.exit_code, context);
     mark_refused(refused, p.gpus, p.unusable_devices);
+    mark_refused(refused, p.other_gpus, p.unusable_devices);
     return p;
 }
 
@@ -251,19 +252,22 @@ card_probe classify_card_probe(const std::vector<std::string> & lines, bool time
         }
     }
 
-    p.gpus = parse_list_devices(lines);
-    const bool listed_any = !p.gpus.empty() || !integrated_devices(lines).empty();
+    p.gpus       = parse_list_devices(lines);
+    p.other_gpus = parse_other_devices(lines);
+    const bool listed_any = !p.gpus.empty() || !p.other_gpus.empty() || !integrated_devices(lines).empty();
 
     // no list, or an error and an empty list: the check itself failed
     if (!list_seen || (exit_code != 0 && !listed_any)) {
         p.state   = aidev_plan::probe_state::failed;
         p.message = old_driver && context.nvidia_card != 0 ? MSG_FAILED_DRIVER : MSG_FAILED;
         p.gpus.clear();
+        p.other_gpus.clear();
         return p;
     }
 
     p.state = aidev_plan::probe_state::ok;
     mark_refused(refused_card_names(lines), p.gpus, p.unusable_devices);
+    mark_refused(refused_card_names(lines), p.other_gpus, p.unusable_devices);
 
     bool has_cuda      = false;
     bool nvidia_listed = false;
@@ -286,10 +290,16 @@ card_probe classify_card_probe(const std::vector<std::string> & lines, bool time
     // no NVIDIA card in the list. the line about an old driver is also printed on PCs without any NVIDIA
     // card, so it counts only when the system reports one (or cannot tell, and nothing at all was listed)
     if (context.nvidia_card == 1) {
-        if (p.gpus.empty()) {
+        // v1.2.7: a card of one of the other libraries is an answer too: the check did not fail. a download with such a
+        // library usually has nothing for an NVIDIA card, and then no driver update helps
+        const bool other_library = std::any_of(p.other_gpus.begin(), p.other_gpus.end(), [](const hw_info::gpu & g) {
+            return g.backend != "CUDA" && g.backend != "Vulkan";
+        });
+        if (p.gpus.empty() && !other_library) {
             p.state   = aidev_plan::probe_state::failed;
             p.message = MSG_FAILED_DRIVER;
-        } else {
+            p.other_gpus.clear(); // built-in graphics alone: the answer of v1.2.6
+        } else if (!p.gpus.empty() || context.cuda_part) {
             p.message = MSG_DRIVER_NOT_LISTED;
         }
     } else if (context.nvidia_card < 0 && old_driver && !listed_any) {
@@ -305,13 +315,15 @@ static std::string card_name_key(const std::string & description) {
     return s.rfind("nvidia ", 0) == 0 ? s.substr(7) : s;
 }
 
-// every card once: a card listed as CUDA and as Vulkan is kept as CUDA. best first
-static std::vector<aidev_plan::card_fact> cards_from_probe(const card_probe & probe) {
+// every card once: a card listed as CUDA and as Vulkan is kept as CUDA. best first.
+// list = probe.gpus, or probe.other_gpus. each list is paired in itself, so nothing in the second one can take a card
+// out of the first, which gives the cards of v1.2.6
+static std::vector<aidev_plan::card_fact> cards_from_list(const std::vector<hw_info::gpu> & list, const card_probe & probe) {
     std::vector<aidev_plan::card_fact> cards;
     for (const bool cuda_pass : { true, false }) {
         const size_t      cuda_cards = cuda_pass ? 0 : cards.size();
         std::vector<bool> paired(cuda_cards, false);
-        for (const auto & g : probe.gpus) {
+        for (const auto & g : list) {
             if ((g.backend == "CUDA") != cuda_pass) {
                 continue;
             }
@@ -325,6 +337,11 @@ static std::vector<aidev_plan::card_fact> cards_from_probe(const card_probe & pr
             if (c.vendor == "nvidia") {
                 c.nvidia_series = nvidia_series_from_name(g.description);
             }
+            c.shared_memory  = g.shared_memory;
+            c.chip           = g.chip;
+            c.engine_setting = g.engine_setting;
+            c.usable         = g.why_not.empty();
+            c.why_not        = g.why_not;
             // the CUDA builds start at the 1000 series (engine/tools/build_portable.sh). the engine's own test
             // (unusable_devices) says it first; the name is the second line, for a check that did not run that
             // test. this could not be tried on a real card of that kind
@@ -338,7 +355,7 @@ static std::vector<aidev_plan::card_fact> cards_from_probe(const card_probe & pr
             for (size_t i = 0; i < cuda_cards && !twin; ++i) {
                 // one CUDA entry takes one Vulkan entry, so two equal cards stay two. a card that the CUDA part
                 // cannot use keeps its Vulkan entry: that way it still works
-                if (!paired[i] && cards[i].usable && c.vendor == "nvidia" &&
+                if (!paired[i] && cards[i].usable && c.vendor == "nvidia" && c.backend == "Vulkan" &&
                     card_name_key(cards[i].description) == card_name_key(c.description)) {
                     paired[i] = twin = true;
                 }
@@ -348,10 +365,26 @@ static std::vector<aidev_plan::card_fact> cards_from_probe(const card_probe & pr
             }
         }
     }
+    return cards;
+}
+
+static std::vector<aidev_plan::card_fact> cards_from_probe(const card_probe & probe) {
+    std::vector<aidev_plan::card_fact> cards = cards_from_list(probe.gpus, probe);
+    for (const auto & c : cards_from_list(probe.other_gpus, probe)) {
+        cards.push_back(c);
+    }
     std::stable_sort(cards.begin(), cards.end(),
                      [](const aidev_plan::card_fact & a, const aidev_plan::card_fact & b) {
                          if (a.usable != b.usable) {
                              return a.usable;
+                         }
+                         // v1.2.7: the cards of v1.2.6 first, then the untested ones, a separate card before built-in
+                         // graphics. the first two lines say nothing between two cards of v1.2.6
+                         if (aidev_plan::card_tested(a) != aidev_plan::card_tested(b)) {
+                             return aidev_plan::card_tested(a);
+                         }
+                         if (a.shared_memory != b.shared_memory) {
+                             return b.shared_memory;
                          }
                          if ((a.backend == "CUDA") != (b.backend == "CUDA")) {
                              return a.backend == "CUDA";
@@ -830,7 +863,7 @@ static const card_counter_row * counter_row_of(const aidev_plan::card_fact &    
     const std::string name    = card_name_key(card.description);
     int               in_list = 0;
     for (const auto & other : cards) {
-        in_list += other.backend == card.backend && card_name_key(other.description) == name &&
+        in_list += other.backend == card.backend && !other.shared_memory && card_name_key(other.description) == name &&
                    same_card_size(card.mem_total, other.mem_total);
     }
     const windows_adapter * adapter  = nullptr;
@@ -867,6 +900,9 @@ std::vector<std::string> apply_system_memory(aidev_plan::pc_facts & facts, const
         return log; // elsewhere the card check's number counts other programs already
     }
     for (auto & c : facts.cards) {
+        if (c.shared_memory) {
+            continue; // the counter only counts memory of a card's own
+        }
         const card_counter_row * row   = counter_row_of(c, facts.cards, m.cards);
         const bool               sense = row != nullptr && row->bytes >= 0;
         if (sense) {
@@ -884,6 +920,10 @@ std::vector<std::string> apply_system_memory(aidev_plan::pc_facts & facts, const
                       std::to_string(m.card_read_ms) + " ms)");
     }
     return log;
+}
+
+bool has_card_memory(const aidev_plan::pc_facts & facts) {
+    return std::any_of(facts.cards.begin(), facts.cards.end(), [](const aidev_plan::card_fact & c) { return !c.shared_memory; });
 }
 
 bool read_in_time(const std::function<card_memory_reading()> & read, int limit_ms, card_memory_reading & out) {

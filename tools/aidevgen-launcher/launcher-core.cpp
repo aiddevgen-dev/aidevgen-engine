@@ -284,6 +284,8 @@ std::string server_impl_lib_name() {
 #ifdef _WIN32
     // llama-server.exe is a small stub on Windows; the engine code is in this DLL, next to it
     return "llama-server-impl.dll";
+#elif defined(__APPLE__)
+    return "libllama-server-impl.dylib";
 #else
     return "libllama-server-impl.so";
 #endif
@@ -809,8 +811,12 @@ static bool parse_u64(const std::string & s, uint64_t & out) {
     return true;
 }
 
-// "CUDA0" -> "CUDA", "Vulkan12" -> "Vulkan"; "" for anything else (CPU, BLAS, RPC, ...)
+// the engine's device name -> the name of its card library: "CUDA0" -> "CUDA", "Vulkan12" -> "Vulkan", "MTL0" ->
+// "Metal"; "" for anything else (CPU, BLAS, RPC, ...)
 static std::string gpu_backend_of(const std::string & dev_name) {
+    if (dev_name == "GPUOpenCL") {
+        return "OpenCL"; // the only one without a number
+    }
     size_t digits = dev_name.size();
     while (digits > 0 && std::isdigit((unsigned char) dev_name[digits - 1])) {
         --digits;
@@ -818,8 +824,17 @@ static std::string gpu_backend_of(const std::string & dev_name) {
     if (digits == dev_name.size()) {
         return ""; // no index
     }
-    const std::string backend = dev_name.substr(0, digits);
-    return backend == "CUDA" || backend == "Vulkan" ? backend : "";
+    static const std::pair<const char *, const char *> LIBRARIES[] = {
+        { "CUDA", "CUDA" }, { "Vulkan", "Vulkan" },
+        { "ROCm", "ROCm" }, { "SYCL", "SYCL" }, { "MTL", "Metal" }, { "OPENVINO", "OpenVINO" }, // v1.2.7
+    };
+    const std::string name = dev_name.substr(0, digits);
+    for (const auto & l : LIBRARIES) {
+        if (name == l.first) {
+            return l.second;
+        }
+    }
+    return "";
 }
 
 // common/arg.cpp appends this to an integrated GPU's --list-devices line (ggml type IGPU)
@@ -867,21 +882,81 @@ std::vector<std::string> integrated_devices(const std::vector<std::string> & lin
     return names;
 }
 
-std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & lines) {
-    // integrated GPUs report the system RAM as their memory: never a candidate for the GPU plan
+// v1.2.7: the kind of chip in a Snapdragon, from the name the OpenCL library gives it: "QUALCOMM Adreno(TM) 830",
+// "QUALCOMM Adreno(TM), OpenCL 3.0 Adreno(TM) 740" (the engine adds the second half where the name has no number),
+// "Qualcomm(R) Adreno(TM) X1-85 GPU". the chip decides which weight formats the library computes on the card
+static std::string opencl_chip(const std::string & description) {
+    const std::string s = to_lower(description);
+    std::string       chip = "other";
+    for (size_t at = s.find("adreno"); at != std::string::npos; at = s.find("adreno", at + 1)) {
+        size_t i = s.find_first_not_of(' ', at + 6);
+        if (i != std::string::npos && s.compare(i, 4, "(tm)") == 0) {
+            i = s.find_first_not_of(' ', i + 4);
+        }
+        const std::string after  = i == std::string::npos ? "" : s.substr(i); // "830", "x1-85 gpu"
+        const size_t      digits = std::min(after.find_first_not_of("0123456789"), after.size());
+        if (digits == 3 && after[0] == '8') {
+            return "adreno-a8x";
+        }
+        if (after.rfind("x1", 0) == 0 || after.rfind("x2", 0) == 0) {
+            return "adreno-x";
+        }
+        chip = "adreno-old";
+    }
+    return chip;
+}
+
+// v1.2.7: what a line of the list says about a card besides its name and memory. false = the device is no card
+static bool read_card_kind(hw_info::gpu & g) {
+    if (g.backend == "Metal") {
+        // the Metal library never marks a chip that shares the RAM. every chip made by Apple does
+        const bool apple = g.description.rfind("Apple ", 0) == 0;
+        if (apple && g.description.size() > 7 && (g.description[6] == 'M' || g.description[6] == 'A') &&
+            std::isdigit((unsigned char) g.description[7])) {
+            g.shared_memory = true; // "Apple M4 Pro"
+        } else {
+            g.why_not = apple ? "In a Mac that is a virtual machine aidevgen runs on the processor." : // "Apple Paravirtual device"
+                                "On a Mac with an Intel processor aidevgen runs on the processor.";
+        }
+    } else if (g.backend == "OpenCL") {
+        g.shared_memory = true; // never marked either: a Snapdragon's chip, or graphics built into an Intel processor
+        g.chip          = opencl_chip(g.description);
+    } else if (g.backend == "OpenVINO") {
+        // "GGML_OPENVINO_DEVICE=GPU.1 (selected) - Intel(R) Arc(TM) 140V GPU (16GB)": one entry for each device it knows,
+        // the processor too. its [integrated] mark only says that the device is not the selected one
+        static const std::string START = "GGML_OPENVINO_DEVICE=";
+        if (g.description.rfind(START, 0) != 0) {
+            return false;
+        }
+        const std::string rest = g.description.substr(START.size());
+        const size_t      text = rest.find(" - ");
+        g.engine_setting       = rest.substr(0, rest.find(' '));
+        g.description          = text == std::string::npos ? g.engine_setting : trim(rest.substr(text + 3));
+        g.shared_memory        = true;
+        return g.engine_setting.rfind("GPU", 0) == 0;
+    }
+    return true;
+}
+
+// the cards of the list. others = false: those that v1.2.6 read, true: the rest (see launcher-core.h)
+static std::vector<hw_info::gpu> parse_devices(const std::vector<std::string> & lines, bool others) {
+    // integrated GPUs report the system RAM as their memory: never a candidate for the GPU plan of v1.2.6
     const std::vector<std::string> igpus = integrated_devices(lines);
     const std::set<std::string>    integrated(igpus.begin(), igpus.end());
 
     std::vector<hw_info::gpu> gpus;
     bool in_list = false;
     for (const auto & raw : lines) {
-        const std::string l = trim(raw);
+        std::string l = trim(raw);
         if (l == "Available devices:") {
             in_list = true;
             continue;
         }
         if (!in_list) {
             continue;
+        }
+        if (ends_with(l, IGPU_MARKER)) {
+            l.resize(l.size() - std::string(IGPU_MARKER).size());
         }
         // "<name>: <description> (<total> MiB, <free> MiB free)"
         const size_t colon = l.find(": ");
@@ -893,8 +968,20 @@ std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & li
         g.dev_name    = l.substr(0, colon);
         g.backend     = gpu_backend_of(g.dev_name);
         g.description = trim(l.substr(colon + 2, mem - (colon + 2)));
-        if (g.backend.empty() || integrated.count(g.dev_name)) {
+        if (g.backend.empty()) {
             continue;
+        }
+        const bool as_in_126 = (g.backend == "CUDA" || g.backend == "Vulkan") && !integrated.count(g.dev_name);
+        if (as_in_126 == others) {
+            continue;
+        }
+        if (others) {
+            g.shared_memory = integrated.count(g.dev_name) != 0;
+            // "-dev" reaches only the first device of a name: the OpenCL library calls every one of its devices the same
+            if (!read_card_kind(g) || std::any_of(gpus.begin(), gpus.end(),
+                                                  [&g](const hw_info::gpu & o) { return o.dev_name == g.dev_name; })) {
+                continue;
+            }
         }
         const std::string inner = l.substr(mem + 2, l.size() - 1 - (mem + 2)); // "<total> MiB, <free> MiB free"
         const size_t comma = inner.find(" MiB, ");
@@ -912,6 +999,14 @@ std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & li
         gpus.push_back(g);
     }
     return gpus;
+}
+
+std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & lines) {
+    return parse_devices(lines, false);
+}
+
+std::vector<hw_info::gpu> parse_other_devices(const std::vector<std::string> & lines) {
+    return parse_devices(lines, true);
 }
 
 // a real device row (common/arg.cpp common_print_available_devices): "<name>: <description> (<total>
@@ -1094,6 +1189,12 @@ static const hw_info::gpu * gpu_to_name(const hw_info & hw, const launch_plan & 
                 g = &cand;
             }
         } else if (g == nullptr || cand.vram_total > g->vram_total) {
+            g = &cand;
+        }
+    }
+    // v1.2.7: a setup that computes on one of the other cards names that one. a plan of v1.2.6 never does
+    for (const auto & cand : hw.other_gpus) {
+        if (on_card && g == nullptr && cand.dev_name == p.device) {
             g = &cand;
         }
     }

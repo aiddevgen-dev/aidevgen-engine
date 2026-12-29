@@ -27,28 +27,39 @@ std::string closest_help_topic(const std::string & typed);
 std::string help_text_from(const std::vector<option_row> & rows);
 
 // "Your PC: 64 GB memory, 12-core processor, graphics card RTX 3060 (12 GB)" (+ a second line when the card check
-// failed, hung, or a card cannot be used)
+// failed, hung, or a card cannot be used). v1.2.7: every card type that aidevgen never ran has a line of its own
 std::string facts_text(const aidev_plan::pc_facts & pc);
 
 // "Cherry on the graphics card, profile exact" (gpu and hybrid are both "the graphics card")
 std::string setup_title(const aidev_plan::setup & s);
+// v1.2.7: the library of a card in words: "AMD ROCm", "Intel SYCL", "Apple Metal", "OpenCL", "Intel OpenVINO", "Vulkan"
+std::string card_library_words(const std::string & backend);
+// v1.2.7: what is said about card types before the engine starts: that an untested one is started, or (missing =
+// library_missing_text()) why the processor does the work; "" for every other setup. goes_on: a lower setup is tried
+// when this one does not start (not so in a speed test)
+std::string card_start_text(const aidev_plan::setup & s, bool goes_on, const std::string & missing = "");
+// v1.2.7: --library named cards and the plan uses none of them: why the processor does the work; "" = nothing to say
+std::string library_missing_text(const aidev_plan::user_choice & asked, const aidev_plan::pc_facts & pc,
+                                 const aidev_plan::plan_result & plan);
 // one plain sentence when the setup runs at another place than the one that was asked for; "" when it does not.
 // setup::reason says the same with its numbers
 std::string changed_place_text(const aidev_plan::setup & s);
 
 // the selection screen: facts, the recommended setup, the command that gives the same, and the keys Enter, M
 // (model), W (where it runs), P (profile), C (chat length), D (every choice), H (help), Q. a setup that is not full
-// speed gets one line that says so
-std::string screen_text(const aidev_plan::pc_facts & pc, const aidev_plan::plan_result & plan);
+// speed gets one line that says so. v1.2.7: missing = library_missing_text(), "" = nothing; mac: says Mac, not PC
+std::string screen_text(const aidev_plan::pc_facts & pc, const aidev_plan::plan_result & plan, const std::string & missing = "",
+                        bool mac = false);
 
 // --dothemath: the facts, then the setups in three blocks, numbered through: BEST FOR YOUR PC, OTHER AI MODELS YOU
 // CAN RUN (best quality first; each model once on the card, at its better place), WITHOUT THE GRAPHICS CARD (fastest
 // first; only when the card is used above). then how to start or measure one, only when `ask`: without a console
 // aidevgen shows the list and exits, so nothing can be typed.
 // with `details` (--dothemath --details) every row also gets its reason in technical words, the memory numbers and
-// its full command
+// its full command. v1.2.7: untested card types that this PC has not measured follow in a fourth block, under one
+// heading and without a speed; missing = library_missing_text()
 std::string math_text(const aidev_plan::pc_facts & pc, const aidev_plan::plan_result & plan, bool ask = true,
-                      bool details = false);
+                      bool details = false, const std::string & missing = "");
 // the numbers of that table: row number - 1 -> index into plan.setups. math_text() and screen_input() both count
 // with it. shorter than plan.setups when a model could run on the card in two ways
 std::vector<int> table_order(const aidev_plan::plan_result & plan);

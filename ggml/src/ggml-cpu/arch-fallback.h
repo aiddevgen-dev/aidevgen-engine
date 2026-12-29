@@ -82,6 +82,8 @@
 // quants.c
 #define ggml_vec_dot_f8_e4m3_f32_generic ggml_vec_dot_f8_e4m3_f32
 #define ggml_vec_dot_ptq1_0_q8_0_generic ggml_vec_dot_ptq1_0_q8_0
+// aidevgen v1.2.7: the ternary type has its own routine only for x86; every other processor uses the plain C form
+#define ggml_vec_dot_ptq1_s_q8_0_generic ggml_vec_dot_ptq1_s_q8_0
 // repack.cpp
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
 #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8

@@ -262,6 +262,15 @@ std::string card_name(const aidev_plan::card_fact & c) {
     return s.empty() ? "graphics card" : s;
 }
 
+// v1.2.7: the line of a card type that aidevgen never ran: which card, through which library, and what is special
+std::string untested_card_line(const aidev_plan::card_fact & c) {
+    const std::string name = card_name(c);
+    return "Graphics card" + (name == "graphics card" ? std::string() : " " + name) +
+           (c.mem_total > 0 ? " (" + card_size(c.mem_total) + ")" : "") + ": " + card_library_words(c.backend) +
+           (c.shared_memory ? ", shares the RAM" : "") + (aidev_plan::card_tested(c) ? "" : ", untested card type") +
+           (c.usable ? "" : ", not used");
+}
+
 // two figures are as much as an estimate can carry
 std::string two_figures(double v) {
     const double step   = std::pow(10.0, std::floor(std::log10(v)) - 1);
@@ -281,8 +290,21 @@ std::string two_figures(double v) {
     return s;
 }
 
+// true when this PC ran exactly that setup in its own speed test. every other speed is an estimate
+bool measured_here(const setup & s) {
+    return s.est_tok_s > 0 && s.speed_source == "measured";
+}
+
+// v1.2.7: a setup on a card type that aidevgen never ran and that this PC has not measured: there is no speed for it
+bool no_speed_kind(const setup & s) {
+    return s.untested_card && !measured_here(s);
+}
+
 // "about 63": the cell under "speed on your PC"
 std::string speed_cell(const setup & s) {
+    if (no_speed_kind(s)) {
+        return "not measured";
+    }
     if (!(s.est_tok_s > 0)) {
         return "no estimate";
     }
@@ -290,6 +312,9 @@ std::string speed_cell(const setup & s) {
 }
 
 std::string speed_words(const setup & s) {
+    if (no_speed_kind(s)) {
+        return "speed not measured";
+    }
     return s.est_tok_s > 0 ? speed_cell(s) + " tokens a second" : "no speed estimate";
 }
 
@@ -300,11 +325,6 @@ std::string about_speed(double v) {
     }
     const std::string t = two_figures(v);
     return "about " + (t.size() > 3 && t.find('.') == std::string::npos ? number_text(std::atoll(t.c_str())) : t);
-}
-
-// true when this PC ran exactly that setup in its own speed test. every other speed is an estimate
-bool measured_here(const setup & s) {
-    return s.est_tok_s > 0 && s.speed_source == "measured";
 }
 
 // what is said under a row whose speed this PC's speed test has a part in; "" for an untouched estimate
@@ -327,7 +347,7 @@ std::string longest_cell(const setup & s) {
 
 // what a full chat and a long text cost with this setup; "" when the plan has neither
 std::string full_chat_text(const setup & s) {
-    if (s.ans == answer::cannot_run) {
+    if (s.ans == answer::cannot_run || no_speed_kind(s)) {
         return "";
     }
     std::string t;
@@ -386,9 +406,31 @@ std::string answer_line(const setup & s) {
     return s.ans == answer::full_speed ? "" : pad(answer_word(s.ans), 13) + answer_sentence(s.ans);
 }
 
+// v1.2.7: what starts a setup on a card type that aidevgen does not pick by itself: --library names it. a profile is
+// named when it is not the one that such a setup gets by itself
+std::string untested_command(const setup & s) {
+    std::string cmd = "aidevgen " + aidev_plan::model_option(s.model) + " " + aidev_plan::place_option(s.where);
+    if (s.profile != aidev_plan::recommended_profile(s)) {
+        cmd += " --profile " + s.profile;
+    }
+    if (s.context != aidev_plan::DEFAULT_CONTEXT) {
+        cmd += " --context " + aidev_plan::context_text(s.context);
+    }
+    if (s.chat_bits_typed) {
+        cmd += " --chat-bits " + std::to_string(s.chat_bits);
+    }
+    if (chats_started(s) > 1) {
+        cmd += " --chats " + std::to_string(chats_started(s));
+    }
+    return cmd + " --library " + aidev_plan::library_option(s.backend);
+}
+
 // the shortest command that gives this setup on this PC: what aidevgen picks by itself anyway is left out. asks
 // the plan, so what the screen says to type is what the screen shows
 std::string short_command(const pc_facts & pc, const setup & s) {
+    if (s.untested_card) {
+        return untested_command(s); // v1.2.7
+    }
     user_choice c;
     c.model   = s.model;
     c.chats   = chats_started(s);
@@ -396,6 +438,9 @@ std::string short_command(const pc_facts & pc, const setup & s) {
     c.chat_bits = s.chat_bits_typed ? s.chat_bits : 0;
 
     bool hand_threads = false;
+    // v1.2.7: the setup of a card library that the same words would not pick here gets --library ("" = the processor)
+    const std::string library       = s.where != place::cpu ? aidev_plan::library_option(s.backend) : "";
+    bool              other_library = false;
     const std::pair<place, std::string> tries[] = {
         { place::any, "" }, { s.where, "" }, { place::any, s.profile }, { s.where, s.profile },
     };
@@ -408,8 +453,11 @@ std::string short_command(const pc_facts & pc, const setup & s) {
         }
         const setup & got = plan.setups[(size_t) plan.recommended];
         if (got.where == s.where && got.profile == s.profile) {
-            hand_threads = got.threads != s.threads || got.threads_batch != s.threads_batch;
-            break;
+            other_library = !library.empty() && got.backend != s.backend;
+            if (!other_library) {
+                hand_threads = got.threads != s.threads || got.threads_batch != s.threads_batch;
+                break;
+            }
         }
     }
     // the cards were not looked at (a processor-only start was asked for): a start without the option looks at
@@ -433,6 +481,9 @@ std::string short_command(const pc_facts & pc, const setup & s) {
     }
     if (chats_started(s) > 1) {
         cmd += " --chats " + std::to_string(chats_started(s));
+    }
+    if (other_library) {
+        cmd += " --library " + library; // v1.2.7
     }
     if (hand_threads) {
         cmd += " --threads " + std::to_string(s.threads);
@@ -554,22 +605,38 @@ struct table_blocks {
     int              best = -1;    // the recommended setup
     std::vector<int> others;       // the other models, best quality first
     std::vector<int> without_card; // on the processor, when others can use the card; fastest first
+    std::vector<int> untested;     // v1.2.7: card types never run by us and not measured here, in the plan's order
 };
 
 table_blocks blocks_of(const plan_result & plan) {
     table_blocks t;
-    const auto & all  = plan.setups;
-    const bool   card = std::any_of(all.begin(), all.end(), on_card);
+    const auto & all = plan.setups;
     if (plan.recommended >= 0 && plan.recommended < (int) all.size()) {
         t.best = plan.recommended;
     }
+    // v1.2.7: a row of an untested card type in its own block does not make the processor's rows "without the card"
+    const bool card = (t.best >= 0 && on_card(all[t.best])) ||
+                      std::any_of(all.begin(), all.end(), [](const setup & s) { return on_card(s) && !no_speed_kind(s); });
 
     std::vector<std::string> on_card_already; // a model is listed once on the card: gpu or hybrid, the better one
-    if (t.best >= 0 && on_card(all[t.best])) {
+    if (t.best >= 0 && on_card(all[t.best]) && !no_speed_kind(all[t.best])) {
         on_card_already.push_back(all[t.best].model);
+    }
+    // v1.2.7: and once for each untested card library
+    std::vector<std::pair<std::string, std::string>> untested_already;
+    if (t.best >= 0 && no_speed_kind(all[t.best])) {
+        untested_already.emplace_back(all[t.best].model, all[t.best].backend);
     }
     for (int i = 0; i < (int) all.size(); ++i) {
         if (i == t.best) {
+            continue;
+        }
+        if (no_speed_kind(all[i])) {
+            const std::pair<std::string, std::string> key(all[i].model, all[i].backend);
+            if (std::find(untested_already.begin(), untested_already.end(), key) == untested_already.end()) {
+                untested_already.push_back(key);
+                t.untested.push_back(i);
+            }
             continue;
         }
         if (!on_card(all[i])) {
@@ -626,9 +693,12 @@ const char * const TOPICS[] = {
     "model", "where", "profile", "context", "chats", "threads", "benchmark", "dothemath", "details",
     "json", "no-browser", "port", "help", "exact", "force", "redetect", "chat-bits",
     "chat-store", "chat-store-size", "self-measure", // v1.2.6
+    "library", // v1.2.7
 };
 // the pages that `--help help` names in the line of v1.2.5; the later ones have a line of their own
 constexpr size_t FIRST_TOPICS = 17;
+// v1.2.7: the line of v1.2.6 ends here; the page of v1.2.7 has its own
+constexpr size_t LATER_TOPICS = 20;
 
 // one layout for all pages: the option and what it does, its values, then the facts ("Left out:", "Example:")
 std::string help_page(const std::string & first, const std::vector<std::string> & values,
@@ -745,7 +815,38 @@ std::string chat_bits_page() {
               ? "a graphics card of another make gets the same default. That was tested on one\n"
                 "NVIDIA card driven through Vulkan, not on an AMD or Intel card."
               : "a graphics card of another make keeps 16." },
+        // v1.2.7: 4 and 8 bit were never run through these libraries (keeps_16_bit in aidev-plan-place.cpp)
+        { "Library:", "a card used through AMD ROCm, Intel SYCL, Apple Metal, OpenCL or OpenVINO keeps 16\n"
+                      "unless you type a value." },
         { "Example:", "aidevgen --model kiwi --chat-bits 16" },
+    });
+}
+
+// v1.2.7: one row for each name of the plan's own list
+std::string library_page() {
+    std::vector<std::string> values;
+    for (const auto & name : aidev_plan::libraries()) {
+        const std::string what = name == "CUDA"     ? "NVIDIA cards, through NVIDIA CUDA"
+                               : name == "Vulkan"   ? "cards of most makers, through Vulkan"
+                               : name == "ROCm"     ? "AMD cards, through AMD ROCm"
+                               : name == "SYCL"     ? "Intel cards, through Intel SYCL"
+                               : name == "Metal"    ? "Apple chips, through Apple Metal"
+                               : name == "OpenCL"   ? "Snapdragon chips and some others, through OpenCL"
+                               : name == "OpenVINO" ? "Intel chips, through Intel OpenVINO"
+                                                    : "cards through " + name;
+        values.push_back(pad("--library " + aidev_plan::library_option(name), 21) + what);
+    }
+    return help_page("--library NAME     only the graphics cards of one card library", values, {
+        { "Left out:", "aidevgen picks for this PC. It does not pick an untested card type by itself until this PC has "
+                       "measured it." },
+        { "What:", "a card library is the software through which aidevgen computes on a graphics card. Which of these "
+                   "work depends on the aidevgen download you have." },
+        { "Untested:", "a card type marked \"untested card type\" was never run with aidevgen by us, so it has no "
+                       "speed estimate." },
+        { "Measure:", "aidevgen --benchmark with the same choices measures it on this PC." },
+        { "No card:", "with no card for the library, the processor does the work. aidevgen says so." },
+        { "OpenVINO:", "an OpenVINO card is used only with --library openvino." },
+        { "Example:", "aidevgen --model mango --where gpu --library metal" },
     });
 }
 
@@ -865,8 +966,9 @@ std::string json_page() {
 std::string help_help_page() {
     std::string pages; // the line of v1.2.5
     std::string later;
+    std::string cards; // v1.2.7
     for (size_t i = 0; i < sizeof(TOPICS) / sizeof(TOPICS[0]); ++i) {
-        std::string & line = i < FIRST_TOPICS ? pages : later;
+        std::string & line = i < FIRST_TOPICS ? pages : i < LATER_TOPICS ? later : cards;
         line += (line.empty() ? "" : ", ") + std::string(TOPICS[i]);
     }
     return help_page("--help     shows all options", {
@@ -874,6 +976,7 @@ std::string help_help_page() {
         "--help NAME     the page of one option",
     }, {
         { "Left out:", "aidevgen starts." },
+        { "Cards:", cards + "." },
         { "New pages:", later + "." },
         { "Pages:", pages + "." },
         { "Example:", "aidevgen --help model" },
@@ -1092,6 +1195,9 @@ std::string help_topic_text(const std::string & topic) {
     if (t == "self-measure") {
         return self_measure_page();
     }
+    if (t == "library") {
+        return library_page();
+    }
     return "";
 }
 
@@ -1126,11 +1232,17 @@ std::string facts_text(const pc_facts & pc) {
     // an older card is not used through one part of aidevgen and is used through another: it has two entries
     // then, and is named once, by the one that works
     std::vector<aidev_plan::card_fact> cards;
+    // v1.2.7: a card type that aidevgen never ran has a line of its own, so the first line stays as it was
+    std::vector<aidev_plan::card_fact> untested;
     for (const auto & c : pc.cards) {
+        const bool tested          = aidev_plan::card_tested(c);
         const bool works_elsewhere = !c.usable && std::any_of(pc.cards.begin(), pc.cards.end(),
-            [&](const aidev_plan::card_fact & o) { return o.usable && o.backend != c.backend && card_name(o) == card_name(c); });
+            [&](const aidev_plan::card_fact & o) {
+                return o.usable && o.backend != c.backend && card_name(o) == card_name(c) &&
+                       (!tested || aidev_plan::card_tested(o));
+            });
         if (!works_elsewhere) {
-            cards.push_back(c);
+            (tested ? cards : untested).push_back(c);
         }
     }
 
@@ -1144,7 +1256,7 @@ std::string facts_text(const pc_facts & pc) {
             list += (i > 0 ? ", " : "") + card_name(c) + (note.empty() ? "" : " (" + note + ")");
         }
         facts.push_back(list);
-    } else if (pc.card_probe == aidev_plan::probe_state::ok) {
+    } else if (pc.card_probe == aidev_plan::probe_state::ok && untested.empty()) {
         facts.push_back("no graphics card");
     }
 
@@ -1153,12 +1265,16 @@ std::string facts_text(const pc_facts & pc) {
         all += (i > 0 ? ", " : "") + facts[i];
     }
     std::string s = wrap(all, "Your PC: ", 9);
+    for (const auto & c : untested) { // v1.2.7
+        s += "\n" + wrap(untested_card_line(c), "", 2);
+    }
 
     if (!pc.card_message.empty()) {
         s += "\n" + wrap(plain(pc.card_message));
     } else if (pc.card_probe == aidev_plan::probe_state::failed || pc.card_probe == aidev_plan::probe_state::timed_out) {
         s += "\nCould not check the graphics card.";
     }
+    cards.insert(cards.end(), untested.begin(), untested.end()); // v1.2.7
     for (const auto & c : cards) {
         if (!c.usable && !c.why_not.empty()) {
             s += "\n" + wrap(card_name(c) + " is not used: " + plain(c.why_not));
@@ -1174,6 +1290,9 @@ std::string setup_title(const setup & s) {
 std::string changed_place_text(const setup & s) {
     if (!s.changed_where) {
         return "";
+    }
+    if (s.shared_card && on_card(s)) { // v1.2.7: nothing is behind such a card
+        return "The card shares the RAM, so the whole model is on the card.";
     }
     return on_card(s) ? model_name_of(s) + " needs more than the graphics card has free, so the PC's memory works behind it."
                       : "No graphics card can be used for this, so the processor does the work.";
@@ -1204,9 +1323,64 @@ std::string answer_text(const setup & s) {
     return out;
 }
 
+std::string card_library_words(const std::string & backend) {
+    return backend == "CUDA"     ? "NVIDIA CUDA"
+         : backend == "ROCm"     ? "AMD ROCm"
+         : backend == "SYCL"     ? "Intel SYCL"
+         : backend == "Metal"    ? "Apple Metal"
+         : backend == "OpenVINO" ? "Intel OpenVINO"
+                                 : plain(backend); // "Vulkan", "OpenCL"
+}
+
+std::string card_start_text(const setup & s, bool goes_on, const std::string & missing) {
+    if (!missing.empty() && s.where == place::cpu) {
+        return wrap(missing);
+    }
+    if (!s.untested_card) {
+        return "";
+    }
+    std::string t = "Untested card type (" + card_library_words(s.backend) + "): aidevgen was never run on it by us.";
+    if (goes_on) {
+        t += " If it does not start, aidevgen goes on with the processor.";
+    }
+    if (s.shared_card) {
+        t += " The card shares the RAM, so the whole model is on the card.";
+    }
+    return wrap(t);
+}
+
+std::string library_missing_text(const user_choice & asked, const pc_facts & pc, const plan_result & plan) {
+    if (asked.library.empty() || asked.where == place::cpu ||
+        std::any_of(plan.setups.begin(), plan.setups.end(),
+                    [&asked](const setup & s) { return on_card(s) && s.backend == asked.library; })) {
+        return "";
+    }
+    const std::string words = card_library_words(asked.library);
+    // the cards of that library that work: none = the line of a PC without a card, with the library's name
+    const aidev_plan::model_row * m     = asked.model.empty() ? nullptr : aidev_plan::find_model(asked.model);
+    bool                          found = false;
+    bool                          can   = false; // one of them computes this model
+    std::string                   why;
+    for (const auto & c : pc.cards) {
+        if (c.usable && c.backend == asked.library) {
+            const std::string no = m != nullptr ? aidev_plan::card_cannot_run(c, *m) : "";
+            found = true;
+            can   = can || no.empty();
+            why   = no.empty() ? why : no;
+        }
+    }
+    if (!found) {
+        return "No " + words + " graphics card can be used for this, so the processor does the work.";
+    }
+    if (!can) {
+        return why; // the plan's own sentence: it ends with "so it runs on the processor here"
+    }
+    return "The " + words + " graphics card has too little memory for this, so the processor does the work.";
+}
+
 std::string start_text(const setup & s) {
     std::string speed = "There is no speed estimate for this setup.";
-    if (s.est_tok_s > 0) {
+    if (s.est_tok_s > 0 && !no_speed_kind(s)) {
         const int chats = chats_started(s);
         speed = speed_words(s) + (chats > 1 ? " for all " + std::to_string(chats) + " chats together" : "") + " (estimate).";
         speed[0] = (char) std::toupper((unsigned char) speed[0]);
@@ -1305,13 +1479,13 @@ std::string step_down_text(const setup & failed, const setup & next) {
     if (next.profile != failed.profile) {
         s += ", profile " + next.profile;
     }
-    if (on_card(failed) && !on_card(next)) {
+    if (on_card(failed) && !on_card(next) && !failed.untested_card) { // v1.2.7: of an untested card nothing is known
         s += ", which is slower";
     }
     return wrap(s + ".");
 }
 
-std::string screen_text(const pc_facts & pc, const plan_result & plan) {
+std::string screen_text(const pc_facts & pc, const plan_result & plan, const std::string & missing, bool mac) {
     std::string out = facts_text(pc) + "\n\n";
     if (plan.recommended < 0 || plan.recommended >= (int) plan.setups.size()) {
         return out + NOTHING + "Let aidevgen pick again with M, W, P or C.\n\n" + KEYS;
@@ -1328,7 +1502,10 @@ std::string screen_text(const pc_facts & pc, const plan_result & plan) {
     if (s.ans != answer::full_speed) {
         out += "   " + answer_line(s) + "\n"; // not wrapped, so that its column stays
     }
-    add(changed_place_text(s));
+    add(missing.empty() ? changed_place_text(s) : missing); // v1.2.7: --library without such a card names the library
+    if (s.untested_card) {
+        add("Untested card type (" + card_library_words(s.backend) + "): never run with aidevgen by us.");
+    }
     if (chats_started(s) > 1) {
         add(std::to_string(chats_started(s)) + " chats at the same time. The speed is for all of them together.");
     }
@@ -1340,7 +1517,16 @@ std::string screen_text(const pc_facts & pc, const plan_result & plan) {
         out += "   " + store + "\n";
     }
     out += "   Same as typing:  " + short_command(pc, s) + "\n";
-    return out + "\n" + KEYS;
+    out += "\n" + std::string(KEYS);
+    if (mac) { // v1.2.7: a Mac is not called a PC on this screen
+        for (const char * words : { "Your PC:", "for your PC:", "for this PC," }) {
+            const size_t at = out.find(words);
+            if (at != std::string::npos) {
+                out.replace(out.find("PC", at), 2, "Mac");
+            }
+        }
+    }
+    return out;
 }
 
 std::vector<int> table_order(const plan_result & plan) {
@@ -1351,11 +1537,13 @@ std::vector<int> table_order(const plan_result & plan) {
     }
     order.insert(order.end(), t.others.begin(), t.others.end());
     order.insert(order.end(), t.without_card.begin(), t.without_card.end());
+    order.insert(order.end(), t.untested.begin(), t.untested.end()); // v1.2.7
     return order;
 }
 
-std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, bool details) {
+std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, bool details, const std::string & missing) {
     std::string out = facts_text(pc) + "\n";
+    out += missing.empty() ? "" : wrap(missing) + "\n"; // v1.2.7
     if (plan.setups.empty()) {
         return out + "\n" + NOTHING + "Start aidevgen with no options to let it pick.";
     }
@@ -1404,6 +1592,9 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
             t += text.empty() ? "" : wrap(text, indent, indent.size()) + "\n";
         };
         note(speed_mark(s));
+        if (s.untested_card && !no_speed_kind(s)) { // v1.2.7: measured here, so it stands among the others
+            note("Untested card type (" + card_library_words(s.backend) + ").");
+        }
         if (own_chats && chats_started(s) > 1) {
             note(std::to_string(chats_started(s)) + " chats at the same time. The speed is for all of them together.");
         }
@@ -1412,7 +1603,7 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         if (s.ans != answer::full_speed) {
             t += indent + answer_line(s) + "\n";
         }
-        if (s.changed_where) {
+        if (s.changed_where && (missing.empty() || on_card(s))) { // v1.2.7: `missing` is said once, above
             note(changed_place_text(s));
         }
         note(gave_up_text(s));
@@ -1477,7 +1668,10 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
             if (longest) {
                 row = pad(row, LONGEST_COLUMN) + longest_cell(s);
             }
-            out += row + "\n" + notes(s) + numbers(s);
+            // v1.2.7: a card type that aidevgen never ran is not picked by itself, so its row says what starts it
+            const std::string how = no_speed_kind(s) && s.ans != answer::cannot_run
+                                        ? indent + "To start it, type:  " + untested_command(s) + "\n" : std::string();
+            out += row + "\n" + notes(s) + how + numbers(s);
         }
     };
 
@@ -1491,6 +1685,10 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
         if (s.longest_chat > 0) {
             out += indent + "Longest chat: " + aidev_plan::context_text(s.longest_chat) + " (" + context_words(s.longest_chat) + ").\n";
         }
+        if (no_speed_kind(s)) { // v1.2.7
+            out += wrap("Untested card type (" + card_library_words(s.backend) + "): never run with aidevgen by us.",
+                        indent, indent.size()) + "\n";
+        }
         out += notes(s);
         if (s.ans != answer::cannot_run) {
             out += indent + "To start it, type:  " + short_command(pc, s) + "\n";
@@ -1503,11 +1701,18 @@ std::string math_text(const pc_facts & pc, const plan_result & plan, bool ask, b
     }
     if (!t.without_card.empty()) {
         // on a PC whose card is too small to help, the processor is not the slower one
-        const std::string title = t.best < 0 || on_card(plan.setups[t.best]) ? "WITHOUT THE GRAPHICS CARD (slower)"
-                                                                             : "WITHOUT THE GRAPHICS CARD";
+        // v1.2.7: beside an untested card type nobody knows which is slower
+        const std::string title = t.best < 0 || (on_card(plan.setups[t.best]) && !no_speed_kind(plan.setups[t.best]))
+                                      ? "WITHOUT THE GRAPHICS CARD (slower)" : "WITHOUT THE GRAPHICS CARD";
         // the column's name is on the block above; here only when there is none
         out += t.others.empty() ? heading(title) : "\n" + title + "\n";
         rows(t.without_card);
+    }
+    if (!t.untested.empty()) { // v1.2.7: after all the others, with one heading
+        const std::string title = "Untested card types (never run with aidevgen by us, no speed estimate):";
+        out += t.others.empty() && t.without_card.empty() ? heading(title) : "\n" + title + "\n";
+        rows(t.untested);
+        out += "aidevgen --benchmark with the same choices measures it on this PC.\n";
     }
 
     out += shown(measured_here) ? "\nSpeeds are estimates unless marked measured on this PC. A token is a piece of a word."

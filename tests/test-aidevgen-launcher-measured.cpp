@@ -1614,6 +1614,159 @@ static void test_add_price() {
     CHECK(read_timings("x" + timings_text(0, 15, 600, 41, 1000, 30, 20), t) && t.tried == 30 && t.right == 20);
 }
 
+//
+// v1.2.7: a setup on an untested card type
+//
+
+static setup untested_setup(const char * library) {
+    setup s = tested_setup();
+    s.backend       = library;
+    s.untested_card = true;
+    return s;
+}
+
+static measured_speed library_row(const char * library, double tok_s) {
+    measured_speed m;
+    CHECK(benchmark_row(untested_setup(library), { tok_s, tok_s, tok_s }, false, m));
+    return m;
+}
+
+static void test_library_rows() {
+    const pc_print pc = test_print();
+    // the benchmark names the library, and only for such a setup
+    for (const char * library : { "ROCm", "SYCL", "Metal", "OpenCL", "OpenVINO", "Vulkan" /* built-in graphics */ }) {
+        const measured_speed m = library_row(library, 41.5);
+        CHECK_EQ_STR(m.library, library);
+        const std::string text = add_to_record("", pc, m);
+        CHECK_EQ_STR(text, std::string(FIRST_LINE_127) + "\npc " + pc.pc + "\ncards " + pc.cards +
+                           "\nsetup model=kiwi where=gpu profile=exact context=16384 chats=1 chat_bits=8 threads=1 guesses=3"
+                           " tok_s=41.50 read_tok_s=0.00 card_cache_mib=0 read_batch=1024 est_tok_s=76.10 library=" + library + "\nend\n");
+        const auto got = read_record(text, pc);
+        CHECK(got.size() == 1 && same(got[0], m) && got[0].library == library);
+        CHECK(old_launcher::read_125(text, pc).empty()); // the launchers before v1.2.7 do not use a file with such a line
+    }
+    setup tested = tested_setup();
+    for (const char * library : { "CUDA", "Vulkan" }) {
+        tested.backend = library;
+        measured_speed m;
+        CHECK(benchmark_row(tested, { 98.2, 98.2, 98.2 }, false, m));
+        CHECK(m.library.empty() && !has(add_to_record("", pc, m), "library"));
+    }
+
+    // the same setup of a card that v1.2.6 knew and of two libraries: three rows, and each one replaces only its own
+    std::string text = add_to_record("", pc, full_row());
+    text = add_to_record(text, pc, library_row("ROCm", 41.5));
+    text = add_to_record(text, pc, library_row("Vulkan", 33));
+    CHECK(read_record(text, pc).size() == 3);
+    text = add_to_record(text, pc, library_row("ROCm", 44));
+    auto got = read_record(text, pc);
+    CHECK(got.size() == 3);
+    if (got.size() == 3) {
+        CHECK(same(got[0], full_row()) && got[0].library.empty());
+        CHECK(got[1].library == "Vulkan" && got[1].tok_s == 33);
+        CHECK(got[2].library == "ROCm" && got[2].tok_s == 44);
+    }
+    text = add_to_record(text, pc, full_row());
+    got  = read_record(text, pc);
+    CHECK(got.size() == 3 && got[2].library.empty() && got[0].library == "Vulkan" && got[1].library == "ROCm");
+
+    // with the stages of a long chat and with what a guessed word costs: every line of the setup names the library
+    measured_speed full = priced_row();
+    full.where        = "gpu";
+    full.library      = "Metal";
+    full.chat_step_ms = staged_row().chat_step_ms;
+    text = add_to_record(add_to_record("", pc, full), pc, full_row());
+    got  = read_record(text, pc);
+    CHECK(got.size() == 2 && got[0].library == "Metal" && got[0].chat_step_ms.size() == 3 && same_price(got[0], full));
+    CHECK(got.size() == 2 && got[1].library.empty() && no_price(got[1]));
+    CHECK(has(text, " est_tok_s=27.50 library=Metal chat=2013:19.60,8104:19.95,16290:20.50\n"));
+    size_t named = 0;
+    for (size_t at = text.find(" library=Metal"); at != std::string::npos; at = text.find(" library=Metal", at + 1)) {
+        ++named;
+    }
+    CHECK(named == 3);
+    // a try without a result
+    measured_speed tried = library_row("SYCL", 41.5);
+    tried.tok_s = 0;
+    got = read_record(add_to_record("", pc, tried), pc);
+    CHECK(got.size() == 1 && got[0].tok_s == 0 && got[0].library == "SYCL");
+}
+
+static void test_damaged_library() {
+    const pc_print    pc   = test_print();
+    const std::string text = add_to_record("", pc, library_row("ROCm", 41.5));
+    CHECK(read_record(text, pc).size() == 1);
+    for (const char * bad : { " library=", " library=rocm", " library=HIP", " library=ROCm ", " library=ROCm x", " library=ROCm library=ROCm",
+                              " library=CPU", "  library=ROCm", " Library=ROCm" }) {
+        CHECK(read_record(replaced(text, " library=ROCm", bad), pc).empty());
+    }
+    CHECK(read_record(replaced(text, "where=gpu", "where=cpu"), pc).empty()); // the processor has no library
+    // the word under the mark of an older version, and that mark without the word
+    for (const char * older : { "version 1.2.5", "version 1.2.6" }) {
+        CHECK(read_record(replaced(text, "version 1.2.7", older), pc).empty());
+        CHECK(read_record(replaced(add_to_record("", pc, full_row()), "version 1.2.5", "version 1.2.7"), pc).empty());
+    }
+    // a file that cannot be read is replaced, as before
+    const std::string again = add_to_record(replaced(text, " library=ROCm", " library=HIP"), pc, full_row());
+    CHECK_EQ_STR(again, add_to_record("", pc, full_row()));
+}
+
+// a record that only has what v1.2.6 knew stays, letter for letter, what v1.2.6 wrote
+static void test_libraries_and_older_launchers() {
+    const pc_print    pc  = test_print();
+    const std::string row = "setup model=kiwi where=gpu profile=exact context=16384 chats=1 chat_bits=8 threads=1 guesses=3"
+                            " tok_s=98.20 read_tok_s=1700.50 card_cache_mib=0 read_batch=1024 est_tok_s=76.10";
+    const std::string top = "\npc " + pc.pc + "\ncards " + pc.cards + "\n";
+    const std::string of_125 = "aidevgen measured speeds, version 1.2.5" + top + row + "\nend\n";
+    const std::string of_126 = "aidevgen measured speeds, version 1.2.6" + top + replaced(row, "context=16384", "context=32768") +
+                               " chat=2013:19.60,8104:19.95,16290:20.50\nend\n";
+    for (const std::string & old : { of_125, of_126 }) {
+        const auto got = read_record(old, pc);
+        CHECK(got.size() == 1 && got[0].library.empty());
+        if (got.size() == 1) {
+            CHECK_EQ_STR(add_to_record(old, pc, got[0]), old); // written back as it was
+        }
+        // a line with a library is added: the older rows stay as they are, under the new mark
+        const std::string now = add_to_record(old, pc, library_row("Metal", 41.5));
+        CHECK(now.rfind("aidevgen measured speeds, version 1.2.7\n", 0) == 0);
+        CHECK(has(now, without_first_line(replaced(old, "end\n", ""))));
+        CHECK(read_record(now, pc).size() == 2);
+    }
+}
+
+// built-in graphics and the cards of the other libraries are not part of the PC's key: with them in it every PC that has
+// built-in graphics would lose what it measured with v1.2.6
+static void test_key_without_the_other_cards() {
+    hw_info      hw = test_hw();
+    hw_info::gpu g;
+    g.backend       = "Vulkan";
+    g.dev_name      = "Vulkan1";
+    g.description   = "Intel(R) UHD Graphics 770";
+    g.vram_total    = 32 * GiB;
+    g.vram_free     = 30 * GiB;
+    g.shared_memory = true;
+    hw.other_gpus.push_back(g);
+    g.backend       = "ROCm";
+    g.dev_name      = "ROCm0";
+    hw.other_gpus.push_back(g);
+    const pc_print now = make_pc_print(hw, test_mem(), true), before = test_print();
+    CHECK_EQ_STR(now.pc, before.pc);
+    CHECK_EQ_STR(now.cards, before.cards);
+    CHECK_EQ_STR(hardware_fingerprint(hw, test_mem()), hardware_fingerprint(test_hw(), test_mem()));
+    CHECK(read_record(add_to_record("", before, full_row()), now).size() == 1);
+}
+
+static void test_no_check_by_itself_on_an_untested_card() {
+    setup s = at_place(durian_plan(test_pc(), {}), place::hybrid);
+    CHECK(self_measure_due(true, false, false, s, {}));
+    s.untested_card = true;
+    for (const bool json : { false, true }) {
+        for (const bool asked : { false, true }) {
+            CHECK(!self_measure_due(true, json, asked, s, {}));
+        }
+    }
+}
+
 int main() {
     test_round_trip();
     test_damaged();
@@ -1650,5 +1803,10 @@ int main() {
     test_older_launchers_read_it();
     test_no_guess_question();
     test_add_price();
+    test_library_rows();
+    test_damaged_library();
+    test_libraries_and_older_launchers();
+    test_key_without_the_other_cards();
+    test_no_check_by_itself_on_an_untested_card();
     return test_summary("test-aidevgen-launcher-measured");
 }

@@ -491,6 +491,8 @@ static void test_help_pages() {
               We measured no loss of quality.
   exact:      with 4 or 8 its replies can differ from the model's own output.
   Not NVIDIA: a graphics card of another make keeps 16.
+  Library:    a card used through AMD ROCm, Intel SYCL, Apple Metal, OpenCL or OpenVINO keeps 16
+              unless you type a value.
   Example:    aidevgen --model kiwi --chat-bits 16
 )");
     // v1.2.6, V126_VULKAN_4BIT on: the one row that changes
@@ -508,6 +510,8 @@ static void test_help_pages() {
   exact:      with 4 or 8 its replies can differ from the model's own output.
   Not NVIDIA: a graphics card of another make gets the same default. That was tested on one
               NVIDIA card driven through Vulkan, not on an AMD or Intel card.
+  Library:    a card used through AMD ROCm, Intel SYCL, Apple Metal, OpenCL or OpenVINO keeps 16
+              unless you type a value.
   Example:    aidevgen --model kiwi --chat-bits 16
 )");
     all_later_defaults_off();
@@ -2226,6 +2230,392 @@ static void test_v126_ready() {
     CHECK(has(json_ready(s, 8133), "\"chat_store\":\"C:/caf\\u00e9\",\"chat_store_limit_gb\":0.5}"));
 }
 
+//
+// v1.2.7: card types that aidevgen never ran, and --library. every card, setup and plan here is made by hand, so the
+// texts do not depend on what the plan decides
+//
+
+static aidev_plan::card_fact other_card(const char * backend, const char * dev, const char * description, int mib, bool shared) {
+    aidev_plan::card_fact c;
+    c.backend       = backend;
+    c.dev_name      = dev;
+    c.description   = description;
+    c.mem_total     = mib * aidev_plan::MiB;
+    c.shared_memory = shared;
+    return c;
+}
+
+static aidev_plan::card_fact metal_card()  { return other_card("Metal", "MTL0", "Apple M4 Pro", 36864, true); }
+static aidev_plan::card_fact opencl_card() { return other_card("OpenCL", "GPUOpenCL", "QUALCOMM Adreno(TM) 830", 11000, true); }
+static aidev_plan::card_fact rocm_card()   { return other_card("ROCm", "ROCm0", "AMD Radeon RX 7900 XTX", 24560, false); }
+static aidev_plan::card_fact builtin_card() {
+    return other_card("Vulkan", "Vulkan1", "Intel(R) Iris(R) Xe Graphics", 8192, true);
+}
+
+// a setup of a card type that aidevgen never ran: no speed
+static setup untested(const char * model, place where, const char * backend, bool shared) {
+    setup s         = make(model, where, "balanced", answer::full_speed, 0, "everything", ALL_HERE, "", false);
+    s.backend       = backend;
+    s.untested_card = true;
+    s.shared_card   = shared;
+    return s;
+}
+
+static pc_facts pc_two_cards() {
+    pc_facts pc = pc_big();
+    pc.cards.push_back(rocm_card());
+    return pc;
+}
+
+// two tested setups and two untested ones, in the order the plan gives them
+static plan_result plan_two_and_two() {
+    setup cherry   = make("cherry", place::hybrid, "exact", answer::full_speed, 63, "everything", ALL_HERE);
+    setup mango    = make("mango", place::cpu, "balanced", answer::slower, 6.2, "41% of experts", "Part is read from the drive.");
+    cherry.backend = "CUDA";
+    return plan_of({ cherry, mango, untested("mango", place::hybrid, "ROCm", false), untested("kiwi", place::gpu, "ROCm", false) });
+}
+
+static void test_v127_card_lines() {
+    pc_facts pc = pc_of(47.9, aidev_plan::drive_kind::ssd, 14);
+
+    const struct { aidev_plan::card_fact card; const char * line; } lines[] = {
+        { metal_card(), "Graphics card Apple M4 Pro (36 GB): Apple Metal, shares the RAM, untested card type" },
+        { opencl_card(), "Graphics card QUALCOMM Adreno 830 (11 GB): OpenCL, shares the RAM, untested card type" },
+        { rocm_card(), "Graphics card Radeon RX 7900 XTX (24 GB): AMD ROCm, untested card type" },
+        { builtin_card(), "Graphics card Iris Xe Graphics (8 GB): Vulkan, shares the RAM, untested card type" },
+        { other_card("SYCL", "SYCL0", "Intel(R) Arc(TM) A770 Graphics", 16288, false),
+          "Graphics card Arc A770 Graphics (16 GB): Intel SYCL, untested card type" },
+        { other_card("OpenVINO", "OPENVINO0", "Intel(R) Arc(TM) Graphics", 8192, true),
+          "Graphics card Arc Graphics (8 GB): Intel OpenVINO, shares the RAM, untested card type" },
+    };
+    for (const auto & l : lines) {
+        pc.cards             = { l.card };
+        const std::string t  = facts_text(pc);
+        check_text(t);
+        // "no graphics card" is not said beside one
+        CHECK_EQ_STR(t, std::string("Your PC: 48 GB memory, 14-core processor\n") + l.line);
+    }
+
+    // beside a tested card the first line stays as it was
+    pc                       = pc_big();
+    const std::string before = facts_text(pc);
+    CHECK_EQ_STR(before, "Your PC: 64 GB memory, 12-core processor, graphics card RTX 3060 (12 GB)");
+    pc.cards.push_back(builtin_card());
+    CHECK_EQ_STR(facts_text(pc), before + "\nGraphics card Iris Xe Graphics (8 GB): Vulkan, shares the RAM, untested card type");
+
+    // one that cannot be used says so and why; one that works through another part of aidevgen is named once
+    aidev_plan::card_fact old = opencl_card();
+    old.usable                = false;
+    old.why_not               = "This chip is too old.";
+    pc                        = pc_of(11.9, aidev_plan::drive_kind::ssd, 8);
+    pc.cards                  = { old };
+    CHECK_EQ_STR(facts_text(pc), "Your PC: 12 GB memory, 8-core processor\n"
+                                 "Graphics card QUALCOMM Adreno 830 (11 GB): OpenCL, shares the RAM, untested card type, not used\n"
+                                 "QUALCOMM Adreno 830 is not used: This chip is too old.");
+    aidev_plan::card_fact arc_vulkan = other_card("Vulkan", "Vulkan0", "Intel(R) Arc(TM) A770 Graphics", 16288, false);
+    aidev_plan::card_fact arc_sycl   = other_card("SYCL", "SYCL0", "Intel(R) Arc(TM) A770 Graphics", 16288, false);
+    pc.cards                         = { arc_vulkan, arc_sycl };
+    CHECK_EQ_STR(facts_text(pc), "Your PC: 12 GB memory, 8-core processor, graphics card Arc A770 Graphics (16 GB)\n"
+                                 "Graphics card Arc A770 Graphics (16 GB): Intel SYCL, untested card type");
+    pc.cards[1].usable = false;
+    CHECK_EQ_STR(facts_text(pc), "Your PC: 12 GB memory, 8-core processor, graphics card Arc A770 Graphics (16 GB)");
+
+    CHECK_EQ_STR(card_library_words("CUDA"), "NVIDIA CUDA");
+    CHECK_EQ_STR(card_library_words("Vulkan"), "Vulkan");
+}
+
+static void test_v127_math() {
+    const pc_facts    pc   = pc_two_cards();
+    const plan_result plan = plan_two_and_two();
+    const std::string t    = math_text(pc, plan);
+    check_text(t);
+    CHECK_EQ_STR(without_command(t).substr(0, without_command(t).find("\nUntested card types")),
+R"(Your PC: 64 GB memory, 12-core processor, graphics card RTX 3060 (12 GB)
+Graphics card Radeon RX 7900 XTX (24 GB): AMD ROCm, untested card type
+
+BEST FOR YOUR PC
+  1  Cherry                 best quality     about 63 tokens a second    uses the graphics card
+     To start it, type:  <command>
+
+WITHOUT THE GRAPHICS CARD (slower)
+  2  Mango                       best           about 6.2            processor only
+     slower       Part of the model is read from the drive while replying. It still runs.
+)");
+    CHECK_EQ_STR(t.substr(t.find("\nUntested card types")), std::string(R"(
+Untested card types (never run with aidevgen by us, no speed estimate):
+  3  Mango                       best           not measured         graphics card
+     To start it, type:  aidevgen --model mango --where hybrid --library rocm
+  4  Kiwi                        good           not measured         graphics card
+     To start it, type:  aidevgen --model kiwi --where gpu --library rocm
+aidevgen --benchmark with the same choices measures it on this PC.
+
+Speeds are estimates. A token is a piece of a word.)") + ASK);
+
+    // the rows before the untested block are letter for letter those of the plan without the untested setups
+    plan_result tested = plan;
+    tested.setups.resize(2);
+    pc_facts one = pc_big();
+    const std::string old = without_command(math_text(one, tested, false));
+    const std::string now = without_command(math_text(one, plan, false));
+    const size_t      at  = old.find("\nSpeeds are estimates.");
+    CHECK(at != std::string::npos && now.compare(0, at, old, 0, at) == 0);
+    CHECK(!has(old, "Untested") && !has(old, "not measured") && !has(old, "--library"));
+
+    // the numbers: the untested rows follow, and are started and measured by their number
+    CHECK(table_order(plan) == std::vector<int>({ 0, 1, 2, 3 }));
+    screen_reply r = screen_input("3", "", true, pc, plan, user_choice());
+    CHECK(r.action == screen_action::start && r.index == 2);
+    r = screen_input("t4", "", true, pc, plan, user_choice());
+    CHECK(r.action == screen_action::test && r.index == 3);
+    r = screen_input("5", "", true, pc, plan, user_choice());
+    CHECK(r.action == screen_action::again && r.index == -1);
+
+    // a model is listed once for each card library; the plan's order decides which way
+    plan_result twice = plan;
+    twice.setups.push_back(untested("mango", place::gpu, "ROCm", false));
+    CHECK(table_order(twice) == std::vector<int>({ 0, 1, 2, 3 }));
+    twice.setups.push_back(untested("mango", place::gpu, "Vulkan", true));
+    CHECK(table_order(twice) == std::vector<int>({ 0, 1, 2, 3, 5 }));
+
+    // one that this PC measured stands among the others, with its speed, and still says what it is
+    plan_result measured            = plan;
+    measured.setups[3].est_tok_s    = 12;
+    measured.setups[3].speed_source = "measured";
+    const std::string m             = math_text(pc, measured, false);
+    check_text(m);
+    CHECK(has(m, "OTHER AI MODELS YOU CAN RUN"));
+    CHECK(has(m, "about 12             graphics card\n     Speed measured on this PC.\n     Untested card type (AMD ROCm).\n"));
+    CHECK(m.find("Kiwi") < m.find("Untested card types"));
+    // a number that nobody measured is never shown for such a card
+    plan_result wrong                     = plan;
+    wrong.setups[2].est_tok_s             = 33;
+    wrong.setups[2].est_tok_s_full_chat   = 31;
+    wrong.setups[2].est_read_tok_s        = 900;
+    CHECK(!has(math_text(pc, wrong), "about 33") && !has(math_text(pc, wrong), "about 31") && !has(math_text(pc, wrong), "about 900"));
+
+    // only untested card types beside the processor: the processor's rows are not "without the graphics card"
+    pc_facts mac = pc_of(47.9, aidev_plan::drive_kind::ssd, 14);
+    mac.cards    = { metal_card() };
+    setup cpu    = make("kiwi", place::cpu, "balanced", answer::full_speed, 30, "everything", ALL_HERE);
+    setup other  = make("mango", place::cpu, "balanced", answer::full_speed, 25, "everything", ALL_HERE);
+    const std::string mt = math_text(mac, plan_of({ cpu, other, untested("kiwi", place::gpu, "Metal", true) }), false);
+    check_text(mt);
+    CHECK(has(mt, "OTHER AI MODELS YOU CAN RUN") && !has(mt, "WITHOUT THE GRAPHICS CARD"));
+    CHECK(has(mt, "\nUntested card types (never run with aidevgen by us, no speed estimate):\n  3  Kiwi "));
+    CHECK(has(mt, "     To start it, type:  aidevgen --model kiwi --where gpu --library metal\n"));
+
+    // an untested one that is recommended (--library, or --where gpu without a tested card): the first block
+    plan_result best       = plan_of({ untested("mango", place::gpu, "Metal", true), cpu });
+    const std::string top  = math_text(mac, best, false);
+    check_text(top);
+    CHECK(has(top, "BEST FOR YOUR PC\n  1  Mango                  best quality     speed not measured    uses the graphics card\n"
+                   "     Untested card type (Apple Metal): never run with aidevgen by us.\n"
+                   "     To start it, type:  aidevgen --model mango --where gpu --library metal\n"));
+    CHECK(has(top, "\nWITHOUT THE GRAPHICS CARD\n") && !has(top, "(slower)"));
+    // a profile that is not the one such a setup gets by itself is named
+    best.setups[0].profile = "fast";
+    best.setups[0].context = 65536;
+    CHECK(has(math_text(mac, best, false), "aidevgen --model mango --where gpu --profile fast --context 64k --library metal\n"));
+
+    // --details: the full command names the library too
+    CHECK(has(math_text(pc, plan, false, true), "Command:  aidevgen --model kiwi --where gpu --profile balanced --library rocm\n"));
+}
+
+static void test_v127_start_lines() {
+    const setup shared = untested("mango", place::gpu, "Metal", true);
+    CHECK_EQ_STR(card_start_text(shared, true),
+                 "Untested card type (Apple Metal): aidevgen was never run on it by us. If it does not start, aidevgen\n"
+                 "goes on with the processor. The card shares the RAM, so the whole model is on the card.");
+    // a speed test tries nothing else
+    CHECK_EQ_STR(card_start_text(shared, false),
+                 "Untested card type (Apple Metal): aidevgen was never run on it by us. The card shares the RAM, so\n"
+                 "the whole model is on the card.");
+    CHECK_EQ_STR(card_start_text(untested("mango", place::hybrid, "ROCm", false), true),
+                 "Untested card type (AMD ROCm): aidevgen was never run on it by us. If it does not start, aidevgen\n"
+                 "goes on with the processor.");
+    for (const setup & s : { plan_two_and_two().setups[0], plan_two_and_two().setups[1] }) {
+        CHECK_EQ_STR(card_start_text(s, true), "");
+    }
+    CHECK(has(start_text(shared), "There is no speed estimate for this setup."));
+
+    // a hybrid choice on a card that shares the RAM: nothing is behind it
+    setup changed         = shared;
+    changed.changed_where = true;
+    CHECK_EQ_STR(changed_place_text(changed), "The card shares the RAM, so the whole model is on the card.");
+
+    // of a card type that never ran nobody says that the processor is slower than it
+    setup cpu   = make("mango", place::cpu, "balanced", answer::full_speed, 25, "everything", ALL_HERE);
+    CHECK_EQ_STR(step_down_text(shared, cpu), "Mango did not start on the graphics card. Trying the processor now.");
+
+    // the start screen of a recommended untested setup
+    pc_facts mac = pc_of(47.9, aidev_plan::drive_kind::ssd, 14);
+    mac.cards    = { metal_card() };
+    const std::string screen = screen_text(mac, plan_of({ shared, cpu }));
+    check_text(screen);
+    CHECK_EQ_STR(screen.substr(0, screen.find("\n\nEnter = start it")),
+                 "Your PC: 48 GB memory, 14-core processor\n"
+                 "Graphics card Apple M4 Pro (36 GB): Apple Metal, shares the RAM, untested card type\n\n"
+                 "Best for your PC:\n"
+                 "   Mango     best quality     speed not measured     uses the graphics card\n"
+                 "   Untested card type (Apple Metal): never run with aidevgen by us.\n"
+                 "   Same as typing:  aidevgen --model mango --where gpu --library metal");
+    // on a Mac the start screen says Mac, and nothing else changes
+    std::string as_mac = screen;
+    for (size_t at = as_mac.find(" Mac"); at != std::string::npos; at = as_mac.find(" Mac")) {
+        as_mac.erase(at, 4); // none before
+    }
+    CHECK_EQ_STR(as_mac, screen);
+    as_mac = screen_text(mac, plan_of({ shared, cpu }), "", true);
+    check_text(as_mac);
+    CHECK(has(as_mac, "Your Mac: ") && has(as_mac, "Best for your Mac:") && has(as_mac, "for this Mac, with its speed"));
+    CHECK(!has(as_mac, "PC"));
+}
+
+static void test_v127_library_not_here() {
+    const pc_facts pc  = pc_big();
+    setup          cpu = make("mango", place::cpu, "balanced", answer::full_speed, 25, "everything", ALL_HERE);
+    const plan_result on_cpu = plan_of({ cpu });
+    user_choice       c;
+    CHECK_EQ_STR(library_missing_text(c, pc, on_cpu), ""); // no --library
+    c.library                = "Metal";
+    const std::string none   = "No Apple Metal graphics card can be used for this, so the processor does the work.";
+    CHECK_EQ_STR(library_missing_text(c, pc, on_cpu), none);
+    c.where = place::cpu; // the processor was asked for
+    CHECK_EQ_STR(library_missing_text(c, pc, on_cpu), "");
+    c.where = place::gpu;
+    CHECK_EQ_STR(library_missing_text(c, pc, plan_of({ untested("mango", place::gpu, "Metal", true), cpu })), "");
+
+    // a card of that library is there: its weight format, or its memory
+    pc_facts mac = pc_of(15.8, aidev_plan::drive_kind::ssd, 8);
+    mac.cards    = { metal_card() };
+    CHECK_EQ_STR(library_missing_text(c, mac, on_cpu),
+                 "The Apple Metal graphics card has too little memory for this, so the processor does the work.");
+    c.model                             = "ternberry";
+    const aidev_plan::model_row * m     = aidev_plan::find_model("ternberry");
+    const std::string             why   = aidev_plan::card_cannot_run(metal_card(), *m);
+    CHECK(!why.empty());
+    CHECK_EQ_STR(library_missing_text(c, mac, on_cpu), why);
+
+    // it takes the place of the line of --where gpu without a card, on the screen, in the table and at the start
+    setup changed         = cpu;
+    changed.changed_where = true;
+    const std::string generic = "No graphics card can be used for this";
+    CHECK(has(screen_text(pc, plan_of({ changed })), generic)); // without --library: as before
+    const std::string screen = screen_text(pc, plan_of({ changed }), none);
+    check_text(screen);
+    CHECK(has(flat(screen), none) && !has(screen, generic));
+    const std::string table = math_text(pc, plan_of({ changed }), false, false, none);
+    check_text(table);
+    CHECK(has(table, "(12 GB)\n" + none + "\n") && !has(table, generic));
+    CHECK_EQ_STR(card_start_text(changed, true, none), none);
+    CHECK_EQ_STR(card_start_text(cpu, true, none), none);
+}
+
+static void test_v127_same_words_other_library() {
+    // an NVIDIA card and an AMD card through Vulkan, both tested: "--where hybrid" alone picks the NVIDIA one, so a
+    // setup of the other one (from --library vulkan) names its library
+    pc_facts pc = pc_approved();
+    pc.cards.push_back(other_card("Vulkan", "Vulkan0", "AMD Radeon RX 6600", 8176, false));
+    setup s   = make("mango", place::hybrid, "balanced", answer::full_speed, 40, "everything", ALL_HERE);
+    s.backend = "Vulkan";
+    CHECK(has(screen_text(pc, plan_of({ s })), " --where hybrid --profile balanced --library vulkan\n"));
+    s.backend = "CUDA";
+    CHECK(!has(screen_text(pc, plan_of({ s })), "--library"));
+}
+
+static void test_v127_json() {
+    pc_facts pc = pc_recorded();
+    setup    s  = recorded("kiwi", place::gpu, "exact", 8192, 76.1);
+    s.backend   = "CUDA";
+    // a PC and a setup without such a card: no new field, so the lines are those of v1.2.6
+    CHECK(!has(json_pc(pc), "shared_memory") && !has(json_pc(pc), "tested"));
+    CHECK(!has(json_setup(s), "untested_card") && !has(json_setup(s), "shared_card"));
+    const std::string old_setup = json_setup(s);
+
+    aidev_plan::card_fact m = metal_card();
+    m.mem_free              = 30720 * aidev_plan::MiB;
+    pc.cards.push_back(m);
+    CHECK_EQ_STR(json_pc(pc),
+        "{\"ram_gb\":64,\"cores\":12,\"drive\":\"ssd\",\"cards\":["
+        "{\"name\":\"NVIDIA GeForce RTX 3060\",\"memory_gb\":12.0,\"free_gb\":11.0,\"backend\":\"CUDA\",\"usable\":true,"
+        "\"shared_memory\":false,\"tested\":true},"
+        "{\"name\":\"Apple M4 Pro\",\"memory_gb\":36.0,\"free_gb\":30.0,\"backend\":\"Metal\",\"usable\":true,"
+        "\"shared_memory\":true,\"tested\":false}]}");
+
+    const setup u = untested("mango", place::gpu, "Metal", true);
+    CHECK_EQ_STR(json_setup(u),
+        "{\"model\":\"mango\",\"where\":\"gpu\",\"profile\":\"balanced\",\"context\":8192,\"chats\":1,\"quality\":\"best\","
+        "\"answer\":\"full_speed\",\"speed_estimate\":0.0,\"downloaded\":false,"
+        "\"command\":\"aidevgen --model mango --where gpu --profile balanced --library metal\",\"chat_bits\":16,"
+        "\"longest_chat\":0,\"speed_estimate_full_chat\":0.0,\"reading_speed_estimate\":0.0,\"gave_up\":[],"
+        "\"may_not_start\":false,\"low_page_file\":false,\"speed_source\":\"estimate\",\"untested_card\":true,"
+        "\"shared_card\":true}");
+    CHECK_EQ_STR(json_setup(s), old_setup);
+    setup separate = untested("mango", place::hybrid, "ROCm", false);
+    CHECK(has(json_setup(separate), ",\"speed_source\":\"estimate\",\"untested_card\":true,\"shared_card\":false}"));
+    CHECK(has(json_plan(pc, u), ",\"untested_card\":true,\"shared_card\":true}}"));
+    CHECK(has(json_retry(u), ",\"untested_card\":true,\"shared_card\":true}}"));
+    CHECK(has(json_benchmark(12, json_setup(u)), ",\"untested_card\":true,\"shared_card\":true}}"));
+    CHECK_EQ_STR(json_ready(u, 8080).substr(json_ready(u, 8080).find(",\"chat_bits\"")),
+                 ",\"chat_bits\":16,\"chat_store\":\"\",\"chat_store_limit_gb\":0.0}"); // as it was
+
+    // "choices": when one setup has them, every setup of the list has them, at its end
+    const std::string both = json_choices(pc, plan_of({ s, u }), { 0, 1 });
+    CHECK(has(both, "\"n\":1,\"recommended\":true,\"chat_bits\":16,"));
+    CHECK(has(both, "\"speed_source\":\"estimate\",\"untested_card\":false,\"shared_card\":false},{"));
+    CHECK(has(both, "\"speed_source\":\"estimate\",\"untested_card\":true,\"shared_card\":true}]}"));
+    const std::string plain_list = json_choices(pc, plan_of({ s, s }), { 0, 1 });
+    CHECK(!has(plain_list, "untested_card") && !has(plain_list, "shared_card"));
+}
+
+static void test_v127_help() {
+    const std::string page = help_topic_text("library");
+    check_text(page);
+    CHECK_EQ_STR(page, R"(--library NAME     only the graphics cards of one card library
+
+  --library cuda       NVIDIA cards, through NVIDIA CUDA
+  --library vulkan     cards of most makers, through Vulkan
+  --library rocm       AMD cards, through AMD ROCm
+  --library sycl       Intel cards, through Intel SYCL
+  --library metal      Apple chips, through Apple Metal
+  --library opencl     Snapdragon chips and some others, through OpenCL
+  --library openvino   Intel chips, through Intel OpenVINO
+
+  Left out:   aidevgen picks for this PC. It does not pick an untested card type by itself until
+              this PC has measured it.
+  What:       a card library is the software through which aidevgen computes on a graphics card.
+              Which of these work depends on the aidevgen download you have.
+  Untested:   a card type marked "untested card type" was never run with aidevgen by us, so it has
+              no speed estimate.
+  Measure:    aidevgen --benchmark with the same choices measures it on this PC.
+  No card:    with no card for the library, the processor does the work. aidevgen says so.
+  OpenVINO:   an OpenVINO card is used only with --library openvino.
+  Example:    aidevgen --model mango --where gpu --library metal
+)");
+    CHECK_EQ_STR(help_topic_text("--library"), page);
+    CHECK_EQ_STR(closest_help_topic("library"), "library");
+    CHECK_EQ_STR(closest_help_topic("libary"), "library");
+    CHECK(has(flat(help_topic_text("help")), "Cards: library. New pages: chat-store, chat-store-size, self-measure."));
+    CHECK(has(help_text_v2(), "\n  --library NAME       only the cards of one card library, like rocm or metal\n"));
+
+    // the page and the options list say the same: the page has a row for every name the option takes, and no other
+    size_t rows = 0;
+    for (const std::string & line : lines_of(page)) {
+        const std::string lead = "  --library ";
+        if (line.rfind(lead, 0) == 0) {
+            const std::string name = line.substr(lead.size(), line.find(' ', lead.size()) - lead.size());
+            const cli_request r    = parse_cli({ "--library", name });
+            CHECK(!r.bad && aidev_plan::library_option(r.choice.library) == name);
+            ++rows;
+        }
+    }
+    CHECK(rows == aidev_plan::libraries().size());
+    for (const auto & word : option_words(page)) {
+        const auto & all = launcher_options();
+        CHECK(std::any_of(all.begin(), all.end(), [&](const option_row & o) { return o.name == word; }));
+    }
+}
+
 int main(int argc, char ** argv) {
     const pc_facts    pc   = pc_approved();
     const plan_result plan = aidev_plan::make_plan(pc, user_choice());
@@ -2266,5 +2656,12 @@ int main(int argc, char ** argv) {
     test_v126_long_chats_on_screen();
     test_v126_places();
     test_v126_ready();
+    test_v127_card_lines();
+    test_v127_math();
+    test_v127_start_lines();
+    test_v127_library_not_here();
+    test_v127_same_words_other_library();
+    test_v127_json();
+    test_v127_help();
     return test_summary("test-aidevgen-launcher-ui");
 }

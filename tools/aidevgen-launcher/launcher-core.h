@@ -46,13 +46,22 @@ struct hw_info {
     int      cores_host     = 0;
 
     struct gpu {
-        std::string backend;          // "CUDA" | "Vulkan"
+        std::string backend;          // "CUDA" | "Vulkan", in other_gpus also another name of aidev_plan::libraries()
         std::string dev_name;         // "-dev" value, e.g. "CUDA0"
         uint64_t    vram_free  = 0;
         uint64_t    vram_total = 0;
         std::string description;      // e.g. "NVIDIA GeForce RTX 3060", shown in the summary line
+        // v1.2.7, only ever set in other_gpus. the same facts as in aidev_plan::card_fact
+        bool        shared_memory = false; // its memory is the PC's RAM
+        std::string chip;             // OpenCL: "adreno-a8x" | "adreno-x" | "adreno-old" | "other"
+        std::string engine_setting;   // OpenVINO: the value of GGML_OPENVINO_DEVICE that selects it
+        std::string why_not;          // not "": this version cannot use it, it is only listed
     };
+    // the cards that v1.2.6 saw: CUDA and Vulkan ones with their own memory. --force, the summary line, the speed report
+    // and the PC's key (hardware_fingerprint) read this list, so nothing else may ever be put into it
     std::vector<gpu> gpus;
+    // v1.2.7: every other card: built-in graphics and the cards of the other libraries. only the plan reads them
+    std::vector<gpu> other_gpus;
 };
 
 // one entry per row of the model table, made from the table itself, so a new row is all a new model needs
@@ -260,8 +269,13 @@ private:
 // the GPUs in the output of `llama-server --list-devices` (stdout and stderr merged). after the
 // "Available devices:" header each device is "  <name>: <description> (<total> MiB, <free> MiB free)"
 // (common/arg.cpp common_print_available_devices). only CUDA<n> / Vulkan<n> devices are kept, and integrated
-// GPUs (integrated_devices) are left out: they share the system RAM, which they report as their memory
+// GPUs (integrated_devices) are left out: they share the system RAM, which they report as their memory.
+// this is hw_info::gpus: the list as v1.2.6 read it
 std::vector<hw_info::gpu> parse_list_devices(const std::vector<std::string> & lines);
+// v1.2.7: the cards that the list above leaves out, for hw_info::other_gpus: integrated GPUs, and the devices
+// ROCm<n>, SYCL<n>, MTL<n> (Metal), GPUOpenCL (no number) and OPENVINO<n> (only its graphics cards, not its CPU and NPU
+// entries). dev_name stays as the engine prints it. in list order, each "-dev" name once
+std::vector<hw_info::gpu> parse_other_devices(const std::vector<std::string> & lines);
 // the listed devices that are integrated GPUs, in list order: this fork's --list-devices ends their line
 // with " [integrated]" (ggml type IGPU); as a fallback, a Vulkan device the backend logged as
 // "ggml_vulkan: <n> = ... | uma: 1 | ..." (a DEBUG line, so only seen with verbose logging)

@@ -1,5 +1,6 @@
 // plan sweep for the hardware coverage campaign: make_plan() on made-up PC facts, one CSV line per plan.
-// no model is loaded and nothing is started. not a pass/fail test by itself: a checker script reads the CSV.
+// no model is loaded and nothing is started. with a file name it is not a pass/fail test by itself: a checker script reads the
+// CSV. v1.2.7: without arguments it is one: cards of the types that v1.2.6 did not plan never change its plans.
 //
 // standalone build like test-aidev-plan-place.cpp, from the repository root: this file together with
 // common/aidev-plan-{tables,place,rules,measured}.cpp and tools/aidevgen-launcher/launcher-*.cpp (all but
@@ -8,6 +9,7 @@
 //   test-aidev-plan-sweep <out.csv> [--jobs N]   the full product of the lists below (N threads, default 4,
 //                                                the lines keep the same order with any N)
 //   test-aidev-plan-sweep --typical <out.md>     a short table of typical PCs
+//   test-aidev-plan-sweep                        v1.2.7: the check of the untested cards (writes nothing), exit 1 = it failed
 //
 // exit 0 = written, and the RAM formulas copied here agreed with the plan in every line
 
@@ -454,7 +456,125 @@ static int typical(const char * path) {
     return 0;
 }
 
+//
+// v1.2.7, without arguments: every plan of a PC that v1.2.6 knew, again with cards of the other types in the list. the setups
+// of the first plan must be the first setups of the second one, field by field, with the same pick; and what comes after
+// them must be what an untested card may be
+//
+
+static bool same_setup(const setup & a, const setup & b) {
+    return a.model == b.model && a.where == b.where && a.profile == b.profile && a.chats == b.chats && a.context == b.context &&
+           a.changed_where == b.changed_where && a.backend == b.backend && a.devices == b.devices && a.every_word_on_card == b.every_word_on_card &&
+           a.guess_experts_on_card == b.guess_experts_on_card && a.card_cache_mib == b.card_cache_mib && a.cpu_share == b.cpu_share &&
+           a.experts_on_card == b.experts_on_card && a.model_mapped == b.model_mapped && a.ram_tier == b.ram_tier && a.lazy_lookup == b.lazy_lookup &&
+           a.prompt_cache_mib == b.prompt_cache_mib && a.from_card == b.from_card && a.from_ram == b.from_ram && a.from_ssd == b.from_ssd &&
+           a.experts_in_memory == b.experts_in_memory && a.ram_for_full_speed == b.ram_for_full_speed && a.card_for_full_speed == b.card_for_full_speed &&
+           a.guesses == b.guesses && a.spec_type == b.spec_type && a.use_helper == b.use_helper && a.threads == b.threads &&
+           a.threads_batch == b.threads_batch && a.cpu_mask_batch == b.cpu_mask_batch && a.poll0 == b.poll0 && a.chat_bits == b.chat_bits &&
+           a.chat_bits_typed == b.chat_bits_typed && a.read_batch == b.read_batch && a.guess_cap == b.guess_cap &&
+           a.grow_chat_memory == b.grow_chat_memory && a.saved_states == b.saved_states && a.low_page_file == b.low_page_file &&
+           a.fits_at_4_bit == b.fits_at_4_bit && a.longest_chat == b.longest_chat && a.gave_up == b.gave_up && a.draft_p_min == b.draft_p_min &&
+           a.est_tok_s_full_chat == b.est_tok_s_full_chat && a.est_read_tok_s == b.est_read_tok_s && a.speed_source == b.speed_source &&
+           a.est_tok_s_plan == b.est_tok_s_plan && a.chat_memory == b.chat_memory && a.chat_length == b.chat_length && a.places == b.places &&
+           a.chat_store_dir == b.chat_store_dir && a.chat_store_limit_mb == b.chat_store_limit_mb && a.chat_store_small == b.chat_store_small &&
+           a.give_back == b.give_back && a.ans == b.ans && a.est_tok_s == b.est_tok_s && a.chat_over_ram == b.chat_over_ram &&
+           a.chat_ram_missing == b.chat_ram_missing && a.tested_kind == b.tested_kind && a.in_memory == b.in_memory && a.reason == b.reason &&
+           a.next == b.next && a.to_download == b.to_download && a.untested_card == b.untested_card && a.shared_card == b.shared_card &&
+           a.no_host == b.no_host && a.engine_env == b.engine_env;
+}
+
+static bool may_be_untested(const pc_facts & pc, const setup & s) {
+    const card_fact * card = nullptr;
+    for (const auto & c : pc.cards) {
+        card = !s.devices.empty() && c.backend == s.backend && c.dev_name == s.devices[0] ? &c : card;
+    }
+    if (card == nullptr || card_tested(*card) || !s.untested_card || s.backend == "OpenVINO") { // OpenVINO: only by name
+        return false;
+    }
+    const bool one_place = s.where == place::gpu && s.experts_on_card && s.card_cache_mib == 0 && s.cpu_share == 0 && !s.model_mapped &&
+                           s.ram_for_full_speed <= pc.ram_total;
+    return card_cannot_run(*card, *find_model(s.model)).empty() && s.where != place::cpu && s.where != place::any && s.est_tok_s == 0 &&
+           s.est_tok_s_full_chat == 0 && s.est_read_tok_s == 0 && s.speed_source == "estimate" && !s.tested_kind && s.engine_env.empty() &&
+           s.shared_card == card->shared_memory && (s.backend == "Vulkan" || s.chat_bits == 16) && (!s.shared_card || one_place) &&
+           s.no_host == (s.shared_card && s.backend == "Vulkan");
+}
+
+static card_fact untested_card(const char * library, const char * dev, int mib, bool shared, const char * chip = "") {
+    card_fact c;
+    c.backend       = library;
+    c.dev_name      = dev;
+    c.mem_total     = (uint64_t) mib * MiB;
+    c.mem_free      = c.mem_total;
+    c.shared_memory = shared;
+    c.chip          = chip;
+    return c;
+}
+
+static int untested_check() {
+    std::atomic<long> checks{ 0 }, failed{ 0 }, more_rows{ 0 };
+    const std::vector<card_set> sets = card_sets();
+    models();
+    profiles();
+    libraries();
+    std::atomic<size_t>      next{ 0 };
+    std::vector<std::thread> pool;
+    const auto one = [&](const card_set & set) {
+        for (int ram : { 8, 16, 32, 64, 128 }) {
+            std::vector<card_fact> others = { untested_card("Vulkan", "Vulkan9", ram * 512, true), untested_card("Metal", "MTL0", ram * 700, true),
+                                              untested_card("OpenCL", "GPUOpenCL", ram * 1000, true, "adreno-x"),
+                                              untested_card("ROCm", "ROCm0", 24 * 1024, false), untested_card("SYCL", "SYCL0", 8 * 1024, false) };
+            others.push_back(untested_card("OpenVINO", "OPENVINO0", ram * 900, true));
+            others.back().engine_setting = "GPU";
+            for (drive_kind drive : { drive_kind::ssd, drive_kind::hdd, drive_kind::unknown }) {
+                const pc_facts before = make_pc(ram, ram == 16 ? 4 : 8, ram == 16 ? 8 : 16, set.cards, drive);
+                pc_facts       after  = before;
+                after.cards.insert(after.cards.begin(), others.begin(), others.end());
+                for (int m = -1; m < (int) models().size(); ++m) {
+                    for (place w : { place::any, place::cpu, place::gpu, place::hybrid }) {
+                        if (before.cards.empty() && (w == place::gpu || w == place::hybrid)) {
+                            continue; // a card was asked for and now there is one: not the plan of v1.2.6 any more
+                        }
+                        for (int context : { 0, 32768, 1048576 }) {
+                            user_choice c;
+                            c.model   = m < 0 ? "" : models()[(size_t) m].id;
+                            c.where   = w;
+                            c.context = context;
+                            const plan_result a = make_plan(before, c), b = make_plan(after, c);
+                            bool ok = a.recommended == b.recommended && a.setups.size() <= b.setups.size();
+                            for (size_t i = 0; ok && i < b.setups.size(); ++i) {
+                                ok = i < a.setups.size() ? same_setup(a.setups[i], b.setups[i]) : may_be_untested(after, b.setups[i]);
+                            }
+                            ++checks;
+                            more_rows += (long) (b.setups.size() - std::min(a.setups.size(), b.setups.size()));
+                            if (!ok && ++failed <= 10) {
+                                fprintf(stderr, "FAILED: %d GB, cards %s, model \"%s\", place \"%s\", context %d\n", ram, set.name.c_str(), c.model.c_str(),
+                                        place_word(w), context);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for (int j = 0; j < 4; ++j) {
+        pool.emplace_back([&] {
+            for (size_t i = next++; i < sets.size(); i = next++) {
+                one(sets[i]);
+            }
+        });
+    }
+    for (auto & t : pool) {
+        t.join();
+    }
+    failed += more_rows > 0 ? 0 : 1; // no setup of an untested card at all: nothing was checked
+    printf("test-aidev-plan-sweep: %ld checks, %ld failed (%ld setups of untested cards after the plans)\n", checks.load(), failed.load(), more_rows.load());
+    return failed.load() == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 1) {
+        return untested_check();
+    }
     if (argc == 3 && std::strcmp(argv[1], "--typical") == 0) {
         return typical(argv[2]);
     }
@@ -462,6 +582,6 @@ int main(int argc, char ** argv) {
         const int jobs = argc == 4 ? std::max(1, std::atoi(argv[3])) : 4;
         return sweep(argv[1], jobs);
     }
-    fprintf(stderr, "usage: %s <out.csv> [--jobs N] | --typical <out.md>\n", argv[0]);
+    fprintf(stderr, "usage: %s [<out.csv> [--jobs N] | --typical <out.md>]\n", argv[0]);
     return 2;
 }

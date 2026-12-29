@@ -223,10 +223,13 @@ size_t free_ram_bytes() {
         return (size_t) si.freeram * (size_t) si.mem_unit;
     }
     return 0;
-#else
+#elif defined(_SC_AVPHYS_PAGES)
     const long pages = sysconf(_SC_AVPHYS_PAGES);
     const long page_size = sysconf(_SC_PAGESIZE);
     return pages > 0 && page_size > 0 ? (size_t) pages * (size_t) page_size : 0;
+#else
+    // aidevgen v1.2.7: a system without that number (macOS, iOS): 0 = not known, which every caller allows
+    return 0;
 #endif
 }
 

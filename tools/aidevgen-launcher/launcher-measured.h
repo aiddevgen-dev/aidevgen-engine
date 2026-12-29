@@ -27,6 +27,11 @@
 //   setup ... guesses=3 tok_s=32.38 read_tok_s=18.48 ... est_tok_s=0.00    the guessed words: tried / kept
 // they are measured while the setup guesses, and stay when a later measurement of it has none (a plan may turn guessing
 // off because of them): the second line then says guesses=-1
+//
+// v1.2.7, a setup on an untested card type (setup::untested_card): each of its lines says which library ran it
+//   setup ... est_tok_s=41.00 library=ROCm chat=...          the plan's own number for it, which nobody is shown
+// the older launchers would show that speed for a card they know, or refuse the word, so a file with such a line says
+// "version 1.2.7" in its first line and they do not use it. every other file is written as before, letter for letter
 
 #include "aidev-plan.h"
 #include "launcher-core.h"
@@ -43,9 +48,11 @@ constexpr const char * FILE_NAME = "aidevgen-measured.txt"; // next to aidevgen-
 // this line, or old numbers are shown as measured
 constexpr const char * FIRST_LINE = "aidevgen measured speeds, version 1.2.5";
 constexpr const char * FIRST_LINE_126 = "aidevgen measured speeds, version 1.2.6"; // the same engine speeds, more in a line
+constexpr const char * FIRST_LINE_127 = "aidevgen measured speeds, version 1.2.7"; // the same, with a setup on an untested card type
 
 // which PC a record is from: the text of the hardware cache (hardware_fingerprint), split in two. the cards are
-// only looked at when something could run on them, so their part cannot always be compared
+// only looked at when something could run on them, so their part cannot always be compared. v1.2.7: the cards of
+// hw_info::other_gpus are not in it (see hardware_fingerprint)
 struct pc_print {
     std::string pc;                  // RAM, cores, memory sticks
     std::string cards;               // every card with its memory; "" = no card

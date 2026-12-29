@@ -23,7 +23,7 @@ struct option_row {
     std::string help;    // one plain line
 };
 // in the order of the help: --model, --where, --profile, --context, then More (--chats, --chat-bits, --chat-store,
-// --chat-store-size, --threads, --benchmark, --dothemath, --details), Apps (--json, --no-browser, --port,
+// --chat-store-size, --threads, --benchmark, --dothemath, --details, --library), Apps (--json, --no-browser, --port,
 // --self-measure), Help (--help), Older (--exact, --force, --redetect)
 const std::vector<option_row> & launcher_options();
 
@@ -44,8 +44,8 @@ struct cli_request {
     std::string force;           // the old --force value; "" = not given
     std::string threads;         // --threads value as typed; "" = not given
     aidev_plan::user_choice choice; // --model, --where, --profile, --context, --chats, --chat-bits (and --exact, --threads),
-                                    // v1.2.6: --chat-store, --chat-store-size
-    bool        bad = false;     // stop: print `message`, wait for Enter, exit code 2
+                                    // v1.2.6: --chat-store, --chat-store-size. v1.2.7: --library
+    bool        bad = false;    // stop: print `message`, wait for Enter, exit code 2
     std::string message;         // for bad: names the closest real option when one is close; never echoes
                                  // the typed text (it can be a dragged-in file path)
 };
@@ -92,9 +92,15 @@ std::vector<std::pair<std::string, std::string>> with_parts_off(std::vector<std:
                                                                 const v126_parts & on);
 // the switch of the engine's own test of the graphics cards (src/aidev-gpu-cc-check.cpp); "0" = off
 constexpr const char * CARD_TEST_SWITCH = "AIDEV_GPU_CC_CHECK";
+// v1.2.7: OpenVINO takes its device from this variable, not from "-dev" (setup::engine_env)
+constexpr const char * OPENVINO_DEVICE_SWITCH = "GGML_OPENVINO_DEVICE";
+// true for a variable whose value is always the one aidevgen gives, also when the person set it by hand: the two of the
+// folder for finished chats, and v1.2.7 the one that selects the OpenVINO card. with another card in it than the one
+// aidevgen names with "-dev" the engine stops at the start
+bool set_by_aidevgen_only(const std::string & name);
 // what of `env` aidevgen may set for a child: every variable that the person set by hand stays theirs. v1.2.6: except the
 // two of the folder for finished chats: aidevgen takes over a value set by hand (chat_store_by_hand), shows it and
-// reports it, so the engine gets what aidevgen says and never something else
+// reports it, so the engine gets what aidevgen says and never something else (set_by_aidevgen_only)
 std::vector<std::pair<std::string, std::string>> env_to_set(std::vector<std::pair<std::string, std::string>> env,
                                                             const std::function<bool(const std::string &)> & set_by_hand);
 // true when a start may run with the engine's own card test switched off: it does not use CUDA, or the PC has a
@@ -128,7 +134,7 @@ void set_chat_store(aidev_plan::setup & s, const std::string & dir, long long li
 
 // the aidevgen command that starts exactly this setup, e.g. "aidevgen --model durian --where hybrid --profile
 // balanced"; with "--context 64k" when the chat length is not the default, "--chat-bits N" when the user typed it
-// (v1.2.5), and "--chats N" above one chat
+// (v1.2.5), "--chats N" above one chat, and "--library NAME" for an untested card type (v1.2.7)
 std::string setup_command(const aidev_plan::setup & s);
 
 // v1.2.5: the one line said at a start where a typed --chat-bits does something else than elsewhere: with a profile

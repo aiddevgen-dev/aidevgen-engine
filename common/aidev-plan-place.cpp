@@ -1,6 +1,7 @@
 // aidevgen v1.2.4: where the parts of a model go on this PC (the ladder) and the four answers.
 // v1.2.5: the chat memory by precision, what a short card gives up, the longest chat.
 // v1.2.6: a chat that is longer than its memory: how much of it stays, and the setup that goes on with it.
+// v1.2.7: cards of the other libraries (placed as a Vulkan card is), and cards that share the RAM: everything or nothing.
 // see aidev-plan.h for the contract. "notes x.y" = section x.y of our measurement notes of 2026-12-25 (not in this repository), measured on the
 // test PC (Ryzen 9 5900X, 64 GB, RTX 3060 12 GB, Windows 10) in December 2026.
 //
@@ -185,7 +186,8 @@ static int64_t card_room(const card_fact & c) {
 
 struct card_look {
     std::vector<const card_fact *> cards; // usable cards of one backend, the largest first; empty = none
-    bool    vulkan        = false;
+    bool    not_cuda      = false; // what was measured on NVIDIA cards does not hold: Vulkan, v1.2.7: every other library too
+    bool    shared        = false; // v1.2.7: the card's memory is the RAM (one card then, never a cache and never a split)
     int     bits          = 16;    // precision of the chat memory on these cards
     int64_t first         = 0;     // steps 1 and 2 of the ladder + work space: a card must hold this to help
     int64_t all           = 0;     // the same + all experts
@@ -197,6 +199,23 @@ struct card_look {
     bool    had_cache     = false; // v1.2.4 gave this card a cache (two words, counted with its larger chat memory)
     bool    guess_on_card = true;  // hybrid: the guessing layer's experts are on the card
 };
+
+// v1.2.7: the card's memory is the RAM. OpenVINO always counts as such a card: the engine gives it the whole model or nothing
+static bool shares_ram(const card_fact & c) {
+    return c.shared_memory || c.backend == "OpenVINO";
+}
+
+// v1.2.7: a card of this library keeps 16 bit chat memory unless the person typed another value. 4 and 8 bit were never run
+// with the new libraries; for Vulkan the switch decides, as in v1.2.6
+static bool keeps_16_bit(const std::string & backend) {
+    return other_card_keeps_16_bit(backend) || (backend != "CPU" && backend != "CUDA" && backend != "Vulkan");
+}
+
+// v1.2.7: a card of a type that v1.2.6 planned is there. then the others are not looked at: make_plan plans each group of
+// them for itself, with facts that hold only that group
+static bool has_tested_card(const pc_facts & pc) {
+    return std::any_of(pc.cards.begin(), pc.cards.end(), [](const card_fact & c) { return c.usable && card_tested(c); });
+}
 
 // the engine looks experts up on the card only while the words of a step fit the places that each layer has,
 // and it adds one place per layer itself (src/llama-moe-cache.cpp)
@@ -211,9 +230,9 @@ static int most_guesses(int chats) {
 }
 
 // what a step of the ladder leaves free on the card
-static int64_t step_saves(const card_step & st, const model_row & m, bool vulkan) {
+static int64_t step_saves(const card_step & st, const model_row & m, bool not_cuda) {
     // with Vulkan the guessing layer's experts are in RAM and were not counted on the card
-    const int64_t no_guess = std::max(0, NO_GUESS_CARD_MIB - (vulkan ? m.guess_experts_mib : 0));
+    const int64_t no_guess = std::max(0, NO_GUESS_CARD_MIB - (not_cuda ? m.guess_experts_mib : 0));
     return (st.guesses > 0 ? 0 : no_guess) + (st.read_batch <= 256 ? BATCH_256_LESS_MIB : st.read_batch <= 512 ? BATCH_512_LESS_MIB : 0);
 }
 
@@ -225,29 +244,36 @@ struct step_limits {
 
 // user_bits = what was typed with --chat-bits, 0 = nothing
 static card_look look_at_backend(const pc_facts & pc, const std::string & backend, const model_row & m, const profile_row & p, int chats, int context,
-                                 int user_bits, const step_limits & lim) {
+                                 int user_bits, const step_limits & lim, bool tested_only) {
     card_look r;
     for (const auto & c : pc.cards) {
-        if (c.usable && c.backend == backend) {
+        if (c.usable && c.backend == backend && (!tested_only || card_tested(c))) {
             r.cards.push_back(&c);
         }
+    }
+    // v1.2.7: of an untested library a separate card goes before built-in graphics. two cards that share the RAM do not add
+    // up, their memory is the same one: the first in the list ("best first") is used
+    if (std::any_of(r.cards.begin(), r.cards.end(), [](const card_fact * c) { return shares_ram(*c); })) {
+        const auto own = std::stable_partition(r.cards.begin(), r.cards.end(), [](const card_fact * c) { return !shares_ram(*c); });
+        r.shared       = own == r.cards.begin();
+        r.cards.erase(r.shared ? r.cards.begin() + 1 : own, r.cards.end());
     }
     std::stable_sort(r.cards.begin(), r.cards.end(), [](const card_fact * a, const card_fact * b) {
         return std::max(a->mem_total, a->mem_free) > std::max(b->mem_total, b->mem_free);
     });
 
     // the option that pins the guessing layer's experts to the card is for CUDA only; with Vulkan they stay in
-    // RAM like the others
-    r.vulkan = backend == "Vulkan";
+    // RAM like the others. v1.2.7: a card of a new library is counted like a Vulkan card (nothing was measured on one)
+    r.not_cuda = backend != "CUDA";
     // 8 and 4 bit were run on NVIDIA cards only: another card keeps 16 bit unless the person typed a value. v1.2.6: with
     // V126_VULKAN_4BIT it takes the profile's own, as an NVIDIA card does (16 for exact)
-    r.bits = other_card_keeps_16_bit(backend) && !valid_chat_bits(user_bits) ? 16 : chat_bits_of(p, user_bits);
+    r.bits = keeps_16_bit(backend) && !valid_chat_bits(user_bits) ? 16 : chat_bits_of(p, user_bits);
     // this is the END of a reply with a full chat: the work space was read from the card after replies, and the engine
     // takes the chat memory for the whole length. so a card that holds it at the start never overflows later. Windows
     // would move what does not fit to RAM without a word, and a reply is then 2.5 to 3.2 times slower (notes 2.5)
-    const int64_t work = CARD_WORK_MIB + (r.vulkan ? VULKAN_MORE_WORK_MIB : 0) + (int64_t) (chats - 1) * CHAT_WORK_MIB +
+    const int64_t work = CARD_WORK_MIB + (r.not_cuda ? VULKAN_MORE_WORK_MIB : 0) + (int64_t) (chats - 1) * CHAT_WORK_MIB +
                          chat_more(chats, context, r.bits, true);
-    r.first  = m.every_word_mib + (r.vulkan ? 0 : m.guess_experts_mib) + work;
+    r.first  = m.every_word_mib + (r.not_cuda ? 0 : m.guess_experts_mib) + work;
     r.beside = r.first;
     r.all    = m.every_word_mib + m.guess_experts_mib + m.experts_mib + work;
     if (r.cards.empty()) {
@@ -259,6 +285,9 @@ static card_look look_at_backend(const pc_facts & pc, const std::string & backen
         together += std::max<int64_t>(0, card_room(*c) - FULL_SPARE_MIB);
     }
     r.holds_all = together >= r.all;
+    if (r.shared) {
+        return r; // v1.2.7: no cache and no part of the model there: it would be a copy of what the RAM holds anyway
+    }
 
     const int64_t room = card_room(*r.cards.front());
     const int     most = most_guesses(chats);
@@ -266,7 +295,7 @@ static card_look look_at_backend(const pc_facts & pc, const std::string & backen
         if (st.guesses > most) {
             continue; // more words than a step can have, whatever the card
         }
-        const int64_t beside = r.first - step_saves(st, m, r.vulkan);
+        const int64_t beside = r.first - step_saves(st, m, r.not_cuda);
         const int64_t left   = std::min<int64_t>({ m.experts_mib, room - beside - CACHE_SPARE_MIB, lim.max_cache });
         // the cache holds the words of a whole step, else they throw out each other's experts
         if (left >= std::min(m.experts_mib, std::max(st.min_cache, cache_for_words(m, p, chats * (1 + st.guesses))))) {
@@ -281,7 +310,7 @@ static card_look look_at_backend(const pc_facts & pc, const std::string & backen
     r.had_cache = room - first_v124 - CACHE_SPARE_MIB >= cache_for_words(m, p, std::max(2, chats));
     // no useful cache = the CPU computes the experts. the guessing layer's experts then stay in RAM too: the
     // 4 GB stand-in was run that way, and it gives such a small card the spare room it needs
-    r.guess_on_card = !r.vulkan && r.cache > 0;
+    r.guess_on_card = !r.not_cuda && r.cache > 0;
     return r;
 }
 
@@ -307,16 +336,17 @@ static int steps_down(const card_look & r, int chats) {
 // hide a large card of another maker. where v1.2.4 had a cache on the NVIDIA card, that card stays
 static card_look look_at_cards(const pc_facts & pc, const model_row & m, const profile_row & p, int chats, int context, int user_bits, place asked,
                                const step_limits & lim = step_limits()) {
+    const bool tested_only = has_tested_card(pc);
     std::vector<std::string> backends = { "CUDA" };
     for (const auto & c : pc.cards) {
-        if (c.usable && std::find(backends.begin(), backends.end(), c.backend) == backends.end()) {
+        if (c.usable && (!tested_only || card_tested(c)) && std::find(backends.begin(), backends.end(), c.backend) == backends.end()) {
             backends.push_back(c.backend);
         }
     }
     card_look best;
     card_look none; // no backend can help: the first one that has a card, for the numbers in the sentence
     for (const auto & b : backends) {
-        const card_look r = look_at_backend(pc, b, m, p, chats, context, user_bits, lim);
+        const card_look r = look_at_backend(pc, b, m, p, chats, context, user_bits, lim, tested_only);
         if ((r.holds_first || r.holds_all) &&
             (best.cards.empty() || card_level(r, asked) > card_level(best, asked) ||
              (card_level(r, asked) == card_level(best, asked) && !best.had_cache && steps_down(best, chats) > 0 &&
@@ -331,13 +361,21 @@ static card_look look_at_cards(const pc_facts & pc, const model_row & m, const p
 }
 
 std::vector<place> possible_places(const pc_facts & pc) {
-    std::vector<place> v = { place::cpu };
+    // v1.2.7: a card that shares the RAM offers no split. an OpenVINO card offers nothing here: it is planned only when it is
+    // asked for by name (--library openvino)
+    bool card = false, split = false;
     for (const auto & c : pc.cards) {
-        if (c.usable) {
-            v.push_back(place::hybrid);
-            v.push_back(place::gpu);
-            break;
+        if (c.usable && (card_tested(c) || c.backend != "OpenVINO")) {
+            card  = true;
+            split = split || !shares_ram(c);
         }
+    }
+    std::vector<place> v = { place::cpu };
+    if (split) {
+        v.push_back(place::hybrid);
+    }
+    if (card) {
+        v.push_back(place::gpu);
     }
     return v;
 }
@@ -405,10 +443,13 @@ static int64_t ram_full(const model_row & m, place where, int chats, int context
 
 // `look` was made with the same context. cpu_bits = precision of the chat memory when it is in RAM. few saved states are
 // enough for full speed, more of them only when there is RAM for it
-static level_need need_of(const pc_facts & pc, const model_row & m, const profile_row & p, place where, int chats, int context, int cpu_bits,
+static level_need need_of(const pc_facts & pc, const model_row & m, const profile_row & p, place asked, int chats, int context, int cpu_bits,
                           bool lazy_lookup, const card_look & look) {
+    // v1.2.7: on shared memory there is no split, and what the card holds is in the RAM too
+    const place   where  = asked == place::hybrid && look.shared ? place::gpu : asked;
+    const int64_t shared = where != place::cpu && look.shared ? look.all : 0;
     level_need n;
-    n.ram = (uint64_t) (system_share(pc) + ram_full(m, where, chats, context, cpu_bits, look.guess_on_card, lazy_lookup, few_states(p))) * MiB;
+    n.ram = (uint64_t) (system_share(pc) + ram_full(m, where, chats, context, cpu_bits, look.guess_on_card, lazy_lookup, few_states(p)) + shared) * MiB;
     if (where != place::cpu) {
         n.card = (uint64_t) (SCREEN_SHARE_MIB + (where == place::gpu ? look.all : look.beside)) * MiB;
     }
@@ -486,7 +527,7 @@ static std::string forget_sentence(const setup & s) {
                           "A chat length of " + length_text(s.chat_length) + " is") +
            " more than there is room for here, so " + length_text(s.chat_memory) + (s.chats > 1 ? " of each stay" : " of it stay") +
            " word for word: the start and the newest part (" + size + " of " +
-           (s.where == place::cpu ? "RAM" : s.experts_on_card && s.devices.size() > 1 ? "the cards" : "the card") +
+           (s.where == place::cpu || s.shared_card ? "RAM" : s.experts_on_card && s.devices.size() > 1 ? "the cards" : "the card") +
            "). What is between them is forgotten.";
 }
 
@@ -500,7 +541,7 @@ static std::string chat_sentence(const setup & s, const std::string & so = "") {
     }
     const std::string size = chat_gb_text(s.context, s.chats, s.chat_bits, s.where != place::cpu);
     return (s.chats > 1 ? std::to_string(s.chats) + " chats of " + chat_length(s) + " each take " : "A chat length of " + chat_length(s) + " takes ") +
-           size + " of " + (s.where == place::cpu ? "RAM" : s.experts_on_card && s.devices.size() > 1 ? "the cards" : "the card") + so + ".";
+           size + " of " + (s.where == place::cpu || s.shared_card ? "RAM" : s.experts_on_card && s.devices.size() > 1 ? "the cards" : "the card") + so + ".";
 }
 
 // in front of a card size that a model needs: another chat length is part of that number
@@ -559,6 +600,18 @@ static std::string no_help_sentence(const pc_facts & pc, const model_row & m, co
     return who + " can use a graphics card from " + gb(size) + ". This card has " + gb(whole_gb(total)) + then;
 }
 
+// v1.2.7: on shared memory a split was half as fast as the processor alone (published tests on built-in graphics)
+static const char * const NO_SPLIT_SENTENCE =
+    "The graphics card shares the RAM. A split between card and processor is slower there than the processor alone, so everything goes to one place.";
+
+// v1.2.7: why the model does not go on a card that shares the RAM
+static std::string not_shared_sentence(const pc_facts & pc, const model_row & m, const setup & s) {
+    if (pc.ram_total == 0) {
+        return "The graphics card shares the RAM and it is not known how much there is, so the processor runs " + m.name + ".";
+    }
+    return with_chat_length(s) + m.name + " does not fit the memory the card shares with the PC, so the processor runs it.";
+}
+
 static std::string ram_sentence(const pc_facts & pc, const model_row & m, const setup & s) {
     if (pc.ram_total == 0) {
         return "The size of the RAM could not be read, so " + m.name + " is read from the drive as needed.";
@@ -583,6 +636,9 @@ static std::string ram_sentence(const pc_facts & pc, const model_row & m, const 
 }
 
 static std::string card_sentence(const model_row & m, const setup & s, const card_look & look) {
+    if (s.shared_card) { // changed_where: a split was asked for, and NO_SPLIT_SENTENCE is in front of this
+        return (s.changed_where ? "" : "The graphics card shares the RAM, and ") + m.name + " fits on the card completely.";
+    }
     if (s.experts_on_card) {
         int64_t total = 0;
         for (const card_fact * c : look.cards) {
@@ -638,7 +694,7 @@ static bool was_run_on_test_pc(const pc_facts & pc, const setup & s, const card_
         return true;
     }
     // Linux with a card, Vulkan as the plan uses it, two cards and cards above 12 GB were never run
-    if (!pc.windows || look.vulkan || look.cards.size() > 1 || (int64_t) (look.cards.front()->mem_total / MiB) > TESTED_CARD_MIB) {
+    if (!pc.windows || look.not_cuda || s.untested_card || look.cards.size() > 1 || (int64_t) (look.cards.front()->mem_total / MiB) > TESTED_CARD_MIB) {
         return false;
     }
     return s.where == place::gpu ? TESTED_ALL_ON_CARD && !long_chat :
@@ -695,6 +751,20 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
     const int   usual_cache = s.context == DEFAULT_CONTEXT ? look.cache :
                               look_at_cards(pc, m, p, s.chats, DEFAULT_CONTEXT, user_bits, s.where, lim).cache;
     std::string why;
+    // v1.2.7: a card whose library cannot compute this model does not get it. always "" for CUDA and Vulkan
+    const std::string cannot = s.where == place::cpu || look.cards.empty() ? "" : card_cannot_run(*look.cards.front(), m);
+    if (!cannot.empty()) {
+        s.where = place::cpu;
+        why     = cannot + " ";
+    } else if (s.where != place::cpu && look.shared) {
+        // v1.2.7: the card's memory is the RAM: everything goes on the card or nothing does, and the RAM holds what is on the
+        // card besides what a start with a card takes there anyway. unknown drive: the lookup table may stay on it
+        const bool    lazy = pc.model_drive == drive_kind::ssd || pc.model_drive == drive_kind::unknown;
+        const int64_t need = look.all + ram_full(m, place::gpu, s.chats, s.context, look.bits, look.guess_on_card, lazy, few_states(p));
+        why     = s.where == place::hybrid ? std::string(NO_SPLIT_SENTENCE) + " " : "";
+        s.where = look.holds_all && need <= (int64_t) (pc.ram_total / MiB) - system_share(pc) ? place::gpu : place::cpu;
+        why    += s.where == place::cpu ? not_shared_sentence(pc, m, s) + " " : "";
+    }
     if (s.where == place::gpu && !look.holds_all) {
         s.where = place::hybrid;
         why     = look.cards.empty() ? "" : not_all_sentence(m, s, look) + " ";
@@ -715,9 +785,17 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
             s.devices.push_back(c->dev_name);
         }
         s.every_word_on_card = true;
+        // v1.2.7
+        s.untested_card = !card_tested(*look.cards.front());
+        s.shared_card   = look.shared;
+        // with these libraries the engine would put the processor's part into memory that the card may use too
+        s.no_host       = look.shared && (s.backend == "Vulkan" || s.backend == "ROCm" || s.backend == "CUDA");
+        if (s.backend == "OpenVINO" && !look.cards.front()->engine_setting.empty()) {
+            s.engine_env.push_back({ "GGML_OPENVINO_DEVICE", look.cards.front()->engine_setting });
+        }
         if (s.where == place::gpu) {
             s.experts_on_card       = true;
-            s.guess_experts_on_card = !look.vulkan;
+            s.guess_experts_on_card = !look.not_cuda;
         } else {
             s.card_cache_mib        = look.cache;
             s.guess_experts_on_card = look.guess_on_card;
@@ -729,14 +807,21 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
             }
         }
     }
-    s.gave_up = given_up(s, look, asked, usual_cache);
+    // v1.2.7: a card that cannot compute the model, or that shares the RAM, is not a card that is short of memory
+    if (cannot.empty() && !look.shared) {
+        s.gave_up = given_up(s, look, asked, usual_cache);
+    }
 
     // 3. RAM. the lookup table stays on an SSD. a hard disk is too slow for single rows, so there it goes to RAM.
     // unknown drive: only when RAM could not hold the table anyway
     const int64_t total  = (int64_t) (pc.ram_total / MiB);
     const int64_t usable = total - system_share(pc);
     const int  few      = few_states(p);
-    const auto full_ram = [&](bool lazy, int states) { return ram_full(m, s.where, s.chats, s.context, s.chat_bits, look.guess_on_card, lazy, states); };
+    // v1.2.7: on shared memory the card's part is in the RAM too
+    const int64_t on_shared = s.shared_card ? look.all : 0;
+    const auto full_ram = [&](bool lazy, int states) {
+        return ram_full(m, s.where, s.chats, s.context, s.chat_bits, look.guess_on_card, lazy, states) + on_shared;
+    };
     s.lazy_lookup = pc.model_drive == drive_kind::ssd || (pc.model_drive == drive_kind::unknown && usable < full_ram(false, few));
     const bool ram_short = usable < full_ram(s.lazy_lookup, few);
     s.model_mapped     = ram_short || lim.map_file;
@@ -745,6 +830,10 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
     // reply, a missing state only when the chat goes back
     s.saved_states     = s.model_mapped || usable < full_ram(s.lazy_lookup, ENGINE_STATES) ? few : 0;
     s.prompt_cache_mib = prompt_cache(pc, m, s.where, s.chats, s.context, s.chat_bits, s.saved_states > 0 ? few : ENGINE_STATES, s.model_mapped);
+    if (s.shared_card) { // v1.2.7: the chat memory and the work space on the card are RAM as well, the rule above does not count them
+        const int64_t left = usable - full_ram(s.lazy_lookup, s.saved_states > 0 ? few : ENGINE_STATES);
+        s.prompt_cache_mib = left < PROMPT_CACHE_FLOOR_MIB ? 0 : (int) std::min<int64_t>(s.prompt_cache_mib, left);
+    }
 
     const level_need need = need_of(pc, m, p, s.where, s.chats, s.context, s.chat_bits, s.lazy_lookup, look);
     s.ram_for_full_speed  = need.ram;
@@ -754,7 +843,7 @@ static setup place_at(const pc_facts & pc, const model_row & m, const profile_ro
     // reach its limit, also while RAM is free: this start gets what the others left (an unknown commit_used is 0, so then
     // the whole limit). a mapped file is not counted like this (not measured): no warning there
     if (pc.windows && pc.commit_limit > 0 && !s.model_mapped) {
-        const int64_t on_card = s.where == place::cpu ? 0 : s.experts_on_card ? look.all : look.beside + look.cache;
+        const int64_t on_card = s.where == place::cpu || s.shared_card ? 0 : s.experts_on_card ? look.all : look.beside + look.cache;
         const int64_t promise = full_ram(s.lazy_lookup, few) - states_ram(s.where, s.chats, s.context, few) + on_card +
                                 (s.guess_cap == 0 ? PROMISE_MORE_MIB : PROMISE_MORE_GUESS_MIB);
         s.low_page_file = (uint64_t) promise * MiB > pc.commit_limit - std::min(pc.commit_used, pc.commit_limit);
@@ -859,7 +948,8 @@ static std::string better_choice(const pc_facts & pc, const model_row & m, const
     }
     // the answer was worked out for this chat length and precision, and they stay as the person fixed them
     return "aidevgen " + model_option(best->id) + (s.context == DEFAULT_CONTEXT ? "" : " --context " + context_text(s.context)) +
-           (s.chat_bits_typed ? " --chat-bits " + std::to_string(s.chat_bits) : "");
+           (s.chat_bits_typed ? " --chat-bits " + std::to_string(s.chat_bits) : "") +
+           (s.untested_card ? " --library " + library_option(s.backend) : ""); // v1.2.7: such a card is only used when it is asked for
 }
 
 // the PC with one card only: the main card of a placed setup (every other fact unchanged)
@@ -943,7 +1033,7 @@ static bool fits_at_4_bit(const pc_facts & pc, const model_row & m, const profil
         return false;
     }
     const setup b = place_on_cards(pc, m, p, where, s.chats, s.context, 4);
-    if (other_card_keeps_16_bit(b.backend)) {
+    if (keeps_16_bit(b.backend)) {
         return false; // 4 bit was never run on such a card
     }
     return b.ans == answer::full_speed && !b.chat_over_ram && (s.ans != answer::full_speed || card_help(b) > card_help(s));
@@ -965,7 +1055,7 @@ setup place_forgetting(const pc_facts & pc, const model_row & m, const profile_r
     setup s = place_on_cards(pc, m, p, where, chats, memory, chat_bits, length);
     s.longest_chat = longest_chat(pc, m, p, s);
     // would the whole chat stay in memory at 4 bit, with everything else as it is? never run on a card of another maker
-    s.fits_at_4_bit = s.chat_bits != 4 && !other_card_keeps_16_bit(s.backend) && s.ans != answer::cannot_run &&
+    s.fits_at_4_bit = s.chat_bits != 4 && !keeps_16_bit(s.backend) && s.ans != answer::cannot_run &&
                       keeps_setup(pc, m, p, s, length, 4);
     if (s.fits_at_4_bit) {
         s.reason += " With 4 bit chat memory all of it would stay.";
@@ -989,8 +1079,11 @@ bool second_place_fits(const setup & one, const setup & two) {
            two.ans == answer::full_speed;    // (f) else the second chat takes RAM from experts that are read from the drive then
 }
 
-std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const profile_row & p, const setup & failed) {
+std::vector<setup> step_down(const pc_facts & all, const model_row & m, const profile_row & p, const setup & failed) {
     std::vector<setup> steps;
+    // v1.2.7: a lower step never goes to a card of an untested type
+    pc_facts pc = all;
+    pc.cards.erase(std::remove_if(pc.cards.begin(), pc.cards.end(), [](const card_fact & c) { return !card_tested(c); }), pc.cards.end());
     const int user_bits = failed.chat_bits_typed ? failed.chat_bits : 0;
     // v1.2.6: a chat that forgets keeps its two numbers. the second place of --chats auto was only taken because there
     // was room for it, and a start that failed says that there was not
@@ -1016,6 +1109,12 @@ std::vector<setup> step_down(const pc_facts & pc, const model_row & m, const pro
             s.reason = chat_sentence(s); // nothing else: the numbers said that it fits, and it did not start
             add(s, "This time less of " + m.name + " is loaded into RAM, and the rest is read from the drive when needed.");
         }
+        return steps;
+    }
+
+    // v1.2.7: a card of an untested type did not start. less on it is one more guess at what is wrong: the processor, at once
+    if (failed.untested_card) {
+        add(place_at(pc, m, p, place::cpu, chats, kept, user_bits, step_limits(), length), "This time the processor does the work.");
         return steps;
     }
 

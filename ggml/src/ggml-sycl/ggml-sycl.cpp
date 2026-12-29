@@ -215,6 +215,11 @@ static ggml_sycl_device_info ggml_sycl_init() {
     } catch (sycl::exception const &exc) {
         GGML_LOG_INFO("%s: no SYCL device available: %s\n", __func__, exc.what());
         info.device_count = 0;
+    } catch (const std::exception & exc) {
+        // aidevgen v1.2.7: the device manager throws a plain runtime_error ("can not find preferred GPU platform")
+        // on a PC without a usable Intel card. uncaught, it stopped every program that loads this library
+        GGML_LOG_INFO("%s: no SYCL device available: %s\n", __func__, exc.what());
+        info.device_count = 0;
     }
     if (info.device_count == 0) {
         GGML_LOG_ERROR("%s: failed to initialize: %s\n", GGML_SYCL_NAME, __func__);

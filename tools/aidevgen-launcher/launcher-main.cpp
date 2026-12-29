@@ -53,12 +53,21 @@
 #    include <poll.h>
 #    include <signal.h>
 #    include <spawn.h>
+#    if defined(__APPLE__)
+#        include <mach-o/dyld.h> // _NSGetExecutablePath: the launcher's own path
+#        include <mach/mach.h>   // host_statistics64: the free memory
+#        include <sys/types.h>   // before sysctl.h, which needs its types
+#        include <sys/sysctl.h>  // sysctlbyname: memory and cores
+#    else
 #    include <sys/prctl.h>
+#    endif
 #    include <sys/file.h>
 #    include <sys/socket.h>
 #    include <sys/stat.h>
+#    if !defined(__APPLE__)
 #    include <sys/sysinfo.h>
 #    include <sys/sysmacros.h> // major()/minor(): the model-disk type check (st_dev -> /sys/dev/block/M:m)
+#    endif
 #    include <sys/time.h>
 #    include <sys/types.h>
 #    include <sys/wait.h>
@@ -68,6 +77,10 @@
 #    include <fstream>
 #    include <sstream>
 extern char ** environ;
+#    if defined(__APPLE__)
+#        undef MSG_NOSIGNAL // only newer macOS versions know it; new_socket() sets SO_NOSIGPIPE, which does the same
+#        define MSG_NOSIGNAL 0
+#    endif
 #endif
 
 // plain ASCII only in user-facing text (constraints.md): these used to be U+2026/U+2014
@@ -163,6 +176,13 @@ static FILE * open_for_write(const std::string & path) {
 #ifdef _WIN32
     // shared, so the log can be opened in Notepad while aidevgen runs; "N": not inherited by llama-server
     return _wfsopen(to_wide(path).c_str(), L"wbN", _SH_DENYNO);
+#elif defined(__APPLE__)
+    // close-on-exec, so llama-server and the browser don't inherit it; not every macOS knows the "e" for it
+    FILE * f = fopen(path.c_str(), "wb");
+    if (f != nullptr) {
+        fcntl(fileno(f), F_SETFD, FD_CLOEXEC);
+    }
+    return f;
 #else
     // "e": close-on-exec, so llama-server and xdg-open don't inherit it
     return fopen(path.c_str(), "wbe");
@@ -444,6 +464,22 @@ static bool locate_self(std::string & exe, std::string & dir) {
         buf.resize(buf.size() * 2);
     }
     const size_t sep = exe.find_last_of("\\/");
+#elif defined(__APPLE__)
+    std::vector<char> buf(PATH_MAX);
+    uint32_t          size = (uint32_t) buf.size();
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) { // too small: `size` is now the length it needs
+        buf.resize(size);
+        if (_NSGetExecutablePath(buf.data(), &size) != 0) {
+            return false;
+        }
+    }
+    // the path as it was started: a link to the program leads to its real folder
+    char resolved[PATH_MAX];
+    if (::realpath(buf.data(), resolved) == nullptr) {
+        return false;
+    }
+    exe = resolved;
+    const size_t sep = exe.find_last_of('/');
 #else
     std::vector<char> buf(PATH_MAX);
     const ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size() - 1);
@@ -573,6 +609,15 @@ static int count_bits(uint64_t v) {
 #    include <dirent.h>
 #    include <sys/statvfs.h>
 
+#    if defined(__APPLE__)
+// one of the system's numbers by name; 0 if this Mac does not have it. some are 4 bytes long, some 8: a Mac puts the
+// low bytes first, so both come out right
+static uint64_t mac_number(const char * name) {
+    uint64_t value = 0;
+    size_t   size  = sizeof(value);
+    return sysctlbyname(name, &value, &size, nullptr, 0) == 0 ? value : 0;
+}
+#    else
 // a small system file as text; "" if it can't be opened
 static std::string read_text_file(const std::string & path) {
     std::ifstream     f(path);
@@ -580,6 +625,7 @@ static std::string read_text_file(const std::string & path) {
     text << f.rdbuf();
     return text.str();
 }
+#    endif
 #endif
 
 static void detect_ram_and_cores(hw_info & hw) {
@@ -643,6 +689,20 @@ static void detect_ram_and_cores(hw_info & hw) {
         }
         hw.physical_cores = physical;
         detect_perf_cores(perf_records, hw.perf_cores, hw.perf_core_mask);
+    }
+#elif defined(__APPLE__)
+    hw.ram_bytes      = mac_number("hw.memsize");
+    const int logical = (int) mac_number("hw.logicalcpu");
+    if (logical > 0) {
+        hw.logical_cores = logical;
+    }
+    hw.physical_cores = (int) mac_number("hw.physicalcpu");
+    hw.smt            = hw.physical_cores > 0 && hw.logical_cores > hw.physical_cores;
+    // fast and small cores: only Macs with an Apple processor name the two kinds. perf_core_mask stays empty, because
+    // macOS lets no program choose the cores it runs on: the plan then only sets how many threads read the prompt
+    const int fast = (int) mac_number("hw.perflevel0.physicalcpu");
+    if (fast > 0 && fast < hw.physical_cores) {
+        hw.perf_cores = fast;
     }
 #else
     // MemTotal from /proc/meminfo; sysinfo() if that can't be read
@@ -853,6 +913,18 @@ static disk_kind detect_model_disk(const model_drive &) {
     if (::stat(dir.c_str(), &st) != 0) {
         return disk_kind::unknown;
     }
+#if defined(__APPLE__)
+    // no /sys here. every Mac with an Apple processor has an SSD inside, so a folder on the volume that holds the
+    // system's own data is on an SSD. any other volume can be a drive that was plugged in, and some Intel Macs have a
+    // spinning disk inside: unknown
+#    if defined(__arm64__)
+    struct stat inside = {};
+    if (::stat("/System/Volumes/Data", &inside) == 0 && inside.st_dev == st.st_dev) {
+        return disk_kind::ssd;
+    }
+#    endif
+    return disk_kind::unknown;
+#else
     const std::string sys_path =
         "/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
     char resolved[PATH_MAX];
@@ -872,6 +944,7 @@ static disk_kind detect_model_disk(const model_drive &) {
     const std::string rotational = read_sysfs_line(device_dir + "/queue/rotational");
     const std::string removable  = read_sysfs_line(device_dir + "/removable");
     return disk_kind_from_sysfs(rotational, removable, device_dir);
+#endif
 }
 #endif
 
@@ -960,10 +1033,20 @@ static bool spawn_child(const std::vector<std::string> & argv, const std::string
     return true;
 #else
     int fds[2];
+#if defined(__APPLE__)
+    // no pipe2() here. children are started one after the other, so none can get the pipe of another
+    if (pipe(fds) != 0) {
+        err = std::string("pipe failed: ") + std::strerror(errno);
+        return false;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#else
     if (pipe2(fds, O_CLOEXEC) != 0) {
         err = std::string("pipe2 failed: ") + std::strerror(errno);
         return false;
     }
+#endif
     std::vector<char *> cargv;
     for (const auto & a : argv) {
         cargv.push_back(const_cast<char *>(a.c_str()));
@@ -980,7 +1063,9 @@ static bool spawn_child(const std::vector<std::string> & argv, const std::string
     }
     if (pid == 0) {
         // child: only async-signal-safe calls until exec
+#if !defined(__APPLE__) // macOS has no such signal: there an engine whose launcher was killed goes on until it is stopped
         prctl(PR_SET_PDEATHSIG, SIGTERM); // die with the launcher, even if it is killed
+#endif
         if (getppid() != parent) {
             _exit(127);
         }
@@ -1354,6 +1439,7 @@ static std::vector<hw_info::gpu> probe_gpus(const std::string & server, const st
         lines = run.lines;
         return run;
     }, has_env(CARD_TEST_SWITCH), context);
+    // v1.2.7: the plan sees these too (other_gpus, in the log with the hardware). it never picks one by itself
     for (const auto & name : integrated_devices(lines)) {
         log_line("[aidevgen] ignoring integrated graphics " + name + " (it shares the system RAM)");
     }
@@ -1374,6 +1460,18 @@ static uint64_t free_ram_bytes() {
     MEMORYSTATUSEX ms = {};
     ms.dwLength       = sizeof(ms);
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    const mach_port_t      host  = mach_host_self();
+    vm_size_t              page  = 0;
+    vm_statistics64_data_t vm    = {};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &page) != KERN_SUCCESS ||
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    // the free pages include the ones read ahead on a guess, which are not counted here; the inactive ones can be given back
+    const uint64_t unused = vm.free_count > vm.speculative_count ? (uint64_t) vm.free_count - vm.speculative_count : 0;
+    return (unused + vm.inactive_count) * (uint64_t) page;
 #else
     uint64_t bytes = 0;
     return meminfo_bytes(read_text_file("/proc/meminfo"), "MemAvailable", bytes) ? bytes : 0;
@@ -1689,10 +1787,17 @@ static double drive_read_speed(const std::string & path) {
     }
     CloseHandle(h);
 #else
+#if defined(__APPLE__)
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#else
     const int fd = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+#endif
     if (fd < 0) {
         return 0;
     }
+#if defined(__APPLE__)
+    fcntl(fd, F_NOCACHE, 1); // in place of O_DIRECT; what is in the file cache already still comes from there
+#endif
     void *      buf = nullptr;
     struct stat st  = {};
     if (posix_memalign(&buf, 4096, piece) == 0 && fstat(fd, &st) == 0) {
@@ -1752,12 +1857,13 @@ static void load_measured(const hw_info & hw, aidev_plan::pc_facts & facts);
     card_probe probe; // state not_run
     if (!skip_cards) {
         hw.gpus = probe_gpus(server, bindir, &probe);
+        hw.other_gpus = probe.other_gpus; // v1.2.7: never into hw.gpus, see hw_info
     }
 
     aidev_plan::pc_facts  facts = make_pc_facts(hw, probe, free_ram_bytes(), 0, 0, windows);
     // v1.2.5 (Windows): the card check does not see what other programs hold, so the system is asked for it, after
     // the check has ended (its own use is gone then); and how much memory the system can still promise
-    for (const auto & line : apply_system_memory(facts, read_system_memory(!facts.cards.empty()))) {
+    for (const auto & line : apply_system_memory(facts, read_system_memory(has_card_memory(facts)))) {
         log_line("[aidevgen] " + line);
     }
     const downloads_found found = look_at_downloads(facts);
@@ -1795,7 +1901,17 @@ using socket_t = int;
 static const socket_t BAD_SOCKET = -1;
 static void close_socket(socket_t s) { close(s); }
 static socket_t new_socket() {
+#if defined(__APPLE__)
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s >= 0) {
+        const int on = 1;
+        fcntl(s, F_SETFD, FD_CLOEXEC);
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)); // a closed connection is an error, not a signal
+    }
+    return s;
+#else
     return socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#endif
 }
 #endif
 
@@ -2006,11 +2122,19 @@ static bool open_browser(const std::string & url) {
     posix_spawn_file_actions_addopen(&fa, STDIN_FILENO,  "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+#if defined(__APPLE__)
+    std::string prog = "open";
+#else
     std::string prog = "xdg-open";
+#endif
     std::string arg  = url;
     char * const av[] = { &prog[0], &arg[0], nullptr };
     pid_t pid = -1;
+#if defined(__APPLE__)
+    const int rc = posix_spawnp(&pid, "open", &fa, nullptr, av, environ);
+#else
     const int rc = posix_spawnp(&pid, "xdg-open", &fa, nullptr, av, environ);
+#endif
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) {
         return false;
@@ -2252,6 +2376,7 @@ static std::string file_sha256(const std::string & path) {
 }
 
 #ifndef _WIN32
+#if !defined(__APPLE__) // the Mac's Finder opens a terminal window by itself
 // Linux, started from a file manager (no terminal): run again inside a terminal emulator so there is a
 // window to read; without one, say so in the log and on the desktop, and never run unseen
 static bool spawn_detached(const std::vector<std::string> & argv) {
@@ -2329,6 +2454,7 @@ static int relaunch_in_terminal(const std::string & self_exe, const std::vector<
     return 1;
 }
 #endif
+#endif
 
 //
 // main
@@ -2357,6 +2483,12 @@ static void log_hardware(const hw_info & hw) {
     for (const auto & g : hw.gpus) {
         log_line("[aidevgen] GPU " + g.dev_name + " (" + g.backend + ") " + g.description + ", VRAM free " +
                  std::to_string(g.vram_free) + " of " + std::to_string(g.vram_total));
+    }
+    for (const auto & g : hw.other_gpus) {
+        log_line("[aidevgen] untested card type " + g.dev_name + " (" + g.backend + ") " + g.description + ", memory free " +
+                 std::to_string(g.vram_free) + " of " + std::to_string(g.vram_total) + (g.shared_memory ? ", shares the RAM" : "") +
+                 (g.chip.empty() ? "" : ", chip " + g.chip) + (g.engine_setting.empty() ? "" : ", device " + g.engine_setting) +
+                 (g.why_not.empty() ? "" : ", not used: " + g.why_not));
     }
 }
 
@@ -2538,7 +2670,7 @@ static bool start_engine(const engine_start & start, int port, const std::string
     // v1.2.6: the folder for finished chats and its limit are always the ones of this start, also when it has none
     env = with_store_cleared(env, [](const std::string & name) { return !get_env(name).empty(); });
     for (const auto & kv : env) {
-        if (has_env(kv.first) && !is_chat_store_switch(kv.first)) {
+        if (has_env(kv.first) && !set_by_aidevgen_only(kv.first)) {
             log_line("[aidevgen] env " + kv.first + " stays as set by hand");
         }
     }
@@ -3023,6 +3155,14 @@ static bool enter_pressed() {
         }
     }
     return false;
+#elif defined(__APPLE__)
+    // select(), not poll(): on macOS poll() does not work for every terminal
+    fd_set keys;
+    FD_ZERO(&keys);
+    FD_SET(STDIN_FILENO, &keys);
+    timeval no_wait = {};
+    char    buf[256];
+    return keys_are_ours() && select(STDIN_FILENO + 1, &keys, nullptr, nullptr, &no_wait) > 0 && read(STDIN_FILENO, buf, sizeof(buf)) > 0; // a line
 #else
     pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
     char   buf[256];
@@ -3354,7 +3494,7 @@ static void log_setup(const char * what, const aidev_plan::setup & s) {
 }
 
 // says what is about to start, or to be tested (test); false when it can't (no room on the drive for the file)
-static bool announce_setup(const aidev_plan::setup & s, bool test) {
+static bool announce_setup(const aidev_plan::setup & s, bool test, const std::string & missing) {
     say_text(s.ans == aidev_plan::answer::cannot_run || test ? setup_title(s) : start_text(s));
     const std::string answer = answer_text(s);
     if (s.ans == aidev_plan::answer::cannot_run) {
@@ -3363,8 +3503,13 @@ static bool announce_setup(const aidev_plan::setup & s, bool test) {
         log_setup("setup", s);
         return false;
     }
+    // v1.2.7: an untested card type, or a --library without a card: said before the engine starts
+    const std::string card = card_start_text(s, !test, missing);
     // at full speed there is no answer to print, but a place other than the one that was asked for is never silent
-    say_text(answer.empty() && s.changed_where ? changed_place_text(s) : answer);
+    // (v1.2.7: unless the line about the card says it)
+    const bool said = !card.empty() && (s.shared_card || s.where == aidev_plan::place::cpu);
+    say_text(answer.empty() && s.changed_where && !said ? changed_place_text(s) : answer);
+    say_text(card);
     if (s.chat_over_ram) {
         say_text(chat_over_ram_text(s.where != aidev_plan::place::cpu));
     }
@@ -3435,12 +3580,20 @@ static int run_setup(aidev_plan::setup s, const aidev_plan::pc_facts & facts, in
     }
 }
 
+// v1.2.7: the start screen says Mac on a Mac
+#ifdef __APPLE__
+static constexpr bool ON_A_MAC = true;
+#else
+static constexpr bool ON_A_MAC = false;
+#endif
+
 // the plan's way: every setup this PC can run, the recommended one unless the user picks another
 static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_info & hw, const std::string & server,
                        const std::string & bindir) {
     aidev_plan::user_choice choice = req.choice;
     aidev_plan::plan_result plan   = aidev_plan::make_plan(facts, choice);
     add_chat_store(plan.setups, choice);
+    std::string missing = library_missing_text(choice, facts, plan); // v1.2.7: "" without --library
 
     // shows_screen(): a model named on the command line starts directly, and so does a start without a console
     // and a start by an app
@@ -3449,7 +3602,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
         say_text(facts_text(facts)); // the screen and the list begin with these lines themselves
     }
     if (!ask && !plan.setups.empty() && req.dothemath) {
-        say_text(math_text(facts, plan, false, req.details));
+        say_text(math_text(facts, plan, false, req.details, missing));
         json_line(json_choices(facts, plan, table_order(plan)), true); // the one answer of `--dothemath --json`: no "stopped" after it
         return (int) launcher_exit::fine;
     }
@@ -3462,7 +3615,8 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
         if (pending.empty()) { // under an open list only the next line is wanted
             plan = aidev_plan::make_plan(facts, choice);
             add_chat_store(plan.setups, choice);
-            say_text(math ? math_text(facts, plan, true, req.details) : screen_text(facts, plan));
+            missing = library_missing_text(choice, facts, plan);
+            say_text(math ? math_text(facts, plan, true, req.details, missing) : screen_text(facts, plan, missing, ON_A_MAC));
         }
         std::string line;
         if (!std::getline(std::cin, line)) {
@@ -3496,7 +3650,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
         }
         if (reply.action == screen_action::test && index_ok) {
             const aidev_plan::setup & tested = plan.setups[(size_t) reply.index];
-            const bool shown = announce_setup(tested, true);
+            const bool shown = announce_setup(tested, true, missing);
             if (shown) {
                 run_benchmark(start_of_setup(without_chat_store(tested), bindir), hw, bindir);
                 // the test may have downloaded the model: what S says next must not still announce the download
@@ -3528,7 +3682,7 @@ static int run_planned(const cli_request & req, aidev_plan::pc_facts facts, hw_i
     }
     const aidev_plan::setup & chosen = plan.setups[(size_t) index];
     json_line(json_plan(facts, chosen));
-    if (!announce_setup(chosen, req.benchmark)) {
+    if (!announce_setup(chosen, req.benchmark, missing)) {
         g_end_code.store((int) launcher_exit::cannot_run);
         wait_for_enter();
         return (int) launcher_exit::cannot_run;
@@ -3567,6 +3721,7 @@ static int run(const cli_request & req, const std::vector<std::string> & args) {
     }
 
 #ifndef _WIN32
+#if !defined(__APPLE__)
     // double-clicked in a file manager: no terminal to show anything in, so open one. an app that starts aidevgen
     // has no terminal either, but it wants no window
     if (!req.help && !g_json && !g_no_browser &&
@@ -3574,6 +3729,7 @@ static int run(const cli_request & req, const std::vector<std::string> & args) {
                                     [](const char * name) { return get_env(name); })) {
         return relaunch_in_terminal(self_exe, args, bindir);
     }
+#endif
 #endif
 
     setup_console();

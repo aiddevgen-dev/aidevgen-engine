@@ -75,7 +75,8 @@ static void test_every_row_is_accepted() {
                                   r.name == "--chat-store" ? "off" :
                                   r.name == "--chat-store-size" ? "20g" :
                                   r.name == "--port"    ? "8090" :
-                                  r.name == "--force"   ? "cpu-kiwi" : "2";
+                                  r.name == "--force"   ? "cpu-kiwi" :
+                                  r.name == "--library" ? "metal" : "2";
         words spaced = value.empty() ? words{ r.name } : words{ r.name, value };
         if (r.name == "--details") {
             spaced.push_back("--dothemath"); // it goes with that one only
@@ -105,7 +106,7 @@ static void test_rows_in_order() {
         "Model: --model NAME", "Where: --where PLACE", "Profile: --profile NAME", "Context: --context SIZE",
         "More: --chats N", "More: --chat-bits N", "More: --chat-store FOLDER", "More: --chat-store-size N",
         "More: --threads N", "More: --benchmark", "More: --dothemath",
-        "More: --details",
+        "More: --details", "More: --library NAME", // v1.2.7
         "Apps: --json", "Apps: --no-browser", "Apps: --port N", "Apps: --self-measure",
         "Help: --help",
         "Older: --exact", "Older: --force <plan>", "Older: --redetect",
@@ -1647,6 +1648,223 @@ static void test_later_other_card() {
     all_later_defaults_off();
 }
 
+//
+// v1.2.7: the engine options of the other card libraries
+//
+
+// a setup as the plan makes it for such a card: everything on it, 16 bit chat memory
+static aidev_plan::setup library_setup(const char * library, const char * device, bool shared) {
+    auto s = a_setup("kiwi", place::gpu, "balanced", 1, 1);
+    s.backend       = library;
+    s.devices       = { device };
+    s.untested_card = true;
+    s.shared_card   = shared;
+    s.no_host       = shared;
+    return s;
+}
+
+static void test_library_options() {
+#ifdef _WIN32
+    const std::string prio = " --prio 1";
+#else
+    const std::string prio;
+#endif
+    const auto & m = model("kiwi");
+    // the whole list, word for word. host = what stands where "--no-host" goes
+    const auto expected = [&](const std::string & device, const std::string & host) {
+        return join_path("C:/x", server_exe_name()) + " -hf " + m.hf_repo + " --hf-file " + m.hf_file + " -dev " + device +
+               " -ngl 99 -ot per_layer_token_embd.weight=CPU -lm none --lazy-mode on -nr -c 8192 -np 1 -ctk f16 -ctv f16"
+               " --jinja -t 1" + prio + " -tb 8 -fa on -ub 1024" + host +
+               " --spec-type draft-mtp,ngram-mod --spec-draft-n-max 1 --spec-draft-p-min 0 --spec-draft-n-ubatch 32";
+    };
+    const struct {
+        const char * library;
+        const char * device;
+        bool         shared;
+    } cards[] = {
+        { "Metal", "MTL0", true },
+        { "OpenCL", "GPUOpenCL", true },
+        { "ROCm", "ROCm0", false },
+        { "SYCL", "SYCL0", false },
+        { "SYCL", "SYCL1", true },
+        { "OpenVINO", "OPENVINO1", true },
+        { "Vulkan", "Vulkan1", true }, // built-in graphics
+    };
+    std::string rest; // what follows the guessing options is the same for all of them, and the same as with Vulkan
+    {
+        auto vulkan    = a_setup("kiwi", place::gpu, "balanced", 1, 1);
+        vulkan.backend = "Vulkan";
+        vulkan.devices = { "Vulkan0" };
+        const std::string all = line(setup_args(vulkan, m, 8080, "C:/x", "")), want = expected("Vulkan0", "");
+        CHECK(all.rfind(want, 0) == 0);
+        rest = all.substr(std::min(all.size(), want.size()));
+        CHECK(has(rest, "--cache-ram 2048") && has(rest, "--dld-profile balanced") && has(rest, "--port 8080"));
+        CHECK(!has(rest, "blk") && !has(rest, "-cmoe") && !has(rest, "--no-host") && !has(rest, "-dev"));
+    }
+    for (const auto & c : cards) {
+        const auto s = library_setup(c.library, c.device, c.shared);
+        const auto args = setup_args(s, m, 8080, "C:/x", "");
+        CHECK_EQ_STR(line(args), expected(c.device, c.shared ? " --no-host" : "") + rest);
+        CHECK(count_token(args, "--no-host") == (c.shared ? 1 : 0) && count_token(args, "-dev") == 1);
+        // the engine's own test is about NVIDIA cards only
+        CHECK_EQ_STR(env_text(setup_env(s)), std::string(CARD_TEST_SWITCH) + "=0");
+        CHECK(card_test_may_be_off(s.backend, s.devices, {}));
+
+        // a separate card with too little room for the experts: they stay in RAM, as with Vulkan
+        if (!c.shared) {
+            auto h = a_setup("kiwi", place::hybrid, "balanced", 1, 1);
+            h.backend       = c.library;
+            h.devices       = { c.device };
+            h.untested_card = true;
+            auto v    = h;
+            v.backend = "Vulkan"; // the name of the device alone differs
+            CHECK_EQ_STR(line(setup_args(h, m, 8080, "C:/x", "")), line(setup_args(v, m, 8080, "C:/x", "")));
+            CHECK(has_token(setup_args(h, m, 8080, "C:/x", ""), "-cmoe") && !has(line(setup_args(h, m, 8080, "C:/x", "")), "blk"));
+        }
+    }
+
+    // a setup that v1.2.6 could make has neither the option nor another variable
+    for (place where : { place::cpu, place::hybrid, place::gpu }) {
+        for (const char * backend : { "CUDA", "Vulkan" }) {
+            auto s = a_setup("kiwi", where, "balanced", 1, 1);
+            if (where != place::cpu) {
+                s.backend = backend;
+            }
+            CHECK(!has_token(setup_args(s, m, 8080, "C:/x", ""), "--no-host"));
+            CHECK(!has(env_text(setup_env(s)), "OPENVINO"));
+        }
+    }
+}
+
+static void test_library_env() {
+    // what the plan says goes to the engine as it is, after everything else
+    auto s = library_setup("OpenVINO", "OPENVINO1", true);
+    s.engine_env = { { "GGML_OPENVINO_DEVICE", "GPU.1" } };
+    const std::string test_off = std::string(CARD_TEST_SWITCH) + "=0";
+    CHECK_EQ_STR(env_text(setup_env(s)), test_off + " GGML_OPENVINO_DEVICE=GPU.1");
+    s.chat_length = 65536;
+    CHECK_EQ_STR(env_text(setup_env(s)), test_off + " AIDEV_CHAT_LENGTH=65536 GGML_OPENVINO_DEVICE=GPU.1");
+    const auto args = setup_args(s, model("kiwi"), 8080, "C:/x", "");
+    CHECK(!has(line(args), "GGML_OPENVINO_DEVICE") && has_pair(args, "-dev", "OPENVINO1"));
+
+    // a value set by hand wins, as ever. but not the one that selects the OpenVINO card: "-dev" would name another card
+    // than that one, and the engine stops then
+    const auto by_hand = [](const std::string &) { return true; };
+    CHECK_EQ_STR(env_text(env_to_set(setup_env(s), by_hand)), "GGML_OPENVINO_DEVICE=GPU.1");
+    CHECK(set_by_aidevgen_only("GGML_OPENVINO_DEVICE") && set_by_aidevgen_only("AIDEV_CHAT_STORE_DIR") &&
+          set_by_aidevgen_only("AIDEV_CHAT_STORE_MAX_MB"));
+    CHECK(!set_by_aidevgen_only(CARD_TEST_SWITCH) && !set_by_aidevgen_only("AIDEV_KV_LAZY") && !set_by_aidevgen_only(""));
+    // a start that does not use such a card leaves the variable alone
+    CHECK(env_text(env_to_set(setup_env(a_setup("kiwi", place::cpu, "balanced", 1, 1)), by_hand)).empty());
+}
+
+// chat memory on the other libraries: 16 bit unless the person typed another number, said in the words of a Vulkan card
+static void test_library_chat_bits() {
+    for (const char * library : { "Metal", "ROCm", "SYCL", "OpenCL", "OpenVINO" }) {
+        for (const auto & p : aidev_plan::profiles()) {
+            auto other  = library_setup(library, "X0", true);
+            other.profile         = p.name;
+            other.chat_bits_typed = true;
+            auto vulkan    = other;
+            vulkan.backend = "Vulkan";
+            for (const int bits : { 4, 8, 16 }) {
+                other.chat_bits = vulkan.chat_bits = bits;
+                CHECK_EQ_STR(chat_bits_note_text(other), chat_bits_note_text(vulkan));
+                CHECK_EQ_STR(chat_memory_stop_text(12, true, other, false), chat_memory_stop_text(12, true, vulkan, false));
+                const auto args = setup_args(other, model("kiwi"), 8080, "C:/x", "");
+                CHECK(has_pair(args, "-ctk", bits == 4 ? "q4_0" : bits == 8 ? "q8_0" : "f16"));
+            }
+        }
+        // the switch for Vulkan cards is about Vulkan cards
+        auto s = library_setup(library, "X0", true);
+        aidev_plan::defaults_in_use().vulkan_4bit = true;
+        CHECK(!has(chat_memory_stop_text(12, true, s, false), "--chat-bits"));
+        all_later_defaults_off();
+    }
+}
+
+//
+// v1.2.7: --library
+//
+
+static const char * const LIBRARY_NEEDS = "--library needs cuda, vulkan, rocm, sycl, metal, opencl or openvino.";
+
+static void test_library() {
+    const std::pair<const char *, const char *> values[] = {
+        { "cuda", "CUDA" }, { "vulkan", "Vulkan" }, { "rocm", "ROCm" }, { "sycl", "SYCL" }, { "metal", "Metal" },
+        { "opencl", "OpenCL" }, { "openvino", "OpenVINO" },
+        // capitals are taken
+        { "CUDA", "CUDA" }, { "Vulkan", "Vulkan" }, { "ROCm", "ROCm" }, { "METAL", "Metal" }, { "OpenCL", "OpenCL" },
+        { "OpenVINO", "OpenVINO" }, { "Sycl", "SYCL" },
+    };
+    for (const auto & v : values) {
+        const cli_request spaced = parse_cli({ "--library", v.first });
+        const cli_request joined = parse_cli({ std::string("--library=") + v.first });
+        CHECK(!spaced.bad && !joined.bad);
+        CHECK_EQ_STR(spaced.choice.library, v.second);
+        CHECK_EQ_STR(joined.choice.library, v.second);
+    }
+    CHECK(parse_cli({}).choice.library.empty());
+    CHECK(parse_cli({ "--model", "kiwi" }).choice.library.empty());
+
+    // a wrong value: the sentence of --where with the names, exit code 2 (launcher-main.cpp: every bad line)
+    for (const char * wrong : { "", "banana", "cud", "gpu", "cpu", "nvidia", "metal ", "open cl", "directx" }) {
+        check_says({ "--library", wrong }, LIBRARY_NEEDS);
+        check_says({ std::string("--library=") + wrong }, LIBRARY_NEEDS);
+    }
+    CHECK((int) launcher_exit::bad_option == 2);
+    // every name of the plan's list is in that sentence and is taken; no other list is kept here
+    for (const auto & name : aidev_plan::libraries()) {
+        const std::string word = aidev_plan::library_option(name);
+        CHECK(!word.empty() && has(LIBRARY_NEEDS, word));
+        CHECK(parse_cli({ "--library", word }).choice.library == name);
+    }
+
+    check_says({ "--library" }, "--library needs a value after it. Run aidevgen --help to see all options.");
+    check_says({ "--library", "--json" }, "--library needs a value after it. Run aidevgen --help to see all options.");
+    CHECK(parse_cli({ "--library", "--help" }).help);
+    check_says({ "--library", "rocm", "--library", "metal" },
+               "Choose one card library: --library rocm or --library metal, not both.");
+    CHECK(!parse_cli({ "--library", "rocm", "--library=ROCM" }).bad);
+    check_says({ "--force", "cpu-kiwi", "--library", "rocm" },
+               "--force starts one fixed setup, so it can't be used together with --library. Leave --force out to choose it "
+               "yourself.");
+    // it goes with every other choice
+    const cli_request all = parse_cli({ "--model", "mango", "--where", "gpu", "--library", "metal", "--profile", "balanced",
+                                        "--context", "16k", "--dothemath", "--details" });
+    CHECK(!all.bad && all.choice.library == "Metal" && all.choice.where == place::gpu);
+    CHECK(!parse_cli({ "--library", "vulkan", "--benchmark" }).bad);
+    CHECK(!parse_cli({ "--library", "vulkan", "--json" }).bad);
+
+    CHECK_EQ_STR(closest_option("--libary"), "--library");
+    CHECK_EQ_STR(closest_option("--librarie"), "--library");
+    CHECK_EQ_STR(parse_cli({ "--help", "library" }).help_topic, "library");
+    CHECK(parse_cli({ "--help", "library" }).help);
+
+    // the command of a setup: only a card type that aidevgen does not pick by itself needs the library named
+    aidev_plan::setup s;
+    s.model   = "mango";
+    s.where   = place::gpu;
+    s.profile = "balanced";
+    for (const char * backend : { "CPU", "CUDA", "Vulkan", "ROCm" }) {
+        s.backend = backend;
+        CHECK_EQ_STR(setup_command(s), "aidevgen --model mango --where gpu --profile balanced");
+    }
+    s.untested_card = true;
+    for (const auto & name : aidev_plan::libraries()) {
+        s.backend = name;
+        CHECK_EQ_STR(setup_command(s), "aidevgen --model mango --where gpu --profile balanced --library " +
+                                           aidev_plan::library_option(name));
+    }
+    s.backend = "Metal";
+    s.context = 16384;
+    s.chats   = 2;
+    CHECK_EQ_STR(setup_command(s), "aidevgen --model mango --where gpu --profile balanced --context 16k --chats 2 --library metal");
+    // what that command says is read back
+    const cli_request back = parse_cli({ "--model", "mango", "--where", "gpu", "--profile", "balanced", "--library", "metal" });
+    CHECK(!back.bad && back.choice.library == "Metal");
+}
+
 int main() {
     all_later_defaults_off();
     test_every_row_is_accepted();
@@ -1691,5 +1909,9 @@ int main() {
     test_later_fast_blocks();
     test_later_ssd_repairs();
     test_later_other_card();
+    test_library_options();
+    test_library_env();
+    test_library_chat_bits();
+    test_library();
     return test_summary("test-aidevgen-launcher-options");
 }

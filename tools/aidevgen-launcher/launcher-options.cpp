@@ -179,6 +179,30 @@ static std::string take_where(parse_state & st, const std::string & value) {
     return "";
 }
 
+// v1.2.7: --library NAME: only the cards of one card library are planned. the names come from the plan's own list
+static std::string library_names() {
+    const auto & all = aidev_plan::libraries();
+    std::string  s;
+    for (size_t i = 0; i < all.size(); ++i) {
+        s += (i == 0 ? "" : i + 1 == all.size() ? " or " : ", ") + aidev_plan::library_option(all[i]);
+    }
+    return s;
+}
+
+static std::string take_library(parse_state & st, const std::string & value) {
+    const std::string asked = aidev_plan::library_of_option(value);
+    if (asked.empty()) {
+        return "--library needs " + library_names() + ".";
+    }
+    std::string & library = st.req.choice.library;
+    if (!library.empty() && library != asked) {
+        return "Choose one card library: --library " + aidev_plan::library_option(library) + " or --library " +
+               aidev_plan::library_option(asked) + ", not both.";
+    }
+    library = asked;
+    return "";
+}
+
 static std::string take_context(parse_state & st, const std::string & value) {
     // v1.2.5: "auto" = every setup gets its own longest chat. only this spelling is new, every other word is
     // refused as before
@@ -358,6 +382,8 @@ static const std::vector<option_entry> & entries() {
                                   &cli_request::dothemath));
         v.push_back(switch_option("--details", "More", "with --dothemath: also the technical reasons and the memory numbers",
                                   &cli_request::details));
+        // v1.2.7. behind the older names, so that a mistyped one still leads where it led
+        v.push_back({ { "--library", "NAME", "More", "only the cards of one card library, like rocm or metal" }, take_library });
         v.push_back(switch_option("--json", "Apps", "answers as data, one line per event; never asks a question",
                                   &cli_request::json));
         v.push_back(switch_option("--no-browser", "Apps", "does not open the chat page", &cli_request::no_browser));
@@ -505,6 +531,11 @@ static std::string check_together(const parse_state & st) {
         return "--force starts one fixed setup, so it can't be used together with --chat-store or --chat-store-size. "
                "Leave --force out to choose them yourself.";
     }
+    // v1.2.7: a fixed setup uses the cards as it always did
+    if (!r.force.empty() && !r.choice.library.empty()) {
+        return "--force starts one fixed setup, so it can't be used together with --library. Leave --force out to "
+               "choose it yourself.";
+    }
     if (r.exact && st.profile_given && st.profile_opt != "exact") {
         return "--exact means --profile exact, so it can't be used together with another profile.";
     }
@@ -634,6 +665,9 @@ std::vector<std::string> setup_args(const aidev_plan::setup & s, const aidev_pla
         // 4 and 8 bit chat memory were measured with this in every place (design notes 4.1)
         add({ "-fa", "on" });
     }
+    if (s.no_host) {
+        add({ "--no-host" }); // v1.2.7: shared memory: what stays with the processor must not take the card's part of it
+    }
     if (s.guess_experts_on_card && s.backend == "CUDA" && !s.devices.empty()) {
         // the first -ot that matches wins, so this stays before -cmoe
         add({ "-ot", "blk\\.40\\.ffn_.*_exps=" + s.devices.front() });
@@ -721,6 +755,8 @@ std::vector<std::pair<std::string, std::string>> setup_env(const aidev_plan::set
     if (!s.give_back) {
         env.emplace_back("AIDEV_KV_GIVE_BACK", "0");
     }
+    // v1.2.7: what the card's library itself has to be told
+    env.insert(env.end(), s.engine_env.begin(), s.engine_env.end());
     return env;
 }
 
@@ -832,9 +868,13 @@ void set_chat_store(aidev_plan::setup & s, const std::string & dir, long long li
 std::vector<std::pair<std::string, std::string>> env_to_set(std::vector<std::pair<std::string, std::string>> env,
                                                             const std::function<bool(const std::string &)> & set_by_hand) {
     env.erase(std::remove_if(env.begin(), env.end(), [&](const std::pair<std::string, std::string> & kv) {
-        return set_by_hand(kv.first) && !is_chat_store_switch(kv.first);
+        return set_by_hand(kv.first) && !set_by_aidevgen_only(kv.first);
     }), env.end());
     return env;
+}
+
+bool set_by_aidevgen_only(const std::string & name) {
+    return is_chat_store_switch(name) || name == OPENVINO_DEVICE_SWITCH;
 }
 
 bool card_test_may_be_off(const std::string & backend, const std::vector<std::string> & devices,
@@ -860,6 +900,10 @@ std::string setup_command(const aidev_plan::setup & s) {
     if (chats_started(s) > 1) {
         cmd += " --chats " + std::to_string(chats_started(s));
     }
+    // v1.2.7: without it this command would not reach a card type that aidevgen does not pick by itself
+    if (s.untested_card) {
+        cmd += " --library " + aidev_plan::library_option(s.backend);
+    }
     return cmd;
 }
 
@@ -868,9 +912,11 @@ std::string setup_command(const aidev_plan::setup & s) {
 //
 
 // a card used through Vulkan (not NVIDIA) keeps 16 bit by itself: 4 and 8 bit chat memory were not run there
-// (v1.2.6: with V126_VULKAN_4BIT it is treated as an NVIDIA card)
+// (v1.2.6: with V126_VULKAN_4BIT it is treated as an NVIDIA card). v1.2.7: so does a card of one of the other
+// libraries, always: nothing but 16 bit is planned there unless the person typed it
 static bool card_keeps_16_bit(const aidev_plan::setup & s) {
-    return s.where != place::cpu && aidev_plan::other_card_keeps_16_bit(s.backend);
+    const bool other_library = s.backend != "CPU" && s.backend != "CUDA" && s.backend != "Vulkan";
+    return s.where != place::cpu && (other_library || aidev_plan::other_card_keeps_16_bit(s.backend));
 }
 
 std::string chat_bits_note_text(const aidev_plan::setup & s) {

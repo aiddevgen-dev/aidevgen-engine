@@ -1,11 +1,14 @@
 // aidevgen v1.2.4: the rules that only change speed (words per step, threads, recommended profile),
 // the expected speed and the order of the list. see aidev-plan.h for the contract.
+// v1.2.7: the plan of v1.2.6 is made with the cards that v1.2.6 knew (card_tested); the setups of the other cards come
+// after it (make_plan at the end of the file).
 
 #include "aidev-plan.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 
 namespace aidev_plan {
@@ -174,6 +177,11 @@ static bool card_computes(const setup & s) {
     return s.backend != "CPU" && (s.experts_on_card || s.card_cache_mib > 0);
 }
 
+// v1.2.7: the card's memory is the RAM (the same rule as in aidev-plan-place.cpp)
+static bool shares_ram(const card_fact & c) {
+    return c.shared_memory || c.backend == "OpenVINO";
+}
+
 // 0 = unknown
 static int real_cores(const pc_facts & pc) {
     if (pc.cores > 0) {
@@ -279,8 +287,9 @@ static bool holds_price(const measured_speed & m) {
 // own row as in aidev-plan-measured.cpp, except for the number of guesses: that is what is being decided here, and the
 // price belongs to the PC and the place
 static const measured_speed * price_row(const pc_facts & pc, const setup & s) {
+    const std::string library = s.untested_card ? s.backend : ""; // v1.2.7: as same_library in aidev-plan-measured.cpp
     for (auto m = pc.measured.rbegin(); m != pc.measured.rend(); ++m) {
-        if (m->model == s.model && m->where == place_word(s.where) && m->profile == s.profile && m->context == s.context &&
+        if (m->library == library && m->model == s.model && m->where == place_word(s.where) && m->profile == s.profile && m->context == s.context &&
             m->chats == s.chats && m->chat_bits == s.chat_bits && (m->threads <= 0 || m->threads == s.threads) &&
             (s.where == place::cpu || (m->read_batch == s.read_batch &&
                                        std::abs(s.card_cache_mib - m->card_cache_mib) <= PRICE_SAME_CACHE * m->card_cache_mib)) &&
@@ -337,7 +346,7 @@ std::string recommended_profile(const setup & placed) {
 // how much slower than the RTX 3060 of the test PC. no other card was measured, so never faster (estimates)
 static double card_slower(const setup & s, const pc_facts & pc) {
     if (s.backend != "CUDA") {
-        return VULKAN_SLOWER;
+        return VULKAN_SLOWER; // v1.2.7: also for the new libraries, only to order their setups among each other (never shown)
     }
     int series = 0;
     for (const auto & c : pc.cards) {
@@ -437,12 +446,13 @@ static double expected_tok_s(const setup & s, const pc_facts & pc, const model_r
     return chats * (1 + right) * 1000.0 / ms;
 }
 
+// v1.2.7: a card of an untested type gets no estimate at all: nothing like it was ever measured
 double estimate_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
-    return expected_tok_s(s, pc, m, p, 0);
+    return s.untested_card ? 0 : expected_tok_s(s, pc, m, p, 0);
 }
 
 double estimate_tok_s_full_chat(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
-    return expected_tok_s(s, pc, m, p, tokens_kept(s)); // what was forgotten is not looked at
+    return s.untested_card ? 0 : expected_tok_s(s, pc, m, p, tokens_kept(s)); // what was forgotten is not looked at
 }
 
 // between the two measured profiles: the time of one token grows evenly with the experts (estimate)
@@ -455,7 +465,7 @@ static double read_between(const double (&range)[2], int experts) {
 
 double estimate_read_tok_s(const setup & s, const pc_facts & pc, const model_row & m, const profile_row & p) {
     (void) m; // reading was measured by place, not by model
-    if (s.from_ssd > 0) {
+    if (s.from_ssd > 0 || s.untested_card) {
         return 0; // never measured with experts read from the drive
     }
     double speed = 0;
@@ -517,8 +527,10 @@ static bool keeps_whole_chat(const setup & s) {
     return s.chat_length == 0 && (!s.chat_over_ram || s.ans >= answer::very_slow);
 }
 
-// index of the setup to recommend; v is not empty. v1.2.6: of_model = only the setups of this model, "" = of every model
-static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_fixed, const std::string & of_model = "") {
+// index of the setup to recommend; v is not empty. v1.2.6: of_model = only the setups of this model, "" = of every model.
+// v1.2.7: card_first = the person asked for the card (by its library or by the place) and it is of an untested type: it has
+// no speed that it could win by, so a setup where it computes goes before the processor, unless it would be very slow
+static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_fixed, bool card_first, const std::string & of_model = "") {
     std::vector<int> cand;
     for (int i = 0; i < (int) v.size(); ++i) {
         const model_row * m = find_model(v[i].model);
@@ -539,6 +551,17 @@ static int recommend(const std::vector<setup> & v, bool model_fixed, bool place_
         }
         if (!there.empty()) {
             cand = there;
+        }
+    }
+    if (card_first) {
+        std::vector<int> on_card;
+        for (int i : cand) {
+            if (card_computes(v[i]) && v[i].ans < answer::very_slow) {
+                on_card.push_back(i);
+            }
+        }
+        if (!on_card.empty()) {
+            cand = on_card;
         }
     }
 
@@ -668,26 +691,64 @@ static void show_no_guess_speed(plan_result & r, const pc_facts & pc) {
     }
 }
 
+// v1.2.7: what one plan is made of, besides the facts of the PC (whose cards are those that this plan may use)
+struct plan_scope {
+    std::vector<place>    places;             // what is tried where nobody typed a place
+    bool                  card_first = false; // see recommend()
+    std::vector<pc_facts> measured;           // the PC with one group of untested cards each, that has a setup measured here:
+                                              // these setups take part in the order and in the pick, the others do not
+};
+
+// v1.2.7: both setups use cards of the same kind. always true between two setups of cards that v1.2.6 planned
+static bool same_cards(const setup & a, const setup & b) {
+    return a.untested_card == b.untested_card && (!a.untested_card || (a.backend == b.backend && a.shared_card == b.shared_card));
+}
+
+// v1.2.7: a card of an untested type computes and this PC did not measure it
+static bool no_speed(const setup & s) {
+    return s.untested_card && s.speed_source != "measured";
+}
+
 // the rows of one plan, in the order of the list. moved = setups that had to run elsewhere when nobody typed a place: a "GPU"
 // that became "hybrid" is the hybrid row again, unless there is none
-static void make_list(plan_result & r, const std::vector<setup> & moved, const pc_facts & pc) {
+static void make_list(plan_result & r, const std::vector<setup> & moved, const pc_facts & pc, const plan_scope & scope) {
     for (const auto & s : moved) {
-        const bool listed = std::any_of(r.setups.begin(), r.setups.end(), [&](const setup & o) {
-            return o.model == s.model && o.where == s.where && o.profile == s.profile;
+        const auto listed = std::find_if(r.setups.begin(), r.setups.end(), [&](const setup & o) {
+            return o.model == s.model && o.where == s.where && o.profile == s.profile && same_cards(o, s);
         });
-        if (!listed) {
+        if (listed == r.setups.end()) {
             r.setups.push_back(s);
+        } else if (scope.card_first && s.where == place::cpu) {
+            listed->reason = s.reason; // v1.2.7: the card was asked for, so the processor's row says why it is not the card
         }
     }
     apply_measured(r, pc); // this PC's own speeds, before they order the list
     show_no_guess_speed(r, pc);
+    // v1.2.7: only here, for the order: the plan's own number (as for a Vulkan card). plan_once takes it away again
+    for (setup & s : r.setups) {
+        s.est_tok_s = no_speed(s) ? s.est_tok_s_plan : s.est_tok_s;
+    }
     std::stable_sort(r.setups.begin(), r.setups.end(), [](const setup & a, const setup & b) {
         return a.ans != b.ans ? a.ans < b.ans : a.est_tok_s > b.est_tok_s;
     });
 }
 
+// v1.2.7: this PC ran exactly this setup
+static bool measured_here(const setup & s, const pc_facts & pc) {
+    plan_result one;
+    one.setups = { s };
+    apply_measured(one, pc);
+    return one.setups[0].speed_source == "measured";
+}
+
+// v1.2.7: the places of a group of untested cards: no split where they share the RAM
+static std::vector<place> card_places(const pc_facts & group) {
+    const card_fact & c = group.cards.front();
+    return shares_ram(c) ? std::vector<place>{ place::gpu } : std::vector<place>{ place::hybrid, place::gpu };
+}
+
 // one plan with the profile that was typed, or with the one that recommended_profile gives every setup by itself
-static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, bool may_forget) {
+static plan_result plan_once(const pc_facts & facts, const user_choice & fixed, bool may_forget, const plan_scope & scope) {
     plan_result r;
 
     const model_row   * fixed_model   = fixed.model.empty()   ? nullptr : find_model(fixed.model);
@@ -699,7 +760,18 @@ static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, boo
     // a place the user fixed is asked for even when this PC cannot offer it: place_parts answers with the nearest
     // one and says why
     const bool place_fixed = fixed.where != place::any;
-    const std::vector<place> places = place_fixed ? std::vector<place>{ fixed.where } : possible_places(pc);
+    const auto places_of = [&](const std::vector<place> & open) { return place_fixed ? std::vector<place>{ fixed.where } : open; };
+    // v1.2.7: the same for the measured setups of the untested cards, each group with the facts that hold only its cards
+    struct way { const pc_facts * pc; place where; };
+    std::vector<way> ways;
+    for (place w : places_of(scope.places)) {
+        ways.push_back({ &facts, w });
+    }
+    for (const pc_facts & group : scope.measured) {
+        for (place w : places_of(card_places(group))) {
+            ways.push_back({ &group, w });
+        }
+    }
     const int chats = fixed.chats_auto ? 1 : std::max(1, std::min(MAX_WORDS_PER_STEP, fixed.chats));
     // the chat length takes memory in the plan; only the speed of a full chat depends on it. v1.2.5: with --context
     // auto every setup is first placed at the usual length, then at its own longest chat
@@ -714,7 +786,13 @@ static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, boo
         if (fixed_model != nullptr && fixed_model != &m) {
             continue;
         }
-        for (place w : places) {
+        for (const way & at : ways) {
+            const pc_facts & pc = *at.pc;
+            const place      w  = at.where;
+            // v1.2.7: a setup of a group that is only here for what this PC measured
+            const auto left_out = [&](const setup & o) {
+                return &pc != &facts && (!o.untested_card || (o.changed_where && !place_fixed) || !measured_here(o, pc));
+            };
             // who computes decides the profile, and that is known once the parts are placed. asked only once: on a
             // card where the cache just fits, a second answer could switch back
             const profile_row * p = nullptr;
@@ -735,15 +813,19 @@ static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, boo
             s.longest_chat = longest;
             const auto finish = [&](setup & o) {
                 apply_rules(o, pc, m, *p, fixed.threads);
-                o.est_tok_s           = estimate_tok_s(o, pc, m, *p);
-                o.est_tok_s_full_chat = estimate_tok_s_full_chat(o, pc, m, *p);
+                // v1.2.7: the number without the question whether the card is of a tested type: it orders the list, and
+                // apply_measured takes it out of a setup that must not show it
+                o.est_tok_s           = expected_tok_s(o, pc, m, *p, 0);
+                o.est_tok_s_full_chat = expected_tok_s(o, pc, m, *p, tokens_kept(o));
                 o.est_read_tok_s      = estimate_read_tok_s(o, pc, m, *p);
             };
             finish(s);
             if (may_forget && !fixed.context_auto) {
                 setup all = s; // to choose the model by, one that may stop as the chat grows is still no better than very slow
                 all.ans   = all.chat_over_ram ? std::max(all.ans, answer::very_slow) : all.ans;
-                (all.changed_where && !place_fixed ? whole_changed : whole.setups).push_back(all);
+                if (!left_out(all)) {
+                    (all.changed_where && !place_fixed ? whole_changed : whole.setups).push_back(all);
+                }
                 s = keep_place(s, pc, m, *p, w, chats, context, fixed.chat_bits);
                 finish(s);
             }
@@ -756,46 +838,50 @@ static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, boo
                 // guessing back
                 if (two.guesses > 0 && guessing_off_by_price(pc, s)) {
                     without_guessing(two);
-                    two.est_tok_s           = estimate_tok_s(two, pc, m, *p);
-                    two.est_tok_s_full_chat = estimate_tok_s_full_chat(two, pc, m, *p);
+                    two.est_tok_s           = expected_tok_s(two, pc, m, *p, 0);
+                    two.est_tok_s_full_chat = expected_tok_s(two, pc, m, *p, tokens_kept(two));
                     two.est_read_tok_s      = estimate_read_tok_s(two, pc, m, *p);
                 }
-                if (second_place_fits(s, two)) {
+                if (second_place_fits(s, two) && !left_out(s)) {
                     two.places = 2;
                     seconds.setups.push_back(two);
                 }
                 s.places = 1;
             }
-            (s.changed_where && !place_fixed ? changed : r.setups).push_back(s);
+            if (!left_out(s)) {
+                (s.changed_where && !place_fixed ? changed : r.setups).push_back(s);
+            }
         }
     }
 
-    make_list(r, changed, pc);
+    make_list(r, changed, facts, scope);
     if (r.setups.empty()) {
         return r;
     }
     int pick = -1;
     if (whole.setups.empty() && whole_changed.empty()) {
-        pick = recommend(r.setups, fixed_model != nullptr, place_fixed);
+        pick = recommend(r.setups, fixed_model != nullptr, place_fixed, scope.card_first);
     } else {
         // v1.2.6: another model is a download of many GB, so what a chat forgets never decides the model. the one that
         // v1.2.5 recommends is taken, with that very setup when it holds the whole chat, else with its best one now
-        make_list(whole, whole_changed, pc);
-        const setup & old = whole.setups[(size_t) recommend(whole.setups, fixed_model != nullptr, place_fixed)];
+        make_list(whole, whole_changed, facts, scope);
+        const setup & old = whole.setups[(size_t) recommend(whole.setups, fixed_model != nullptr, place_fixed, scope.card_first)];
         // all of the chat is only worth more at the same answer (WHOLE_CHAT_FIRST), so not when this model has a better one
         answer best = answer::cannot_run;
         for (const setup & s : r.setups) {
             best = s.model == old.model ? std::min(best, s.ans) : best;
         }
-        for (int i = 0; WHOLE_CHAT_FIRST && pick < 0 && i < (int) r.setups.size(); ++i) {
+        // v1.2.7: the card was asked for and only the processor holds the whole chat: recommend() looks for the card's setup first
+        const bool whole_first = WHOLE_CHAT_FIRST && (!scope.card_first || card_computes(old));
+        for (int i = 0; whole_first && pick < 0 && i < (int) r.setups.size(); ++i) {
             const setup & s = r.setups[i];
             if (s.ans == best && keeps_whole_chat(s) && s.model == old.model && s.where == old.where && s.profile == old.profile &&
-                s.changed_where == old.changed_where) {
+                s.changed_where == old.changed_where && same_cards(s, old)) {
                 pick = i;
             }
         }
         if (pick < 0) {
-            pick = recommend(r.setups, fixed_model != nullptr, place_fixed, old.model);
+            pick = recommend(r.setups, fixed_model != nullptr, place_fixed, scope.card_first, old.model);
         }
     }
     const auto first = r.setups.begin() + pick;
@@ -803,14 +889,15 @@ static plan_result plan_once(const pc_facts & pc, const user_choice & fixed, boo
     r.recommended = 0;
 
     // the second place comes in last: the list and the pick are those of one chat, so that it never moves the model
-    apply_measured(seconds, pc);
+    apply_measured(seconds, facts);
     for (setup & s : r.setups) {
         const auto two = std::find_if(seconds.setups.begin(), seconds.setups.end(), [&](const setup & o) {
-            return o.model == s.model && o.where == s.where && o.profile == s.profile && o.changed_where == s.changed_where;
+            return o.model == s.model && o.where == s.where && o.profile == s.profile && o.changed_where == s.changed_where && same_cards(o, s);
         });
         if (two != seconds.setups.end()) {
             s = *two;
         }
+        s.est_tok_s = no_speed(s) ? 0 : s.est_tok_s; // v1.2.7: the number was only for the order
     }
     return r;
 }
@@ -828,12 +915,9 @@ static bool worse_start(const setup & a, const setup & b) {
     return a.chat_over_ram && !nearly_fits && !b.chat_over_ram;
 }
 
-plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
-    return make_plan(pc, fixed, V126_FORGET);
-}
-
-plan_result make_plan(const pc_facts & pc, const user_choice & fixed, bool may_forget) {
-    plan_result r = plan_once(pc, fixed, may_forget);
+// the plan of the cards in `pc`, whatever they are
+static plan_result plan_cards(const pc_facts & pc, const user_choice & fixed, bool may_forget, const plan_scope & scope) {
+    plan_result r = plan_once(pc, fixed, may_forget, scope);
     // an NVIDIA card gets `exact` when nobody typed a profile (recommended_profile). `exact` keeps the chat at 16 bit and
     // never forgets, so a long chat can cost it the card, the RAM or the start itself, where `balanced` still has room.
     // that shows only in the finished plan: when the one with `balanced` starts better, it is the plan. with the usual
@@ -841,9 +925,198 @@ plan_result make_plan(const pc_facts & pc, const user_choice & fixed, bool may_f
     if (may_forget && fixed.profile.empty() && !fixed.context_auto && fixed.context > DEFAULT_CONTEXT && !r.setups.empty()) {
         user_choice typed = fixed;
         typed.profile     = "balanced";
-        const plan_result b = plan_once(pc, typed, may_forget);
+        const plan_result b = plan_once(pc, typed, may_forget, scope);
         if (!b.setups.empty() && worse_start(r.setups[0], b.setups[0])) {
             return b;
+        }
+    }
+    return r;
+}
+
+//
+// v1.2.7: the cards of the other libraries, and cards that share the RAM
+//
+
+// the PC with only the cards that `keep` says yes to, every other fact unchanged
+template <typename keep_card>
+static pc_facts only_cards(const pc_facts & pc, const keep_card & keep) {
+    pc_facts some = pc;
+    some.cards.clear();
+    std::copy_if(pc.cards.begin(), pc.cards.end(), std::back_inserter(some.cards), keep);
+    return some;
+}
+
+// the usable cards of the untested types, each group (one library, own memory or shared) as the PC with only its cards. a
+// separate card goes before built-in graphics, then the order of libraries(). library = what was typed with --library, "" =
+// nothing: then OpenVINO is left out, it is planned only when it is asked for by name
+static std::vector<pc_facts> untested_groups(const pc_facts & pc, const std::string & library) {
+    std::vector<pc_facts> groups;
+    for (const bool shared : { false, true }) {
+        for (const auto & l : libraries()) {
+            if (library.empty() ? l == "OpenVINO" : l != library) {
+                continue;
+            }
+            const pc_facts g = only_cards(pc, [&](const card_fact & c) {
+                return c.usable && !card_tested(c) && c.backend == l && shares_ram(c) == shared;
+            });
+            if (!g.cards.empty()) {
+                groups.push_back(g);
+            }
+        }
+    }
+    return groups;
+}
+
+// the plan of one such group. with_cpu = the processor's setups are rows of it too, not only the way out where a model does
+// not go on the card
+static plan_result plan_group(const pc_facts & group, const user_choice & fixed, bool may_forget, bool with_cpu,
+                              const std::vector<pc_facts> & measured = {}) {
+    plan_scope scope;
+    scope.places     = card_places(group);
+    scope.card_first = true;
+    scope.measured   = measured;
+    if (with_cpu) {
+        scope.places.insert(scope.places.begin(), place::cpu);
+    }
+    return plan_cards(group, fixed, may_forget, scope);
+}
+
+// how much the card does in a plan that was asked to use it: 2 = it computes, 1 = it holds a part, 0 = the processor alone
+static int card_use(const plan_result & r) {
+    if (r.setups.empty()) {
+        return 0;
+    }
+    const setup & s = r.setups[(size_t) r.recommended];
+    return card_computes(s) ? 2 : s.where != place::cpu ? 1 : 0;
+}
+
+// the same row of two plans
+static bool same_row(const setup & a, const setup & b) {
+    return a.model == b.model && a.where == b.where && a.profile == b.profile && same_cards(a, b);
+}
+
+static bool has_row(const std::vector<setup> & v, const setup & s) {
+    return std::any_of(v.begin(), v.end(), [&](const setup & o) { return same_row(o, s); });
+}
+
+// this PC measured this setup of an untested card
+static bool measured_untested(const setup & s) {
+    return s.untested_card && !no_speed(s);
+}
+
+// a measured setup of an untested card into a finished list: by its answer and its speed, never before the pick
+static void insert_by_speed(std::vector<setup> & v, const setup & s) {
+    v.erase(std::remove_if(v.begin() + 1, v.end(), [&](const setup & o) { return same_row(o, s); }), v.end());
+    v.insert(std::find_if(v.begin() + 1, v.end(), [&](const setup & o) { return o.ans != s.ans ? o.ans > s.ans : o.est_tok_s < s.est_tok_s; }), s);
+}
+
+// a library was typed and no card for it is there: every setup is the processor's, and says so
+static void say_no_card(plan_result & r, const pc_facts & pc, const std::string & library) {
+    static const std::vector<std::pair<std::string, std::string>> makers = { { "CUDA", "NVIDIA CUDA" }, { "ROCm", "AMD ROCm" },
+        { "SYCL", "Intel SYCL" }, { "Metal", "Apple Metal" }, { "OpenVINO", "Intel OpenVINO" } };
+    if (pc.card_probe != probe_state::ok) {
+        return; // it is not known what is there, and the launcher says that by itself
+    }
+    std::string name = library;
+    for (const auto & m : makers) {
+        name = m.first == library ? m.second : name;
+    }
+    const std::string now    = "No graphics card that the " + name + " library can use was found, so the processor does the work. ";
+    const std::string before = "No graphics card that aidevgen can use was found, so the processor does the work. "; // place_parts
+    for (setup & s : r.setups) {
+        if (s.ans != answer::cannot_run) {
+            s.reason = now + (s.reason.compare(0, before.size(), before) == 0 ? s.reason.substr(before.size()) : s.reason);
+        }
+    }
+}
+
+plan_result make_plan(const pc_facts & pc, const user_choice & fixed) {
+    return make_plan(pc, fixed, V126_FORGET);
+}
+
+plan_result make_plan(const pc_facts & pc, const user_choice & typed, bool may_forget) {
+    user_choice fixed = typed;
+    fixed.library     = library_of_option(typed.library); // "" stays ""
+    if (!typed.library.empty() && fixed.library.empty()) {
+        return plan_result(); // an unknown name, as with a model
+    }
+
+    // the cards that v1.2.6 knew. without a typed library and without other cards this is the whole plan, and it is the
+    // plan of v1.2.6: nothing below ever changes a setup of it
+    const pc_facts tested = only_cards(pc, [&](const card_fact & c) {
+        return card_tested(c) && (fixed.library.empty() || c.backend == fixed.library);
+    });
+    const bool tested_there = std::any_of(tested.cards.begin(), tested.cards.end(), [](const card_fact & c) { return c.usable; });
+    const std::vector<pc_facts> groups = fixed.where == place::cpu ? std::vector<pc_facts>() : untested_groups(pc, fixed.library);
+
+    // the person asked for a card, by the library or by the place, and only untested ones are there: the first group that
+    // can do it is planned like the cards of v1.2.6 are, together with the processor
+    size_t lead = groups.size();
+    if (!tested_there && (!fixed.library.empty() || fixed.where != place::any)) {
+        int most = -1;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const int use = card_use(plan_group(groups[i], fixed, may_forget, true));
+            if (use > most) {
+                most = use;
+                lead = i;
+            }
+        }
+    }
+
+    // the setups of every other group, to be listed after the plan
+    std::vector<setup>    more;
+    std::vector<pc_facts> measured;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        // a split was asked for and another card can do it: not a row for a card that cannot
+        if (i == lead || (fixed.where == place::hybrid && shares_ram(groups[i].cards.front()))) {
+            continue;
+        }
+        bool any_measured = false;
+        for (const setup & s : plan_group(groups[i], fixed, may_forget, false).setups) {
+            if (s.untested_card) { // else the processor's, which is in the list already
+                more.push_back(s);
+                any_measured = any_measured || !no_speed(s);
+            }
+        }
+        if (any_measured) {
+            measured.push_back(groups[i]);
+        }
+    }
+
+    const auto plan_with = [&](const pc_facts & main, const std::vector<pc_facts> & with) {
+        if (lead < groups.size()) {
+            return plan_group(main, fixed, may_forget, true, with);
+        }
+        plan_scope scope;
+        scope.places   = possible_places(main);
+        scope.measured = with;
+        return plan_cards(main, fixed, may_forget, scope);
+    };
+    const pc_facts & main = lead < groups.size() ? groups[lead] : tested;
+    plan_result      r    = plan_with(main, measured);
+    // a measured setup of an untested card may be the pick itself. where it is not, it must not move the pick from one setup to
+    // another either (its speed is a bar that others are held against): then the pick is the one without its row, and it is
+    // only listed. not where that pick is the very setup that was measured: its row says how fast it really is
+    if (std::any_of(r.setups.begin(), r.setups.end(), measured_untested) && !measured_untested(r.setups[0])) {
+        pc_facts bare = main;
+        bare.measured.erase(std::remove_if(bare.measured.begin(), bare.measured.end(), [](const measured_speed & m) { return !m.library.empty(); }),
+                            bare.measured.end());
+        std::vector<setup> rows;
+        std::copy_if(r.setups.begin(), r.setups.end(), std::back_inserter(rows), measured_untested);
+        plan_result without = plan_with(bare, {});
+        if (!without.setups.empty() && !has_row(rows, without.setups[0])) {
+            r = without;
+            for (const setup & s : rows) {
+                insert_by_speed(r.setups, s);
+            }
+        }
+    }
+    if (!fixed.library.empty() && !tested_there && groups.empty() && fixed.where != place::cpu) {
+        say_no_card(r, pc, fixed.library);
+    }
+    for (const setup & s : more) {
+        if (!r.setups.empty() && !has_row(r.setups, s)) { // a measured one is there already
+            r.setups.push_back(s);
         }
     }
     return r;

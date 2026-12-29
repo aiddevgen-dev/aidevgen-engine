@@ -32,10 +32,16 @@ static bool card_as_then(const setup & s, const measured_speed & m) {
                                      std::abs(s.card_cache_mib - m.card_cache_mib) <= SAME_CACHE * m.card_cache_mib);
 }
 
+// v1.2.7: the row is of the kind of card that this setup uses. a card of an untested type is named by its library; a row
+// without a library is of the processor or of a card that v1.2.6 knew
+static bool same_library(const setup & s, const measured_speed & m) {
+    return m.library == (s.untested_card ? s.backend : std::string());
+}
+
 // this PC measured this setup, and it would run now as it ran then. the newest row wins
 static const measured_speed * measured_of(const pc_facts & pc, const setup & s) {
     for (auto m = pc.measured.rbegin(); m != pc.measured.rend(); ++m) {
-        if (usable(*m) && m->model == s.model && m->where == place_word(s.where) && m->profile == s.profile &&
+        if (usable(*m) && same_library(s, *m) && m->model == s.model && m->where == place_word(s.where) && m->profile == s.profile &&
             m->context == s.context && m->chats == s.chats && m->chat_bits == s.chat_bits &&
             (m->threads <= 0 || m->threads == s.threads) && (m->guesses < 0 || m->guesses == s.guesses) &&
             card_as_then(s, *m)) {
@@ -46,12 +52,13 @@ static const measured_speed * measured_of(const pc_facts & pc, const setup & s) 
 }
 
 // there are two factors, because one kind of computing says nothing about the other: one for the setups where a
-// card computes (gpu, hybrid) and one for the processor alone (cpu). 0 = nothing was measured of this kind
+// card computes (gpu, hybrid) and one for the processor alone (cpu). 0 = nothing was measured of this kind.
+// v1.2.7: a run on an untested type of card says nothing about the cards that the estimates were made for
 static double pc_factor(const pc_facts & pc, bool card) {
     double sum = 0;
     int    n   = 0;
     for (const auto & row : pc.measured) {
-        if (usable(row) && (row.where != place_word(place::cpu)) == card) {
+        if (usable(row) && row.library.empty() && (row.where != place_word(place::cpu)) == card) {
             sum += row.tok_s / row.est_tok_s; // both of the same run
             ++n;
         }
@@ -76,6 +83,7 @@ static double estimate_at(const setup & s, const pc_facts & pc, int tokens) {
     at.context     = tokens;
     at.chat_memory = 0;
     at.chat_length = 0;
+    at.untested_card = false; // v1.2.7: only how the time grows with the chat is asked, for a setup that was measured
     return estimate_tok_s_full_chat(at, pc, *m, *p);
 }
 
@@ -108,6 +116,11 @@ void apply_measured(plan_result & r, const pc_facts & pc) {
         s.est_tok_s_plan = s.est_tok_s; // kept for the next measurement, before anything of this PC goes in
         if (full_chat(s) != s.context && s.est_tok_s_full_chat > 0) {
             s.est_tok_s_full_chat = estimate_at(s, pc, full_chat(s));
+        }
+        // v1.2.7: est_tok_s_plan stays, a benchmark row needs a number to be compared with. nothing else shows it
+        if (s.untested_card && measured_of(pc, s) == nullptr) {
+            s.est_tok_s = s.est_tok_s_full_chat = s.est_read_tok_s = 0;
+            s.speed_source = "estimate";
         }
     }
     if (pc.measured.empty()) {

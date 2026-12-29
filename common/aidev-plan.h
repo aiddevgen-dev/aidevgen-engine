@@ -123,8 +123,12 @@ enum class probe_state {
     timed_out,  // the check hung and was stopped (cards is empty)
 };
 
+// v1.2.7: the card libraries. card_fact::backend and setup::backend hold one of these names; the engine's own name of
+// the device ("MTL0", "GPUOpenCL", "ROCm0" ...) is card_fact::dev_name and goes to "-dev" unchanged
+//   "CUDA" | "Vulkan"                                    as before
+//   "ROCm" | "SYCL" | "Metal" | "OpenCL" | "OpenVINO"   v1.2.7 (AMD's, Intel's, Apple's, Qualcomm's library, Intel's OpenVINO)
 struct card_fact {
-    std::string backend;            // "CUDA" | "Vulkan"
+    std::string backend;            // one of the names above
     std::string dev_name;           // the engine's "-dev" value, e.g. "CUDA0"
     std::string description;        // e.g. "NVIDIA GeForce RTX 3060"
     uint64_t    mem_total = 0;      // bytes
@@ -133,7 +137,17 @@ struct card_fact {
     int         nvidia_series = 0;  // 10, 16, 20, 30, 40, 50; 0 = not NVIDIA, or not recognised
     bool        usable = true;      // false: this build cannot use the card (see why_not), it is only listed
     std::string why_not;            // one plain sentence when usable is false
+    // v1.2.7
+    bool        shared_memory = false; // the card's memory is the PC's RAM: built-in graphics, a Mac's chip, a Snapdragon.
+                                       // mem_total / mem_free are then what the engine says the card may take of the RAM
+    std::string chip;               // OpenCL only: "adreno-a8x" | "adreno-x" | "adreno-old" | "other"; "" for every other library
+    std::string engine_setting;     // OpenVINO only: the value of GGML_OPENVINO_DEVICE that selects this card ("GPU", "GPU.1")
 };
+
+// v1.2.7: true = the kind of card that v1.2.6 planned and that was run with aidevgen: an NVIDIA card through CUDA, or a
+// card with its own memory through Vulkan. every other card is an "untested card type": it is listed and can be started
+// with one choice, and it is never picked by aidevgen itself until this PC measured it (aidevgen --benchmark)
+inline bool card_tested(const card_fact & c) { return (c.backend == "CUDA" || c.backend == "Vulkan") && !c.shared_memory; }
 
 // v1.2.5: one speed this PC measured itself. `aidevgen --benchmark` writes it (launcher-measured.cpp), the next
 // plan reads it back. a record from another PC or another version is not loaded at all
@@ -144,6 +158,8 @@ struct measured_speed {
     int         context   = DEFAULT_CONTEXT; // tokens of one chat
     int         chats     = 1;
     int         chat_bits = 16;
+    std::string library;                  // v1.2.7: card_fact::backend of the card that computed; "" = the processor, or a
+                                          // record of a tested card type (CUDA, Vulkan with its own memory), as before
     double      tok_s      = 0;           // replies, words per second
     double      read_tok_s = 0;           // reading a text in, tokens per second; 0 = not measured
     // v1.2.5: how the measured setup ran. a setup that would run otherwise (--threads by hand, a card with
@@ -187,7 +203,8 @@ struct pc_facts {
 
     probe_state            card_probe = probe_state::not_run;
     std::string            card_message;         // e.g. "Update the graphics driver ..." ; "" = nothing to say
-    std::vector<card_fact> cards;                // every card found, integrated ones left out, best first
+    std::vector<card_fact> cards;                // every card found, best first. v1.2.7: built-in graphics and the cards of
+                                                 // the other libraries are in the list too (card_tested() is false for them)
 
     bool        windows = true;
 
@@ -242,6 +259,17 @@ const std::vector<model_row> &   models();    // menu order
 const std::vector<profile_row> & profiles();  // quality order, exact first
 const model_row *   find_model(const std::string & id_or_name);  // case ignored; nullptr = unknown
 const profile_row * find_profile(const std::string & name);      // nullptr = unknown
+
+// v1.2.7: can the library of this card compute this model's experts on the card? "" = yes. else one plain sentence that
+// says why not ("Ternberry's weight format is computed by NVIDIA and AMD ROCm cards only."); the model then runs on the
+// processor. decided from the weight formats of the model file's experts (aidev-model-formats.inc, written from the file
+// headers) and the list of formats that each library's own documents name for experts. CUDA and Vulkan: always "",
+// as in v1.2.6. a model without a row of formats: "" for CUDA and Vulkan, a sentence for every other library
+std::string card_cannot_run(const card_fact & c, const model_row & m);
+// the --library value of a card library and back: "rocm" <-> "ROCm", "metal" <-> "Metal" ... ("" = unknown name)
+std::string library_option(const std::string & backend);     // "ROCm" -> "rocm"
+std::string library_of_option(const std::string & typed);    // "rocm", "ROCm", "ROCM" -> "ROCm"; "" = unknown
+const std::vector<std::string> & libraries();                // every name, in the order aidevgen prefers them
 
 // MiB of experts that ONE word needs with this profile: experts_mib * experts / 256
 int experts_per_word_mib(const model_row & m, const profile_row & p);
@@ -310,6 +338,8 @@ struct user_choice {
     std::string chat_store;           // v1.2.6: --chat-store: a folder, "off", or "" = the folder `chats` beside the
                                       // model file
     long long   chat_store_size_mb = 0; // v1.2.6: --chat-store-size in MiB; 0 = by the free space of the store's drive
+    std::string library;              // v1.2.7: --library NAME as card_fact::backend ("ROCm", "Metal" ...): only the cards of
+                                      // this library are planned; "" = aidevgen picks
 };
 
 //
@@ -336,7 +366,7 @@ struct setup {
 
     // placement (aidev-plan-place.cpp). each field is one engine setting; launcher-options.cpp turns them
     // into llama-server's options (see setup_args there), nothing else may add engine options.
-    std::string backend = "CPU";      // "CPU" | "CUDA" | "Vulkan"
+    std::string backend = "CPU";      // "CPU", or the card_fact::backend of the cards in `devices`
     std::vector<std::string> devices; // "-dev" values, the main card first; empty = "-dev none"
     bool        every_word_on_card  = false; // -ngl 99 (else -ngl 0), -fa on, -ub 1024
     bool        guess_experts_on_card = false; // -ot blk\.40\.ffn_.*_exps=<main card> (CUDA only)
@@ -423,6 +453,16 @@ struct setup {
     std::string next;                 // what to type for a faster choice ("" = nothing better), e.g.
                                       // "aidevgen --model kiwi", with "--context 64k" when that was asked for
     int64_t     to_download = -1;     // bytes of the model file a start downloads first (download_left); -1 = not known
+
+    // v1.2.7: the other card libraries and shared memory
+    bool        untested_card = false; // a card computes and its type never ran with aidevgen (card_tested() is false):
+                                       // shown as "untested card type", never recommended by itself, no speed estimate
+                                       // (est_tok_s 0) until this PC measured this setup
+    bool        shared_card   = false; // the card's memory is the RAM: everything is on the card (where is gpu), never a split
+    bool        no_host       = false; // --no-host: on shared memory the processor's part must not take the card's memory
+    std::vector<std::pair<std::string, std::string>> engine_env; // settings the engine is started with, name and value
+                                       // (OpenVINO: GGML_OPENVINO_DEVICE); the launcher sets them for the start and the
+                                       // card check, and removes them again
 };
 
 // v1.2.6: tokens of one chat that the engine keeps in memory (its -c is this x chats): all of it, or M when it forgets

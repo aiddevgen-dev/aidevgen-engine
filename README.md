@@ -16,17 +16,51 @@ Where a change touches the math rather than just scheduling or memory, it is com
 unflagged path before it ships; the "Changes output?" column below says what to expect. This repo is
 not affiliated with `ggml-org` or `ggml.ai`.
 
-**Use v1.2.6, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
-v1.2.5 was released at the same time; v1.2.6 holds everything in it, so v1.2.6 is the one to use, and every earlier
-release is superseded. v1.2.6 is about how chats are handled (see [Chats](#chats-v126)). v1.2.5 keeps longer chats
+**Use v1.2.7, the current release:** [download it here](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest).
+v1.2.7 holds everything of v1.2.6 and v1.2.5, so v1.2.7 is the one to use, and every earlier release is superseded.
+v1.2.7 lets the launcher use more graphics cards when you ask (see [Other card types](#other-card-types-v127)).
+v1.2.6 is about how chats are handled (see [Chats](#chats-v126)). v1.2.5 keeps longer chats
 in the same memory and adds `--chat-bits` and `--context auto`. The command line, the app mode and the chat API work
-as in v1.2.4; both releases only add. Replies of every profile except `exact` can differ in wording from v1.2.4: the
+as in v1.2.4; these releases only add, with one change on some PCs in what `--where gpu` and `--where hybrid` do (see
+[Other card types](#other-card-types-v127)). Replies of every profile except `exact` can differ in wording from v1.2.4: the
 [release notes](https://github.com/aiddevgen-dev/aidevgen-engine/releases) of v1.2.5 and v1.2.6 list what changes by
 itself. If you have v1.2.3prod or older, please upgrade (`llama-server --version` shows which you have). On v1.2.3
 (without "prod"), the Kiwi and Durian models could download the small drafter file instead of the model; v1.2.3prod
-and newer fix that. The [usage guide](docs/usage.md) is written for v1.2.6; what it marks "v1.2.6" does not exist on
+and newer fix that. The [usage guide](docs/usage.md) is written for v1.2.7; what it marks "v1.2.7" does not exist on
+v1.2.6 or earlier, what it marks "v1.2.6" does not exist on
 v1.2.5 or earlier, what it marks "v1.2.5" does not exist on v1.2.4 or earlier, what it marks "v1.2.4" does not exist
 on v1.2.3prod or earlier, and what it marks "v1.2.2" does not exist on v1.2.1 or earlier.
+
+## Other card types (v1.2.7)
+
+The launcher (`aidevgen`) can now use more graphics cards: cards used through AMD ROCm, Intel SYCL, Intel
+OpenVINO, OpenCL (Snapdragon / Adreno graphics) and Apple Metal, and built-in graphics that share the memory
+with the processor (through Vulkan, and Apple chips through Metal). **None of these has been run on a real
+device: they are untested.** Which card libraries are there depends on your download. The two tested downloads
+(Windows x64, Linux x64) hold NVIDIA (CUDA) and Vulkan, so there this matters for built-in graphics. The other
+libraries are in the [untested builds for other systems](#untested-builds-for-other-systems); the ones listed
+there today are v1.2.6 builds, which do not have this yet.
+
+- **Listed, not picked.** Such a card is listed and marked "untested card type". It gets no speed estimate, and
+  aidevgen does not pick it by itself.
+- **Used when you ask.** `aidevgen --library NAME` takes only the cards of one card library: `cuda`, `vulkan`,
+  `rocm`, `sycl`, `metal`, `opencl` or `openvino`. `aidevgen --where gpu` also uses such a card when the PC has no
+  other usable card (no NVIDIA card and no Vulkan card with its own memory). An OpenVINO card is used only with
+  `--library openvino`. An NVIDIA card that aidevgen uses through CUDA is a `cuda` card only: `--library vulkan`
+  leaves it out and takes only other cards, for example built-in graphics.
+- **Not every model on every library.** Some card libraries (Metal, SYCL, OpenCL, OpenVINO) cannot compute the
+  weight format of some models on the card. Then the processor does the work, and aidevgen says so.
+- **Shared memory.** Where the graphics share the memory with the processor, aidevgen puts the whole model on the
+  graphics or on the processor, never a part on each.
+- **Measured on your PC.** `aidevgen --benchmark` with the same choices measures the setup. After that the
+  measured speed is shown, and aidevgen can pick that setup by itself.
+- **If the start on the card fails,** aidevgen goes on with the processor.
+
+One thing behaves differently from v1.2.6: with `--where gpu` or `--where hybrid` on a PC whose only graphics are
+built-in or belong to one of these libraries (OpenVINO excepted), v1.2.6 used the processor and said so. v1.2.7 uses that graphics
+when the model can run there, and the processor otherwise or when that start fails. Without `--where` and
+`--library`, and as long as you have not measured such a card, aidevgen picks what v1.2.6 picked.
+`aidevgen --help library` says more, and so does the [usage guide](docs/usage.md#other-card-types-v127).
 
 ## Chats (v1.2.6)
 
@@ -224,7 +258,7 @@ Examples:
   aidevgen --model kiwi --where cpu --profile balanced --context 64k
 
 Help on one option:   aidevgen --help model
-More options:         --threads N  --benchmark  --help
+More options:         --threads N  --benchmark  --library NAME  --help
 For apps:             --json  --no-browser  --port N  --self-measure
 Older options:        --exact  --force <plan>  --redetect
 ```
@@ -246,7 +280,10 @@ In Windows PowerShell write `.\aidevgen`, and on Linux `./aidevgen`, where this 
 - **Chat memory (v1.2.5):** `--chat-bits 4`, `8` or `16` says how precisely the chat so far is kept. Left
   out, it is 4, and 16 with `exact`. With less precision a longer chat fits in the same memory, and replies
   can differ in wording. From v1.2.6 a card that is not NVIDIA gets the same default (before, it kept 16);
-  that was tested on one NVIDIA card driven through Vulkan, not on an AMD or Intel card.
+  that was tested on one NVIDIA card driven through Vulkan, not on an AMD or Intel card. A card used through
+  AMD ROCm, Intel SYCL, Apple Metal, OpenCL or OpenVINO (v1.2.7, untested) keeps 16 unless you type a value.
+- **Card library (v1.2.7):** `--library NAME` takes only the cards of one card library, for example
+  `--library rocm`. See [Other card types](#other-card-types-v127).
 - **Long chats (v1.2.6):** with every profile except `exact`, a long chat (`--context` above 16k) that your PC
   cannot hold in full where the model runs goes on by forgetting its oldest part.
 - **Chats (v1.2.6):** `--chats auto` takes a second place when your PC has the memory for it. Without
@@ -256,7 +293,7 @@ In Windows PowerShell write `.\aidevgen`, and on Linux `./aidevgen`, where this 
   `--chat-store-size 20g` sets the limit.
 - **Help:** `aidevgen --help model` explains one option. The other pages are `where`, `profile`,
   `context`, `chat-bits` (v1.2.5), `chats`, `threads`, `benchmark`, `dothemath` and `json`. From v1.2.6 the help
-  also covers the new options.
+  also covers the new options, and from v1.2.7 `library`.
 
 The [usage guide](docs/usage.md#choosing-it-yourself-which-model-where-it-runs-which-profile-how-long-a-chat-needs-v124)
 says more about each, and how another program can use aidevgen.
@@ -316,6 +353,8 @@ fastest. None of this is tested by this project on those systems. Windows Subsys
 
 For the systems below there are packages on the [v1.2.6 release page](https://github.com/aiddevgen-dev/aidevgen-engine/releases/tag/v1.2.6) with `UNTESTED` in their names. They were compiled from the v1.2.6 source by an automatic build. **None of them has been tried on a real device of its kind**, and no graphics card was part of any build machine. If you try one, please open an issue and say what happened.
 
+These files are v1.2.6 builds, so their launcher runs on the processor in the AMD ROCm, Intel SYCL, OpenVINO and OpenCL card packages and on a Mac; v1.2.7 builds of them follow.
+
 Every package holds the engine and the launcher together; the iPhone file is a library.
 
 | File | For | Started on a build machine | Tried on a real device |
@@ -370,8 +409,10 @@ it also shows the longest chat of each choice, and uses the speed your PC measur
 The only thing that stops a start is no room on the drive for the download. No speed is promised for
 PCs with little memory.
 
-Graphics built into the processor (integrated graphics) are never used for the model: on a PC
-with only those, aidevgen runs on the CPU.
+aidevgen does not pick graphics built into the processor (integrated graphics) by itself: on a PC
+with only those, it runs on the CPU. From v1.2.7 you can ask for them, as an untested card type, and
+after `--benchmark` has measured such a setup aidevgen can pick it by itself (see
+[Other card types](#other-card-types-v127)).
 
 The model downloads once (about 34 GB for Mango, 31 GB for Cherry, 27 GB for Durian, 21 GB for Kiwi
 or 17 GB for Ternberry), then every later launch reuses the saved copy.

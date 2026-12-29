@@ -5,6 +5,8 @@
 
 #include "aidev-plan.h"
 #include "launcher-detect.h"
+#include "launcher-measured.h"
+#include "launcher-memory.h"
 #include "aidev-plan-test.h"
 
 #include <algorithm>
@@ -280,14 +282,15 @@ static void test_no_card() {
     }, false, 0);
     CHECK_EQ_STR(unknown.message, "");
 
-    // an integrated card only: no card for the plan
+    // an integrated card only: no card for the plans of v1.2.6, one of an untested type for the plan (v1.2.7)
     const auto igpu = classify_card_probe({
         "Available devices:",
         "  Vulkan0: Intel(R) UHD Graphics 770 (16273 MiB, 16000 MiB free) [integrated]",
     }, false, 0, context(0, true));
     CHECK(igpu.state == probe_state::ok && igpu.gpus.empty());
     CHECK_EQ_STR(igpu.message, "");
-    CHECK(facts_of(igpu).cards.empty());
+    const auto f = facts_of(igpu);
+    CHECK(f.cards.size() == 1 && f.cards[0].shared_memory && !aidev_plan::card_tested(f.cards[0]));
 }
 
 static void test_failed_and_hung() {
@@ -1003,6 +1006,361 @@ static void test_read_system_memory() {
     }
 }
 
+//
+// v1.2.7: the cards of the other libraries, and memory that is the PC's RAM
+//
+
+static hw_info pc_of(const card_probe & probe) {
+    hw_info hw;
+    hw.ram_bytes      = 64ull << 30;
+    hw.logical_cores  = 24;
+    hw.physical_cores = 12;
+    hw.gpus           = usable_gpus(probe.gpus, facts_of(probe).cards); // as the launcher does it
+    hw.other_gpus     = probe.other_gpus;
+    return hw;
+}
+
+static std::string text_of(const std::vector<hw_info::gpu> & gpus) {
+    std::string s;
+    for (const auto & g : gpus) {
+        s += g.backend + "|" + g.dev_name + "|" + g.description + "|" + std::to_string(g.vram_free) + "|" +
+             std::to_string(g.vram_total) + "|" + (g.shared_memory ? "shared" : "") + "|" + g.chip + "|" + g.engine_setting +
+             "|" + g.why_not + "\n";
+    }
+    return s;
+}
+
+static std::string text_of(const aidev_plan::card_fact & c) {
+    return c.backend + "|" + c.dev_name + "|" + c.description + "|" + std::to_string(c.mem_total) + "|" +
+           std::to_string(c.mem_free) + "|" + c.vendor + "|" + std::to_string(c.nvidia_series) + "|" +
+           (c.usable ? "usable" : "not usable") + "|" + c.why_not + "|" + (c.shared_memory ? "shared" : "") + "|" + c.chip +
+           "|" + c.engine_setting + "\n";
+}
+
+// `all` is a recorded list, `known` the same one without the lines that v1.2.6 did not know. everything v1.2.6 made out
+// of the list has to come out the same: the cards of --force, the summary line, the PC's key and the cards of the plan.
+// returns the facts of `all`
+static aidev_plan::pc_facts check_as_before(const lines_t & all, const lines_t & known, int nvidia_card = 0) {
+    const auto    now  = classify_card_probe(all, false, 0, context(nvidia_card, false));
+    const auto    then = classify_card_probe(known, false, 0, context(nvidia_card, false));
+    const hw_info a = pc_of(now), b = pc_of(then);
+    CHECK(now.state == probe_state::ok && then.state == probe_state::ok);
+    CHECK(then.other_gpus.empty()); // `known` holds only what v1.2.6 knew
+    CHECK_EQ_STR(now.message, then.message);
+    CHECK_EQ_STR(text_of(now.gpus), text_of(then.gpus));
+    CHECK_EQ_STR(text_of(a.gpus), text_of(b.gpus));
+    for (const char * plan : { "cpu-kiwi", "cpu-mango", "cpu-lowram", "cuda-cherry", "vulkan-cherry" }) {
+        const launch_plan p = force_plan(plan, a), q = force_plan(plan, b);
+        CHECK(p.model == q.model && p.threads == q.threads);
+        CHECK_EQ_STR(p.device, q.device);
+        CHECK_EQ_STR(summary_line(a, p), summary_line(b, q));
+    }
+    CHECK_EQ_STR(hardware_fingerprint(a, memory_info()), hardware_fingerprint(b, memory_info()));
+    for (const bool cards_known : { true, false }) {
+        const auto p = aidevgen_measured::make_pc_print(a, memory_info(), cards_known);
+        const auto q = aidevgen_measured::make_pc_print(b, memory_info(), cards_known);
+        CHECK_EQ_STR(p.pc, q.pc);
+        CHECK_EQ_STR(p.cards, q.cards);
+    }
+    const auto  f = facts_of(now), g = facts_of(then);
+    std::string tested, before;
+    for (const auto & c : f.cards) {
+        tested += aidev_plan::card_tested(c) ? text_of(c) : "";
+    }
+    for (const auto & c : g.cards) {
+        before += text_of(c);
+        CHECK(aidev_plan::card_tested(c));
+    }
+    CHECK_EQ_STR(tested, before);
+    return f;
+}
+
+static aidev_plan::pc_facts as_before(const std::vector<std::string> & cards, const lines_t & known_cards = {}) {
+    lines_t all = { "Available devices:" }, known = all;
+    all.insert(all.end(), cards.begin(), cards.end());
+    known.insert(known.end(), known_cards.begin(), known_cards.end());
+    if (known_cards.empty()) {
+        known.push_back("  (none)");
+    }
+    return check_as_before(all, known);
+}
+
+// what the plan has to know of one card
+static void check_card(const aidev_plan::card_fact & c, const char * library, const char * dev, const char * name,
+                       bool shared, const char * chip = "", const char * setting = "") {
+    CHECK_EQ_STR(c.backend, library);
+    CHECK_EQ_STR(c.dev_name, dev);
+    CHECK_EQ_STR(c.description, name);
+    CHECK(c.shared_memory == shared);
+    CHECK_EQ_STR(c.chip, chip);
+    CHECK_EQ_STR(c.engine_setting, setting);
+    const auto & names = aidev_plan::libraries();
+    CHECK(std::find(names.begin(), names.end(), c.backend) != names.end());
+}
+
+static void test_metal() {
+    const auto f = as_before({ "  MTL0: Apple M4 Pro (49152 MiB, 49151 MiB free)" });
+    CHECK(f.cards.size() == 1);
+    if (f.cards.size() == 1) {
+        const auto & c = f.cards[0];
+        check_card(c, "Metal", "MTL0", "Apple M4 Pro", true); // the line has no mark, the chip shares the RAM all the same
+        CHECK(c.mem_total == 49152 * MiB && c.mem_free == 49151 * MiB);
+        CHECK(c.usable && c.why_not.empty() && !aidev_plan::card_tested(c));
+        CHECK_EQ_STR(c.vendor, "");
+    }
+    for (const char * name : { "Apple M1", "Apple M2 Ultra", "Apple M5 Max", "Apple M10", "Apple A18 Pro" }) {
+        const auto g = as_before({ std::string("  MTL0: ") + name + " (12000 MiB, 11999 MiB free)" });
+        CHECK(g.cards.size() == 1 && g.cards[0].usable && g.cards[0].shared_memory);
+    }
+    // a Mac with an Intel processor: the card is listed with the reason, and the plan has the processor only
+    for (const char * name : { "AMD Radeon Pro 5500M", "Intel(R) UHD Graphics 630", "Intel Iris Pro Graphics" }) {
+        const auto g = as_before({ std::string("  MTL0: ") + name + " (8176 MiB, 8175 MiB free)" });
+        CHECK(g.cards.size() == 1);
+        if (g.cards.size() == 1) {
+            CHECK(!g.cards[0].usable);
+            CHECK_EQ_STR(g.cards[0].why_not, "On a Mac with an Intel processor aidevgen runs on the processor.");
+        }
+    }
+    // a Mac inside a virtual machine has no real chip to offer
+    const auto vm = as_before({ "  MTL0: Apple Paravirtual device (5461 MiB, 5460 MiB free)" });
+    CHECK(vm.cards.size() == 1 && !vm.cards[0].usable && !has(vm.cards[0].why_not, "Intel"));
+}
+
+static void test_opencl() {
+    const struct {
+        const char * name;
+        const char * chip;
+    } chips[] = {
+        { "QUALCOMM Adreno(TM) 830", "adreno-a8x" },
+        { "QUALCOMM Adreno(TM) 840", "adreno-a8x" },
+        { "QUALCOMM Adreno(TM) X1-85", "adreno-x" },
+        { "Qualcomm(R) Adreno(TM) X1-85 GPU", "adreno-x" },
+        { "Qualcomm(R) Adreno(TM) X2-90 GPU", "adreno-x" },
+        { "QUALCOMM Adreno(TM) 740", "adreno-old" },
+        { "QUALCOMM Adreno(TM) 660", "adreno-old" },
+        // the engine adds the version text where the name has no number
+        { "QUALCOMM Adreno(TM), OpenCL 3.0 Adreno(TM) 830", "adreno-a8x" },
+        { "QUALCOMM Adreno(TM), OpenCL 3.0 Adreno(TM) 740", "adreno-old" },
+        { "QUALCOMM Adreno(TM)", "adreno-old" }, // not known to be a new one
+        { "Intel(R) Iris(R) Xe Graphics", "other" },
+        { "Intel(R) UHD Graphics 830", "other" }, // the number of another maker says nothing
+    };
+    for (const auto & c : chips) {
+        const auto f = as_before({ std::string("  GPUOpenCL: ") + c.name + " (15258 MiB, 14234 MiB free)" });
+        CHECK(f.cards.size() == 1);
+        if (f.cards.size() == 1) {
+            check_card(f.cards[0], "OpenCL", "GPUOpenCL", c.name, true, c.chip);
+            CHECK(f.cards[0].usable && !aidev_plan::card_tested(f.cards[0]));
+            CHECK(f.cards[0].mem_total == 15258 * MiB && f.cards[0].mem_free == 14234 * MiB);
+        }
+    }
+    // the library gives every device the same name, and "-dev" takes the first one
+    const auto two = as_before({
+        "  GPUOpenCL: QUALCOMM Adreno(TM) 830 (15258 MiB, 14234 MiB free)",
+        "  GPUOpenCL: QUALCOMM Adreno(TM) 740 (7000 MiB, 6900 MiB free)",
+    });
+    CHECK(two.cards.size() == 1 && two.cards[0].chip == "adreno-a8x");
+}
+
+static void test_rocm_and_sycl() {
+    // one AMD card, listed by two libraries: two entries, because only one of them was ever run. that one comes first
+    const auto amd = as_before({
+        "  ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)",
+        "  Vulkan0: AMD Radeon RX 7900 XTX (24560 MiB, 24100 MiB free)",
+    }, { "  Vulkan0: AMD Radeon RX 7900 XTX (24560 MiB, 24100 MiB free)" });
+    CHECK(amd.cards.size() == 2);
+    if (amd.cards.size() == 2) {
+        check_card(amd.cards[0], "Vulkan", "Vulkan0", "AMD Radeon RX 7900 XTX", false);
+        check_card(amd.cards[1], "ROCm", "ROCm0", "AMD Radeon RX 7900 XTX", false);
+        CHECK(aidev_plan::card_tested(amd.cards[0]) && !aidev_plan::card_tested(amd.cards[1]));
+        CHECK(amd.cards[0].vendor == "amd" && amd.cards[1].vendor == "amd");
+        CHECK(amd.cards[1].usable && amd.cards[1].mem_free == 24000 * MiB);
+    }
+
+    const auto arc = as_before({ "  SYCL0: Intel(R) Arc(TM) A770 Graphics (16256 MiB, 15800 MiB free)" });
+    CHECK(arc.cards.size() == 1);
+    if (arc.cards.size() == 1) {
+        check_card(arc.cards[0], "SYCL", "SYCL0", "Intel(R) Arc(TM) A770 Graphics", false);
+        CHECK(arc.cards[0].usable && !aidev_plan::card_tested(arc.cards[0]));
+        CHECK_EQ_STR(arc.cards[0].vendor, "intel");
+    }
+    // built-in ones have the mark. a separate card comes first, also when it has less memory
+    const auto both = as_before({
+        "  SYCL0: Intel(R) Iris(R) Xe Graphics (29000 MiB, 28000 MiB free) [integrated]",
+        "  SYCL1: Intel(R) Arc(TM) A770 Graphics (16256 MiB, 15800 MiB free)",
+    });
+    CHECK(both.cards.size() == 2);
+    if (both.cards.size() == 2) {
+        check_card(both.cards[0], "SYCL", "SYCL1", "Intel(R) Arc(TM) A770 Graphics", false);
+        check_card(both.cards[1], "SYCL", "SYCL0", "Intel(R) Iris(R) Xe Graphics", true);
+    }
+}
+
+static void test_openvino() {
+    // one entry for each device it knows: the processor is no card
+    const std::string cpu = "  OPENVINO0: GGML_OPENVINO_DEVICE=CPU (selected) - AMD EPYC 7763 64-Core Processor (16378 MiB, 13619 MiB free)";
+    CHECK(as_before({ cpu }).cards.empty());
+
+    const auto one = as_before({
+        "  OPENVINO0: GGML_OPENVINO_DEVICE=CPU (selected) - Intel(R) Core(TM) Ultra 7 258V (32000 MiB, 20000 MiB free)",
+        "  OPENVINO1: GGML_OPENVINO_DEVICE=GPU - Intel(R) Arc(TM) 140V GPU (16GB) (14500 MiB, 14500 MiB free) [integrated]",
+        "  OPENVINO2: GGML_OPENVINO_DEVICE=NPU - Intel(R) AI Boost (16000 MiB, 16000 MiB free) [integrated]",
+    });
+    CHECK(one.cards.size() == 1);
+    if (one.cards.size() == 1) {
+        check_card(one.cards[0], "OpenVINO", "OPENVINO1", "Intel(R) Arc(TM) 140V GPU (16GB)", true, "", "GPU");
+        CHECK(one.cards[0].mem_total == 14500 * MiB && one.cards[0].usable && !aidev_plan::card_tested(one.cards[0]));
+        CHECK_EQ_STR(one.cards[0].vendor, "intel");
+    }
+    // two cards, one of them selected by hand
+    const auto two = as_before({
+        "  OPENVINO0: GGML_OPENVINO_DEVICE=CPU - Intel(R) Core(TM) i7-13700K (32000 MiB, 20000 MiB free) [integrated]",
+        "  OPENVINO1: GGML_OPENVINO_DEVICE=GPU.0 - Intel(R) UHD Graphics 770 (iGPU) (14000 MiB, 14000 MiB free) [integrated]",
+        "  OPENVINO2: GGML_OPENVINO_DEVICE=GPU.1 (selected) - Intel(R) Arc(TM) A770 Graphics (dGPU) (15900 MiB, 15900 MiB free)",
+    });
+    CHECK(two.cards.size() == 2);
+    if (two.cards.size() == 2) {
+        check_card(two.cards[0], "OpenVINO", "OPENVINO2", "Intel(R) Arc(TM) A770 Graphics (dGPU)", true, "", "GPU.1");
+        check_card(two.cards[1], "OpenVINO", "OPENVINO1", "Intel(R) UHD Graphics 770 (iGPU)", true, "", "GPU.0");
+    }
+    // a line that does not say which setting selects the device cannot be used
+    CHECK(as_before({ "  OPENVINO0: something else (14000 MiB, 14000 MiB free)" }).cards.empty());
+}
+
+static void test_built_in_graphics() {
+    const std::string cuda  = "  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)";
+    const std::string intel = "  Vulkan1: Intel(R) UHD Graphics 770 (32000 MiB, 30000 MiB free) [integrated]";
+    const auto f = as_before({ cuda, intel }, { cuda });
+    CHECK(f.cards.size() == 2);
+    if (f.cards.size() == 2) {
+        check_card(f.cards[0], "CUDA", "CUDA0", "NVIDIA GeForce RTX 3060", false);
+        check_card(f.cards[1], "Vulkan", "Vulkan1", "Intel(R) UHD Graphics 770", true);
+        CHECK(aidev_plan::card_tested(f.cards[0]) && !aidev_plan::card_tested(f.cards[1]));
+        CHECK(f.cards[1].usable && f.cards[1].mem_total == 32000 * MiB);
+    }
+    // the same whatever the order of the list, and the NVIDIA card is still one card when it is listed twice
+    const std::string twin = "  Vulkan0: NVIDIA GeForce RTX 3060 (12500 MiB, 11400 MiB free)";
+    const auto g = as_before({ intel, twin, cuda }, { twin, cuda });
+    CHECK(g.cards.size() == 2 && g.cards[0].dev_name == "CUDA0" && g.cards[1].dev_name == "Vulkan1");
+    // a card of an untested library never takes the place of the NVIDIA card's second entry
+    const std::string sycl = "  SYCL0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)";
+    const auto h = as_before({ sycl, cuda, twin }, { cuda, twin });
+    CHECK(h.cards.size() == 2 && h.cards[0].dev_name == "CUDA0" && h.cards[1].dev_name == "SYCL0");
+
+    // a card with its own memory that this build cannot use comes after everything that works
+    auto odd = classify_card_probe({ "Available devices:", cuda, intel }, false, 0);
+    odd.unusable_devices = { "CUDA0" };
+    const auto o = facts_of(odd);
+    CHECK(o.cards.size() == 2 && o.cards[0].dev_name == "Vulkan1" && o.cards[1].dev_name == "CUDA0" && !o.cards[1].usable);
+
+    // an NVIDIA chip that shares the RAM is no card of v1.2.6 either
+    const auto chip = as_before({ "  CUDA0: NVIDIA RTX 2000 Ada Generation (60000 MiB, 58000 MiB free) [integrated]" });
+    CHECK(chip.cards.size() == 1 && chip.cards[0].backend == "CUDA" && chip.cards[0].shared_memory && !aidev_plan::card_tested(chip.cards[0]));
+
+    // the line without "[integrated]" that a talkative engine explains with "uma: 1"
+    const auto uma = classify_card_probe({
+        "ggml_vulkan: 0 = AMD Radeon(TM) 780M Graphics (AMD proprietary driver) | uma: 1 | fp16: 1 | warp size: 64",
+        "Available devices:",
+        "  Vulkan0: AMD Radeon(TM) 780M Graphics (24576 MiB, 24000 MiB free)",
+    }, false, 0);
+    CHECK(uma.gpus.empty() && uma.other_gpus.size() == 1 && uma.other_gpus[0].shared_memory);
+
+    // nothing but names of card libraries counts
+    CHECK(parse_other_devices({ "Available devices:", "  CPU: a processor (1 MiB, 1 MiB free)", "  RPC0: x (1 MiB, 1 MiB free)",
+                                "  ROCm: no number (1 MiB, 1 MiB free)", "  MTL0: no memory", "  xSYCL0: x (1 MiB, 1 MiB free)" }).empty());
+    CHECK(parse_other_devices({ "  MTL0: Apple M4 (1 MiB, 1 MiB free)" }).empty()); // before the header it is a log line
+}
+
+// an NVIDIA card is in the PC and the list does not have it
+static void test_nvidia_with_other_libraries() {
+    const lines_t rocm = { "Available devices:", "  ROCm0: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)" };
+    // a download without a CUDA part: nothing is wrong, and no driver update would change anything
+    const auto p = classify_card_probe(rocm, false, 0, context(1, false));
+    CHECK(p.state == probe_state::ok && p.gpus.empty() && p.other_gpus.size() == 1);
+    CHECK_EQ_STR(p.message, "");
+    // with a CUDA part the driver may be the reason, and the other card can be used all the same
+    const auto q = classify_card_probe(rocm, false, 0, context(1, true));
+    CHECK(q.state == probe_state::ok && q.other_gpus.size() == 1);
+    CHECK(has(q.message, "Update the graphics driver"));
+    // built-in graphics alone: the answer of v1.2.6 for the PCs it knew
+    const auto igpu = classify_card_probe({ "Available devices:",
+                                            "  Vulkan0: Intel(R) UHD Graphics 770 (16273 MiB, 16000 MiB free) [integrated]" },
+                                          false, 0, context(1, true));
+    CHECK(igpu.state == probe_state::failed && igpu.gpus.empty() && igpu.other_gpus.empty());
+    CHECK(has(igpu.message, "Update the graphics driver"));
+    CHECK(facts_of(igpu).cards.empty());
+}
+
+// a library that ends the program while it looks for its card, or that prints nothing: "could not check", with the
+// processor as the only place. never "no card found", and never a card out of half a list
+static void test_card_check_that_dies() {
+    const auto ran = [](const lines_t & lines, int exit_code, bool timed_out) {
+        return [=](bool) {
+            probe_run r;
+            r.lines     = lines;
+            r.exit_code = exit_code;
+            r.timed_out = timed_out;
+            return r;
+        };
+    };
+    const lines_t mac = { "Available devices:", "  MTL0: Apple M4 Pro (49152 MiB, 49151 MiB free)" };
+    const struct {
+        lines_t lines;
+        int     exit_code;
+        bool    timed_out;
+    } runs[] = {
+        { {}, 1, false },                    // no output and exit code 1: a card library ended the program while it loaded
+        { {}, 0, false },                    // no output, and it says all is well
+        { {}, 134, false },                  // the program ended itself (Linux, Mac)
+        { {}, (int) 0xC0000005u, false },    // the same in Windows
+        { {}, (int) 0xC0000135u, false },    // a library file is missing (Windows)
+        { { "ggml_metal_init: picking default device", "libc++abi: terminating" }, 134, false },
+        { { "Available devices:" }, 134, false }, // it died before the first card
+        { mac, -1, true },                   // it hung: also what it listed is not trusted
+    };
+    for (const auto & r : runs) {
+        const card_probe p = check_cards(ran(r.lines, r.exit_code, r.timed_out), false, context(-1, false));
+        CHECK(p.state == (r.timed_out ? probe_state::timed_out : probe_state::failed));
+        CHECK(p.gpus.empty() && p.other_gpus.empty());
+        CHECK(has(p.message, "Could not check the graphics card. ") && has(p.message, "--where cpu") && plain_ascii(p.message));
+
+        auto f = facts_of(p);
+        CHECK(f.card_probe == p.state && f.cards.empty() && f.card_message == p.message);
+        f.ram_total = 64ull << 30;
+        f.ram_free  = 60ull << 30;
+        f.cores     = 12;
+        f.logical   = 24;
+        const auto places = aidev_plan::possible_places(f);
+        CHECK(places.size() == 1 && places[0] == aidev_plan::place::cpu);
+    }
+    // it died after the whole list was out: the cards count, as for the cards of v1.2.6
+    const card_probe late = check_cards(ran(mac, 134, false), false, context(-1, false));
+    CHECK(late.state == probe_state::ok && late.other_gpus.size() == 1);
+}
+
+// what other programs hold of a card is counted for memory of a card's own. built-in graphics use the RAM
+static void test_shared_memory_and_the_counter() {
+    const std::string cuda  = "  CUDA0: NVIDIA GeForce RTX 3060 (12287 MiB, 11247 MiB free)";
+    const std::string intel = "  Vulkan1: Intel(R) UHD Graphics 770 (32000 MiB, 30000 MiB free) [integrated]";
+    auto       f   = windows_facts({ "Available devices:", cuda, intel });
+    auto       old = windows_facts({ "Available devices:", cuda });
+    const auto m   = one_card_reading(7000);
+    CHECK(has_card_memory(f) && has_card_memory(old));
+    const auto log = apply_system_memory(f, m), old_log = apply_system_memory(old, m);
+    CHECK(log == old_log); // the same lines, and none about the built-in graphics
+    CHECK(f.cards.size() == 2 && old.cards.size() == 1);
+    if (f.cards.size() == 2 && old.cards.size() == 1) {
+        CHECK(f.cards[0].mem_free == old.cards[0].mem_free && f.cards[0].mem_free < 11247 * MiB);
+        CHECK(f.cards[1].mem_free == 30000 * MiB);
+    }
+    // built-in graphics alone: nothing to ask the counter for, as when there was no card
+    auto alone = windows_facts({ "Available devices:", intel });
+    CHECK(alone.cards.size() == 1 && !has_card_memory(alone));
+    CHECK(!has_card_memory(windows_facts({ "Available devices:", "  (none)" })));
+    apply_system_memory(alone, m);
+    CHECK(alone.cards[0].mem_free == 30000 * MiB);
+}
+
 int main() {
     test_counter_instance();
     test_card_memory_one_card();
@@ -1028,5 +1386,13 @@ int main() {
     test_check_cards();
     test_bytes_present();
     test_read_offsets();
+    test_metal();
+    test_opencl();
+    test_rocm_and_sycl();
+    test_openvino();
+    test_built_in_graphics();
+    test_nvidia_with_other_libraries();
+    test_card_check_that_dies();
+    test_shared_memory_and_the_counter();
     return test_summary("test-aidevgen-launcher-detect");
 }

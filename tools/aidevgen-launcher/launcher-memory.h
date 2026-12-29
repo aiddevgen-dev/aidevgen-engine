@@ -44,7 +44,8 @@ std::string memory_advice(const memory_info & m);
 std::string memory_summary(const memory_info & m);
 
 // a short, deterministic text summarizing `hw` and `m`, so a later start can tell whether anything
-// hardware-relevant changed
+// hardware-relevant changed. v1.2.7: hw.other_gpus are not in it, on purpose: every PC with built-in graphics would
+// have another key after the update and lose the speeds it measured (launcher-measured.h)
 std::string hardware_fingerprint(const hw_info & hw, const memory_info & m);
 
 // true when `cached` (the previous start's fingerprint) differs from `now` - a missing or corrupt cache

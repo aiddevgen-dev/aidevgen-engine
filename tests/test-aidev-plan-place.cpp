@@ -3,6 +3,7 @@
 // with the new chat memory: a 16 bit chat of 8192 tokens takes 37 MiB less on a card and 42 less in RAM, a 4 bit one
 // 142 and 166 less
 // v1.2.6: a chat that goes on past its memory, and the conditions of a second place
+// v1.2.7: cards of the other libraries, and cards that share the RAM
 // standalone build (no CMake tree needed), from the repository root:
 //   compile this file together with the plan's .cpp files (common/aidev-plan-*.cpp) and the launcher's pure
 //   .cpp files (tools/aidevgen-launcher/launcher-*.cpp except launcher-main.cpp), with -I common -I tests
@@ -1785,6 +1786,293 @@ static void test_other_card_4_bit() {
     all_later_defaults_off();
 }
 
+//
+// v1.2.7: cards of the other libraries, and cards that share the RAM
+//
+
+static const std::vector<std::string> NEW_LIBRARIES = { "ROCm", "SYCL", "Metal", "OpenCL", "OpenVINO" };
+
+// a card of any library. an OpenCL chip and an OpenVINO setting are filled in as the launcher does
+static card_fact other_card(const std::string & library, int64_t mib_total, bool shared, int64_t mib_free = 0) {
+    card_fact c;
+    c.backend        = library;
+    c.dev_name       = library == "Metal" ? "MTL0" : library == "OpenCL" ? "GPUOpenCL" : library == "OpenVINO" ? "OPENVINO0" : library + "0";
+    c.mem_total      = (uint64_t) mib_total * MiB;
+    c.mem_free       = (uint64_t) mib_free * MiB;
+    c.shared_memory  = shared;
+    c.chip           = library == "OpenCL" ? "adreno-x" : "";
+    c.engine_setting = library == "OpenVINO" ? "GPU" : "";
+    return c;
+}
+
+// a separate card of a new library is placed exactly as a Vulkan card is, with the chat memory at 16 bit
+static void test_other_library_own_memory() {
+    for (const bool vulkan_4bit : { false, true }) {
+        defaults_in_use().vulkan_4bit = vulkan_4bit;
+        for (const char * library : { "ROCm", "SYCL" }) {
+            for (int gb : { 2, 4, 6, 8, 12, 16, 24, 48 }) {
+                for (double ram : { 8, 16, 32, 64 }) {
+                    for (const auto & m : models()) {
+                        for (const char * profile : { "exact", "balanced", "turbo" }) {
+                            for (place w : { place::cpu, place::hybrid, place::gpu }) {
+                                for (int context : { DEFAULT_CONTEXT, 65536 }) {
+                                    for (int bits : { 0, 4, 8, 16 }) {
+                                        const card_fact own = other_card(library, gb * 1024, false);
+                                        const setup s = place_parts(pc_with(ram, { own }), m, prof(profile), w, 1, context, bits);
+                                        CHECK(s.where == place::cpu || s.chat_bits == (bits > 0 ? bits : 16));
+                                        CHECK(s.untested_card == (s.where != place::cpu) && !s.shared_card && !s.no_host && s.engine_env.empty());
+                                        CHECK(!s.tested_kind || s.where == place::cpu);
+                                        if (!card_cannot_run(own, m).empty()) {
+                                            CHECK(s.where == place::cpu);
+                                            continue;
+                                        }
+                                        // the same card through Vulkan, with 16 bit typed where nothing was
+                                        setup v = place_parts(pc_with(ram, { card(gb, 0, "Vulkan") }), m, prof(profile), w, 1, context, bits == 0 ? 16 : bits);
+                                        CHECK(v.where == s.where);
+                                        if (v.where == place::cpu) {
+                                            continue; // the precision that is typed here is another one in RAM
+                                        }
+                                        CHECK((v.next.empty() && s.next.empty()) || s.next == (bits == 0 ? v.next.substr(0, v.next.find(" --chat-bits")) : v.next) +
+                                                                                                  " --library " + library_option(library));
+                                        v.backend         = library;
+                                        v.devices         = s.devices;
+                                        v.chat_bits_typed = s.chat_bits_typed;
+                                        v.next            = s.next;
+                                        // that 4 bit would fit is only said of a card that ran with it
+                                        const std::string would = " With 4 bit chat memory it would fit.";
+                                        if (v.fits_at_4_bit) {
+                                            v.reason        = v.reason.substr(0, v.reason.size() - would.size());
+                                            v.fits_at_4_bit = false;
+                                        }
+                                        CHECK(same_setup(s, v));
+                                        CHECK(!s.fits_at_4_bit || s.where == place::cpu);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all_later_defaults_off();
+}
+
+// everything on the card or the processor, at the MiB where it turns
+static void test_shared_memory() {
+    const std::vector<std::string> all = { "CUDA", "Vulkan", "ROCm", "SYCL", "Metal", "OpenCL", "OpenVINO" };
+    int on_card = 0, too_small = 0, ram_short = 0, refused = 0;
+    for (const auto & library : all) {
+        for (const auto & m : models()) {
+            for (const char * profile : { "exact", "balanced" }) {
+                const profile_row & p    = prof(profile);
+                const pc_facts      big  = pc_with(256, { other_card(library, 200 * 1024, true, 200 * 1024) });
+                const bool          can  = card_cannot_run(big.cards[0], m).empty();
+                const level_need    need = full_speed_need(big, m, p, place::gpu, 1, true);
+                const int64_t       on   = mib(need.card) - SCREEN; // what the card holds
+                const int64_t       ram  = mib(need.ram);           // the system, the engine and the card's part
+                CHECK(ram > on + WINDOWS);
+                CHECK(full_speed_need(big, m, p, place::hybrid, 1, true).ram == need.ram);
+                for (int64_t card_mib : { on + FULL_SPARE - 1, on + FULL_SPARE, on + 20000 }) {
+                    for (int64_t ram_mib : { ram - 1, ram, ram + 40000 }) {
+                        for (place asked : { place::gpu, place::hybrid }) {
+                            pc_facts pc  = pc_with(64, { other_card(library, card_mib, true, card_mib) });
+                            pc.ram_total = (uint64_t) ram_mib * MiB;
+                            const setup s = place_parts(pc, m, p, asked, 1);
+                            const bool fits = can && card_mib >= on + FULL_SPARE && ram_mib >= ram;
+                            CHECK(s.where == (fits ? place::gpu : place::cpu));
+                            CHECK(s.changed_where == (s.where != asked) && s.gave_up.empty());
+                            // never a split, a cache or a mapped file with the card
+                            CHECK(s.card_cache_mib == 0 && s.cpu_share == 0 && s.guess_cap == -1 && s.read_batch == 1024);
+                            CHECK(s.shared_card == fits && s.untested_card == fits && s.experts_on_card == fits && s.every_word_on_card == fits);
+                            CHECK(s.no_host == (fits && (library == "Vulkan" || library == "ROCm" || library == "CUDA")));
+                            CHECK(s.engine_env.size() == (fits && library == "OpenVINO" ? 1u : 0u));
+                            CHECK(!s.reason.empty() && s.reason.back() == '.' && ascii(s.reason) && !has(s.reason, "  "));
+                            CHECK(has(s.reason, "A split between card and processor is slower") == (can && asked == place::hybrid));
+                            CHECK(has(s.reason, "does not fit the memory the card shares with the PC, so the processor runs it.") == (can && !fits));
+                            CHECK(can || s.reason.find(card_cannot_run(pc.cards[0], m) + " ") == 0);
+                            if (fits) {
+                                CHECK(s.devices == std::vector<std::string>{ pc.cards[0].dev_name } && s.backend == library);
+                                CHECK(!s.model_mapped && !s.ram_tier && s.ans == answer::full_speed && !s.tested_kind && !s.chat_over_ram);
+                                CHECK(s.from_card == 1 && s.from_ssd == 0 && s.in_memory == "everything" && s.next.empty());
+                                CHECK(mib(s.ram_for_full_speed) == ram && pc.ram_total >= s.ram_for_full_speed);
+                                CHECK(has(s.reason, "shares the RAM") && has(s.reason, m.name + " fits on the card completely."));
+                                CHECK(ram_mib > ram || s.prompt_cache_mib == 0);
+                                CHECK(ram + s.prompt_cache_mib <= ram_mib);
+                                ++on_card;
+                            } else {
+                                // from here on it is the processor's setup, with the reason in front of its own sentence
+                                setup c = place_parts(pc, m, p, place::cpu, 1);
+                                const std::string end = c.reason + (s.fits_at_4_bit ? " With 4 bit chat memory it would fit." : "");
+                                CHECK(s.reason.size() > end.size() && s.reason.compare(s.reason.size() - end.size(), end.size(), end) == 0);
+                                CHECK(!s.fits_at_4_bit || library == "CUDA" || library == "Vulkan");
+                                c.changed_where = true;
+                                c.reason        = s.reason;
+                                c.fits_at_4_bit = s.fits_at_4_bit;
+                                CHECK(same_setup(s, c));
+                                ++(!can ? refused : card_mib < on + FULL_SPARE ? too_small : ram_short);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(on_card > 50 && too_small > 50 && ram_short > 50 && refused > 50);
+}
+
+// a long chat and several chats on shared memory: they are RAM, whoever computes
+static void test_shared_memory_chats() {
+    for (const char * library : { "Vulkan", "Metal" }) {
+        for (double ram : { 24, 32, 48, 64, 128 }) {
+            for (int context : { 32768, 131072, 1048576 }) {
+                for (int chats : { 1, 3 }) {
+                    for (drive_kind d : { drive_kind::ssd, drive_kind::unknown, drive_kind::hdd }) {
+                        const int64_t  part = (int64_t) (ram * 1024 * 3 / 4);
+                        const pc_facts pc   = pc_with(ram, { other_card(library, part, true, part) }, d);
+                        const setup    s    = place_parts(pc, row("kiwi"), prof("balanced"), place::gpu, chats, context);
+                        CHECK(s.where != place::hybrid && s.card_cache_mib == 0);
+                        if (s.where != place::gpu) {
+                            CHECK(has(s.reason, chats > 1 ? "With 3 chats of " : "With a chat length of ") && has(s.reason, "does not fit the memory the card shares"));
+                            continue;
+                        }
+                        CHECK(!s.model_mapped && !s.chat_over_ram && s.ans == answer::full_speed && s.longest_chat >= context);
+                        CHECK(pc.ram_total >= s.ram_for_full_speed + (uint64_t) s.prompt_cache_mib * MiB);
+                        CHECK(has(s.reason, " of RAM.") && !has(s.reason, "of the card."));
+                        CHECK(d != drive_kind::ssd || s.lazy_lookup);
+                        CHECK(d != drive_kind::hdd || !s.lazy_lookup);
+                        // the same with a processor-only PC takes less: the card needs its own work space in the RAM
+                        CHECK(d != drive_kind::ssd || s.ram_for_full_speed > place_parts(pc_with(ram, {}, d), row("kiwi"), prof("balanced"), place::cpu, chats, context).ram_for_full_speed);
+                    }
+                }
+            }
+        }
+    }
+    // the size of the RAM is not known: not known either whether it holds the card's part
+    pc_facts pc  = pc_with(64, { other_card("Metal", 48 * 1024, true) });
+    pc.ram_total = 0;
+    const setup s = place_parts(pc, row("kiwi"), prof("balanced"), place::gpu, 1);
+    CHECK(s.where == place::cpu && has(s.reason, "it is not known how much there is"));
+    // two entries of shared memory are the same RAM: they do not add up
+    pc.ram_total = 64 * GiB;
+    pc.cards     = { other_card("Vulkan", 8 * 1024, true, 8 * 1024), other_card("Vulkan", 8 * 1024, true, 8 * 1024) };
+    CHECK(place_parts(pc, row("kiwi"), prof("balanced"), place::gpu, 1).where == place::cpu);
+    pc.cards = { other_card("Vulkan", 16 * 1024, true, 16 * 1024), other_card("Vulkan", 16 * 1024, true, 16 * 1024) };
+    pc.cards[1].dev_name = "Vulkan1";
+    const setup two = place_parts(pc, row("kiwi"), prof("balanced"), place::gpu, 1);
+    CHECK(two.where == place::gpu && two.devices == std::vector<std::string>{ "Vulkan0" });
+}
+
+// OpenVINO: which card is an environment setting, and it is treated as shared memory even when it is a separate card
+static void test_openvino() {
+    pc_facts pc = pc_with(64, { other_card("OpenVINO", 48 * 1024, false) });
+    pc.cards[0].engine_setting = "GPU.1";
+    for (place asked : { place::gpu, place::hybrid }) {
+        const setup s = place_parts(pc, row("mango"), prof("balanced"), asked, 1);
+        CHECK(s.where == place::gpu && s.shared_card && s.untested_card && !s.no_host && s.backend == "OpenVINO");
+        CHECK(s.engine_env.size() == 1 && s.engine_env[0].first == "GGML_OPENVINO_DEVICE" && s.engine_env[0].second == "GPU.1");
+    }
+    CHECK(place_parts(pc, row("mango"), prof("balanced"), place::cpu, 1).engine_env.empty());
+    const setup kiwi = place_parts(pc, row("kiwi"), prof("balanced"), place::gpu, 1);
+    CHECK(kiwi.where == place::cpu && kiwi.changed_where && kiwi.engine_env.empty() && has(kiwi.reason, "IQ1_S"));
+}
+
+// a card that v1.2.6 knew is there: the others are not looked at by the functions of this file
+static void test_untested_cards_are_not_seen() {
+    std::vector<card_fact> extra;
+    for (const auto & l : NEW_LIBRARIES) {
+        extra.push_back(other_card(l, 200 * 1024, l != "ROCm" && l != "SYCL", 200 * 1024));
+    }
+    extra.push_back(other_card("Vulkan", 200 * 1024, true, 200 * 1024));
+    extra.back().dev_name = "Vulkan9";
+    for (const auto & cards : std::vector<std::vector<card_fact>>{ { card(12) }, { card(4) }, { card(16, 0, "Vulkan") }, { card(4), card(16, 0, "Vulkan") },
+                                                                    { card(12), card(12, 0, "CUDA", 1) } }) {
+        for (double ram : { 16, 64 }) {
+            const pc_facts before = pc_with(ram, cards);
+            pc_facts       after  = before;
+            after.cards.insert(after.cards.begin(), extra.begin(), extra.end()); // whatever the order of the list
+            CHECK(possible_places(after) == possible_places(before));
+            for (const auto & m : models()) {
+                for (const char * profile : { "exact", "balanced" }) {
+                    for (place w : { place::cpu, place::hybrid, place::gpu }) {
+                        for (int context : { DEFAULT_CONTEXT, 131072 }) {
+                            const setup a = place_parts(before, m, prof(profile), w, 1, context);
+                            const setup b = place_parts(after, m, prof(profile), w, 1, context);
+                            CHECK(same_setup(a, b) && !b.untested_card && !b.shared_card && !b.no_host && b.engine_env.empty());
+                            CHECK(chat_memory_for(before, m, prof(profile), a, 131072) == chat_memory_for(after, m, prof(profile), b, 131072));
+                            const std::vector<setup> x = step_down(before, m, prof(profile), a);
+                            const std::vector<setup> y = step_down(after, m, prof(profile), b);
+                            CHECK(x.size() == y.size());
+                            for (size_t i = 0; i < x.size() && i < y.size(); ++i) {
+                                CHECK(same_setup(x[i], y[i]) && !y[i].untested_card);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// a start on an untested card that failed: the processor at once, never a step to another card
+static void test_step_down_untested() {
+    int seen = 0;
+    for (const auto & library : { std::string("Vulkan"), std::string("ROCm"), std::string("SYCL"), std::string("Metal"), std::string("OpenCL"), std::string("OpenVINO") }) {
+        for (const bool shared : { false, true }) {
+            if (library == "Vulkan" && !shared) {
+                continue; // v1.2.6 knew it
+            }
+            for (int gb : { 8, 48 }) {
+                for (place w : { place::hybrid, place::gpu }) {
+                    for (int bits : { 0, 4 }) {
+                        for (const bool with_nvidia : { false, true }) {
+                            pc_facts    pc = pc_with(64, { other_card(library, gb * 1024, shared) });
+                            const setup s  = place_parts(pc, row("mango"), prof("balanced"), w, 2, 32768, bits);
+                            if (s.where == place::cpu) {
+                                continue;
+                            }
+                            ++seen;
+                            if (with_nvidia) {
+                                pc.cards.push_back(card(12)); // also not another card
+                            }
+                            const std::vector<setup> steps = step_down(pc, row("mango"), prof("balanced"), s);
+                            CHECK(steps.size() == 1 && steps[0].where == place::cpu && steps[0].backend == "CPU" && steps[0].changed_where);
+                            CHECK(steps[0].devices.empty() && !steps[0].untested_card && !steps[0].shared_card && !steps[0].no_host && steps[0].engine_env.empty());
+                            CHECK(steps[0].chats == 2 && steps[0].context == 32768 && steps[0].chat_bits == 4 && steps[0].chat_bits_typed == (bits == 4));
+                            CHECK(steps[0].reason.find("This time the processor does the work. ") == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(seen > 20);
+    // a chat that forgets keeps its two numbers, and the second place of --chats auto goes
+    const pc_facts pc = pc_with(64, { other_card("ROCm", 24 * 1024, false) });
+    setup          s  = place_forgetting(pc, row("cherry"), prof("balanced"), place::gpu, 2, 16384, 262144);
+    s.places          = 2;
+    CHECK(s.where == place::gpu && s.untested_card);
+    const std::vector<setup> steps = step_down(pc, row("cherry"), prof("balanced"), s);
+    CHECK(steps.size() == 1 && steps[0].chat_memory == 16384 && steps[0].chat_length == 262144 && steps[0].places == 1 && steps[0].chats == 1);
+}
+
+static void test_places_of_untested_cards() {
+    using places = std::vector<place>;
+    const places cpu = { place::cpu }, no_split = { place::cpu, place::gpu }, all = { place::cpu, place::hybrid, place::gpu };
+    const auto at = [](const std::vector<card_fact> & cards) { return possible_places(pc_with(32, cards)); };
+    CHECK(at({}) == cpu && at({ card(8) }) == all && at({ card(8, 0, "Vulkan") }) == all);
+    CHECK(at({ other_card("Metal", 20000, true) }) == no_split && at({ other_card("Vulkan", 20000, true) }) == no_split);
+    CHECK(at({ other_card("OpenCL", 20000, true) }) == no_split && at({ other_card("SYCL", 20000, true) }) == no_split);
+    CHECK(at({ other_card("ROCm", 20000, false) }) == all && at({ other_card("SYCL", 20000, false) }) == all);
+    CHECK(at({ other_card("Vulkan", 20000, true), other_card("ROCm", 20000, false) }) == all);
+    CHECK(at({ other_card("Vulkan", 20000, true), card(8) }) == all);
+    // planned only when it is asked for by name
+    CHECK(at({ other_card("OpenVINO", 20000, true) }) == cpu);
+    card_fact broken = other_card("Metal", 20000, true);
+    broken.usable    = false;
+    CHECK(at({ broken }) == cpu);
+}
+
 int main(int argc, char **) {
     all_later_defaults_off();
     test_usual_chat_length();
@@ -1820,6 +2108,13 @@ int main(int argc, char **) {
     test_tested_kind();
     test_small_card_sentence();
     test_other_card_4_bit();
+    test_other_library_own_memory();
+    test_shared_memory();
+    test_shared_memory_chats();
+    test_openvino();
+    test_untested_cards_are_not_seen();
+    test_step_down_untested();
+    test_places_of_untested_cards();
     if (argc > 1) {
         print_examples();
     }

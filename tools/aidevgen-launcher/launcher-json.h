@@ -5,13 +5,16 @@
 // tests/test-aidevgen-launcher.cpp.
 // the names of the events and fields are a promise to the writers of those apps (`aidevgen --help json`): a field
 // may be added, none may be renamed or removed. v1.2.5 added fields at the END of SETUP and of "ready", v1.2.6 two
-// at the end of "ready".
+// at the end of "ready". v1.2.7 added two at the end of a card object ("shared_memory", "tested") and two at the end of
+// SETUP ("untested_card", "shared_card"); they are there only where they say something, as ram_host_gb is: see
+// json_card_kind() and json_setup_kind()
 // plain ASCII: every other character is written as \uXXXX, so no app has to know an encoding.
 
 #include "aidev-plan.h"
 #include "launcher-core.h"
 #include "launcher-options.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -102,6 +105,17 @@ inline const char * json_answer(aidev_plan::answer a) {
 // PC and SETUP
 //
 
+// v1.2.7: the last two fields of a card object. they are there when the list holds a card type that aidevgen never ran
+// (it shares the RAM, or it is used through another library), and then on every card of the list. without them a card
+// is one of those before: shared_memory false, tested true. so a PC without such a card gets the line of v1.2.6
+inline std::string json_card_kind(const aidev_plan::pc_facts & pc, const aidev_plan::card_fact & c) {
+    const bool news = std::any_of(pc.cards.begin(), pc.cards.end(),
+                                  [](const aidev_plan::card_fact & o) { return !aidev_plan::card_tested(o); });
+    return news ? ",\"shared_memory\":" + std::string(json_bool(c.shared_memory)) + ",\"tested\":" +
+                  json_bool(aidev_plan::card_tested(c))
+                : std::string();
+}
+
 // free_gb 0.0 = not known. `cards` is also empty when nobody looked (a start on the processor only).
 // ram_host_gb and cores_host (v1.2.6) are there only when a container limit lowered ram_gb or cores
 inline std::string json_pc(const aidev_plan::pc_facts & pc) {
@@ -110,7 +124,7 @@ inline std::string json_pc(const aidev_plan::pc_facts & pc) {
         cards += std::string(cards.empty() ? "" : ",") + "{\"name\":" + json_string(c.description.empty() ? c.dev_name : c.description) +
                  ",\"memory_gb\":" + json_number((double) c.mem_total / (double) aidev_plan::GiB) +
                  ",\"free_gb\":" + json_number((double) c.mem_free / (double) aidev_plan::GiB) +
-                 ",\"backend\":" + json_string(c.backend) + ",\"usable\":" + json_bool(c.usable) + "}";
+                 ",\"backend\":" + json_string(c.backend) + ",\"usable\":" + json_bool(c.usable) + json_card_kind(pc, c) + "}";
     }
     const std::string host = pc.ram_host == 0 ? std::string() :
         ",\"ram_host_gb\":" + std::to_string(aidev_plan::ram_size_gb(pc.ram_host)) + ",\"cores_host\":" + std::to_string(pc.cores_host);
@@ -134,6 +148,19 @@ inline std::string json_setup_fields(const aidev_plan::setup & s) {
            json_bool(s.to_download == 0) + ",\"command\":" + json_string(setup_command(s));
 }
 
+// v1.2.7: true for a setup that the two newest fields say something about
+inline bool json_new_card_setup(const aidev_plan::setup & s) {
+    return s.untested_card || s.shared_card;
+}
+
+// v1.2.7: the last two fields of SETUP, on a setup of a card type that aidevgen never ran or that shares the RAM. in
+// "choices" every setup of the list carries them when one does (`always`). without them both are false
+inline std::string json_setup_kind(const aidev_plan::setup & s, bool always = false) {
+    return always || json_new_card_setup(s)
+               ? ",\"untested_card\":" + std::string(json_bool(s.untested_card)) + ",\"shared_card\":" + json_bool(s.shared_card)
+               : std::string();
+}
+
 // v1.2.5: the fields added to SETUP, after every field of v1.2.4 (in "choices" after "n" and "recommended").
 // longest_chat 0 and a speed of 0.0 = not counted; gave_up holds codes (aidev-plan.h, setup::gave_up);
 // may_not_start = the chat alone is more than the RAM; speed_source "estimate" | "measured" | "corrected"
@@ -150,7 +177,7 @@ inline std::string json_setup_added(const aidev_plan::setup & s) {
 }
 
 inline std::string json_setup(const aidev_plan::setup & s) {
-    return "{" + json_setup_fields(s) + json_setup_added(s) + "}";
+    return "{" + json_setup_fields(s) + json_setup_added(s) + json_setup_kind(s) + "}";
 }
 
 // a --force start has no plan behind it: only what is known of it, and the command that starts it
@@ -171,14 +198,16 @@ inline std::string json_plan(const aidev_plan::pc_facts & pc, const aidev_plan::
 inline std::string json_choices(const aidev_plan::pc_facts & pc, const aidev_plan::plan_result & plan,
                                 const std::vector<int> & order) {
     std::string setups;
-    int         n = 0;
+    int         n     = 0;
+    const bool  kinds = std::any_of(plan.setups.begin(), plan.setups.end(), json_new_card_setup); // v1.2.7
     for (int i : order) {
         if (i < 0 || i >= (int) plan.setups.size()) {
             continue;
         }
         n++;
         setups += std::string(n == 1 ? "" : ",") + "{" + json_setup_fields(plan.setups[(size_t) i]) + ",\"n\":" + std::to_string(n) +
-                  ",\"recommended\":" + json_bool(i == plan.recommended) + json_setup_added(plan.setups[(size_t) i]) + "}";
+                  ",\"recommended\":" + json_bool(i == plan.recommended) + json_setup_added(plan.setups[(size_t) i]) +
+                  json_setup_kind(plan.setups[(size_t) i], kinds) + "}";
     }
     return "{\"event\":\"choices\",\"pc\":" + json_pc(pc) + ",\"setups\":[" + setups + "]}";
 }
