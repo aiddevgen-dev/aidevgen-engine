@@ -1,0 +1,53 @@
+name: Something does not start or is wrong
+description: The launcher or the engine fails, stops, or gives a wrong result.
+title: "[problem] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. The more of this form you fill in, the faster we can help.
+        The usage guide lists the messages and what to do: [If something goes wrong](https://github.com/aiddevgen-dev/aidevgen-engine/blob/main/docs/usage.md#4-if-something-goes-wrong).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release you downloaded. `llama-server --version` shows it.
+      placeholder: v1.2.7
+    validations:
+      required: true
+  - type: input
+    id: download
+    attributes:
+      label: Download
+      description: The file you downloaded.
+      placeholder: aidevgen-windows-x64.zip
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: Your system
+      description: Operating system, processor, RAM, graphics card and its memory.
+      placeholder: Windows 11, Ryzen 5 5600, 32 GB RAM, RTX 3060 12 GB
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw. The exact text of a message helps most.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: aidevgen-log.txt
+      description: The file `aidevgen-log.txt` is saved next to the launcher. Paste its content here. It can show folder names of your PC, so remove what you do not want to share.
+      render: text
+  - type: textarea
+    id: dothemath
+    attributes:
+      label: Output of aidevgen --dothemath
+      description: Optional. It shows what aidevgen sees on your PC and what it would pick.
+      render: text

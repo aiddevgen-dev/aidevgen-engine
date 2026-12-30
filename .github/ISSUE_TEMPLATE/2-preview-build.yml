@@ -1,0 +1,70 @@
+name: I tried a preview build
+description: Mac, Windows on ARM, Linux on ARM, AMD ROCm, Intel SYCL or OpenVINO, Android and others. Tell us what happened, also when it simply works.
+title: "[preview] "
+labels: ["preview-build"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. The preview packages were compiled by an automatic build and have not been run on a real device of their kind yet, so your report may be the first for your device. It helps everyone with the same hardware.
+  - type: input
+    id: package
+    attributes:
+      label: Package
+      description: The file you downloaded.
+      placeholder: aidevgen-1.2.7-macos-arm64-PREVIEW.tar.gz
+    validations:
+      required: true
+  - type: textarea
+    id: device
+    attributes:
+      label: Your device
+      description: Device or board, processor, graphics, RAM, and the version of the operating system.
+      placeholder: Mac mini M4, 24 GB, macOS 15.2
+    validations:
+      required: true
+  - type: dropdown
+    id: started
+    attributes:
+      label: Did it start?
+      options:
+        - Yes, and the chat works
+        - It started, but something is wrong
+        - It did not start
+    validations:
+      required: true
+  - type: dropdown
+    id: card
+    attributes:
+      label: Was the graphics card used?
+      options:
+        - Yes
+        - No, the processor did the work
+        - I did not ask for the card
+        - I cannot tell
+        - This device has no graphics card for it
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did and what happened
+      description: The commands you typed and what was shown. The exact text of a message helps most.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: aidevgen-log.txt
+      description: Optional. The file is saved next to the launcher. It can show folder names of your device, so remove what you do not want to share.
+      render: text
+  - type: dropdown
+    id: credit
+    attributes:
+      label: May we name you?
+      description: When a package has run on a real device, we say so in the README. May we name your GitHub account next to it?
+      options:
+        - "Yes"
+        - "No, list the result without my name"
+    validations:
+      required: true

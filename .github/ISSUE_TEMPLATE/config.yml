@@ -1,8 +1,11 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Contact aidevgen
+  - name: Commercial set-up and support
     url: https://aidevgen.org/getintouch/
-    about: We are finishing the initial publish and are not triaging issues yet. Reach us here or at hello@aidevgen.org.
+    about: Private AI and on-premise deployments, the engine built into your product, and paid support by aidevgen.
   - name: Models and downloads
     url: https://huggingface.co/aidevgen
-    about: The GGUF models this engine is tuned for (Mango, Cherry, Durian, Kiwi) and their model cards.
+    about: The GGUF models this engine is tuned for (Mango, Cherry, Durian, Kiwi, Ternberry) and their model cards.
+  - name: Security problem
+    url: https://github.com/aiddevgen-dev/aidevgen-engine/blob/main/SECURITY.md
+    about: Please report a security problem privately, not in a public issue.

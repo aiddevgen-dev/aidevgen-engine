@@ -1,0 +1,50 @@
+name: It runs on my PC
+description: Tell us your hardware, the model and the profile you use, and how it goes. Good news is welcome too.
+title: "[result] "
+labels: ["hardware-result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. We have measured the engine on one PC of our own, so every report from other hardware helps the people who own the same.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: v1.2.7
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: Your system
+      description: Operating system, processor, RAM, graphics card and its memory.
+      placeholder: Ubuntu 24.04, Ryzen 7 7700, 32 GB RAM, no graphics card
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Model, place and profile
+      description: What aidevgen picked, or what you chose.
+      placeholder: Mango, processor only, balanced
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: How it goes
+      description: What you use it for and how the answers are. If you ran `aidevgen --benchmark`, paste what it showed.
+    validations:
+      required: true
+  - type: dropdown
+    id: credit
+    attributes:
+      label: May we show this result?
+      description: May we show it in the README or the documentation, as your result, with your GitHub account name?
+      options:
+        - "Yes"
+        - "Yes, without my name"
+        - "No"
+    validations:
+      required: true
