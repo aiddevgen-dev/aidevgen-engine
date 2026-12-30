@@ -156,15 +156,34 @@ From v1.2.7, on a PC whose only graphics are built-in or belong to another card 
 `--where gpu` and `--where hybrid` use that graphics when the model can run there, as an untested card type (see
 [Other card types](#other-card-types-v127)).
 
-**Profile.** `--profile NAME`:
+<a name="pick-a-profile"></a>
+**Profile: more speed with one word.** `--profile NAME`.
 
-| Profile | What it means |
-|---|---|
-| `exact` | Identical output. It does not get the new processor speed-up |
-| `exact_fast` | exact's settings with the speed-ups and the small chat memory: replies can differ in wording. `--chat-bits 16` brings them closer to `exact` |
-| `high`, `balanced` | Small quality cost (how much differs per model, see the model's card) |
-| `fast`, `faster`, `turbo` | No passed quality check |
-| `turbo_plus` | No passed quality check, expect some degraded replies |
+For every word it writes, the model picks 8 experts (parts of itself) and adds up their work. Most of the
+result comes from the few it rates highest. A profile says how many of the 8 are used: fewer experts, less
+work, more speed. Switching is one word: nothing is installed or changed, and `--profile exact` always brings
+the model's own answers back.
+
+| Profile | Experts used | Use it for | What we know |
+|---|---|---|---|
+| `exact` | 8 of 8 | Tests, comparisons, anything that must be the model's own answer | Identical output. It does not get the new processor speed-up |
+| `exact_fast` | 8 of 8 | The same settings, faster | exact's settings with the speed-ups and the small chat memory: replies can differ in wording. `--chat-bits 16` brings them closer to `exact` |
+| `high` | 6 of 8 | When quality comes first and you still want more speed | Small quality cost, measured (how much differs per model, see the model's card) |
+| `balanced` | 5 of 8 | **Everyday use: start here** | Small quality cost, measured (see the model's card). On Durian its accuracy test showed no significant change. aidevgen takes it by itself wherever an NVIDIA card does not do the work |
+| `fast` | 4 of 8 | Long chats, first drafts | Faster again. Its accuracy test is partly done |
+| `faster` | 3 of 8 | Brainstorming, summaries, quick questions | Passed our short test. Its full accuracy test is still to come |
+| `turbo` | 2 of 8 | When speed matters most | Experimental |
+| `turbo_plus` | 2 of 8 | One step faster still | Experimental |
+
+**How much faster.** On our reference PC (Ryzen 9 5900X, Durian, engine v1.2.1) the processor wrote 23.7
+tokens per second with `exact`, 25.4 with `balanced`, 26.5 with `fast` and up to 32.9 with `turbo_plus`. Its
+RTX 3060 card wrote 57.6 with `exact`, 64.7 with `balanced` and 72.6 with `turbo`. The
+[Durian card](https://huggingface.co/aidevgen/Durian-Qwen4-35B-A3B-Uncensored-GGUF) has the full table. Your PC gives other numbers:
+`aidevgen --benchmark --profile NAME` measures yours.
+
+**How to choose.** Start with `balanced`. If the answers are as good as before for your work, go one step
+faster. If you notice worse answers, go one step back. Then [tell us](https://github.com/aiddevgen-dev/aidevgen-engine/issues) which profile you use and for
+what: these reports are how the faster profiles get their full quality check.
 
 The processor speed-up is on with every profile except `exact`. If you leave the profile out, aidevgen
 uses `exact` where an NVIDIA card does the work, and `balanced` otherwise. From v1.2.6, for a chat longer than
@@ -292,7 +311,7 @@ by hand. From v1.2.7 the launcher also knows:
 **None of these card types was run on a real device. All of them are untested.**
 
 Which card libraries are there depends on the download. The two tested downloads (Windows x64, Linux x64) hold
-CUDA and Vulkan, so there this matters for built-in graphics. The other libraries are in the UNTESTED packages
+CUDA and Vulkan, so there this matters for built-in graphics. The other libraries are in the PREVIEW packages
 for other systems.
 
 **Listed, not picked.** Such a card is listed and marked "untested card type": nobody at aidevgen has run it on
@@ -712,8 +731,9 @@ separately measured. If you see a GPU speed or quality problem, try `set AIDEV_S
   closer to `exact`);
   `high`/`balanced` carry a real, measured (KL-checked)
   quality cost that differs per model — check the specific model's card, don't assume one model's
-  number applies to another; `fast`/`faster`/`turbo`/`turbo_plus` are research-only (real speed, no
-  accuracy check at all); `extra_fast` is known broken (loops) on every model, a generic engine bug.
+  number applies to another; `fast`/`faster` give more speed with every step and have short tests
+  behind them, not a full accuracy test; `turbo`/`turbo_plus` are experimental (see
+  [Pick a profile](#pick-a-profile)); `extra_fast` is known broken (loops) on every model, a generic engine bug.
   Both flags are aidevgen-engine-only; other engines ignore `--dld-profile`/`--mtp-override`
   entirely (they won't even recognize the flags) and plain-ignore the `AIDEV_*` lines.
 - `-dev none` on CPU: the download bundles GPU backends too; this keeps all work on the processor.

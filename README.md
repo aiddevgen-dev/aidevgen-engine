@@ -38,7 +38,7 @@ OpenVINO, OpenCL (Snapdragon / Adreno graphics) and Apple Metal, and built-in gr
 with the processor (through Vulkan, and Apple chips through Metal). **None of these has been run on a real
 device: they are untested.** Which card libraries are there depends on your download. The two tested downloads
 (Windows x64, Linux x64) hold NVIDIA (CUDA) and Vulkan, so there this matters for built-in graphics. The other
-libraries are in the [untested builds for other systems](#untested-builds-for-other-systems).
+libraries are in the [preview builds for other systems](#preview-builds-for-other-systems).
 
 - **Listed, not picked.** Such a card is listed and marked "untested card type". It gets no speed estimate, and
   aidevgen does not pick it by itself.
@@ -118,8 +118,8 @@ yet alternating-cycle-confirmed the way Durian's number is (see each model's own
 | Cherry | **+22.5%** | **+20.5%** |
 | Durian | **+9.4%** (`--mtp-override` alone — see its own card for the profile breakdown) | **+9.1%** alone, **+19.3%** with `--dld-profile balanced` |
 
-See each model's own card for the full per-profile table (quality cost, which tiers are
-lossless/checked/research-only) and the exact commands.
+See each model's own card for the full per-profile table (quality cost, and how far each profile has
+been checked) and the exact commands.
 
 ### Previous rounds
 
@@ -266,12 +266,24 @@ In Windows PowerShell write `.\aidevgen`, and on Linux `./aidevgen`, where this 
 
 - **Where:** `--where cpu`: processor only, the model is read into RAM. `--where hybrid`: the graphics
   card computes, with RAM behind it. `--where gpu`: everything a word needs is on the graphics card.
-- **Profile:** `exact`: identical output. `exact_fast`: exact's settings with the speed-ups and the small
-  chat memory: replies can differ in wording (`--chat-bits 16` brings them closer to `exact`). `high` and
-  `balanced`: small quality cost. `fast`, `faster`, `turbo`: no passed quality check. `turbo_plus`: no
-  passed quality check, expect some degraded replies. From v1.2.6, where the processor does the work,
-  these four read 256 in place of 512 blocks of a long chat: about 0.01 higher loss in our test, no fact
-  lost.
+- **Profile: more speed with one word.** For every word it writes, the model picks 8 experts (parts of
+  itself) and adds up their work. Most of the result comes from the few it rates highest. A profile says
+  how many of the 8 are used: fewer experts, less work, more speed.
+  - `exact` (8 of 8): the model's own output, unchanged.
+  - `exact_fast` (8 of 8): exact's settings with the speed-ups and the small chat memory. Replies can
+    differ in wording (`--chat-bits 16` brings them closer to `exact`).
+  - `high` (6) and **`balanced` (5): the everyday choice.** Faster, with a small measured quality cost.
+    aidevgen takes `balanced` by itself wherever an NVIDIA card does not do the work.
+  - `fast` (4) and `faster` (3): more speed with every step, for chat, drafts and brainstorming. `fast` has
+    part of its accuracy test behind it. `faster` passed our short test; its full accuracy test is still
+    to come.
+  - `turbo` and `turbo_plus` (2): the most speed. Experimental.
+
+  Start with `balanced`. While the answers stay good for your work, go one step faster. `--profile exact`
+  always brings the model's own answers back. Then [tell us](https://github.com/aiddevgen-dev/aidevgen-engine/issues) which profile you use and for what.
+  [Pick a profile](docs/usage.md#pick-a-profile) has the table and the measured numbers. From v1.2.6,
+  where the processor does the work, `fast`, `faster`, `turbo` and `turbo_plus` read 256 in place of 512
+  blocks of a long chat: about 0.01 higher loss in our test, no fact lost.
 - **Chat length:** `--context 8k` is the usual size and holds about 6,100 words of one chat. Longer
   chats (`16k`, `32k`, `64k`, `128k`, or a number of tokens) take more memory. From v1.2.5 the list goes
   up to `1m`, and `--context auto` takes the longest chat that fits your PC at full speed. When a chat is
@@ -307,8 +319,8 @@ says more about each, and how another program can use aidevgen.
 | Linux, 64-bit (glibc 2.35+: Ubuntu 22.04+ or an equivalent distribution), NVIDIA graphics card | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | The card (CUDA) or the processor; aidevgen picks | No |
 | Linux, 64-bit, AMD or Intel graphics card | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | The card (Vulkan) or the processor; aidevgen picks | No |
 | Linux, 64-bit, no graphics card | `aidevgen-linux-x64.tar.gz` | Terminal: `./aidevgen` | The processor | Yes, in an Ubuntu 22.04 container |
-| Windows on ARM, Linux on ARM | An `UNTESTED` package: see [Untested builds for other systems](#untested-builds-for-other-systems) | As the text files in the package say | The processor, or a card with the package made for it; a card of another library or built-in graphics only when you ask (untested) | No |
-| macOS (Apple Silicon or Intel) | An `UNTESTED` package: see [Untested builds for other systems](#untested-builds-for-other-systems) | Terminal: `./aidevgen` | The processor; on Apple Silicon the Apple chip's graphics only when you ask (untested) | No |
+| Windows on ARM, Linux on ARM | A `PREVIEW` package: see [Preview builds for other systems](#preview-builds-for-other-systems) | As the text files in the package say | The processor, or a card with the package made for it; a card of another library or built-in graphics only when you ask (untested) | No |
+| macOS (Apple Silicon or Intel) | A `PREVIEW` package: see [Preview builds for other systems](#preview-builds-for-other-systems) | Terminal: `./aidevgen` | The processor; on Apple Silicon the Apple chip's graphics only when you ask (untested) | No |
 | Older Linux (glibc older than 2.35, e.g. Ubuntu 20.04) | The download won't start | Build from source | — | No |
 | Windows Subsystem for Linux (WSL2) | Untested | Use the Windows download above instead | — | No |
 | Servers / no desktop (headless) | Same download as above | Advanced `llama-server` commands — see [docs/usage.md](docs/usage.md) | Whichever model you configure | Only Linux processor only, in a container |
@@ -341,43 +353,45 @@ says more about each, and how another program can use aidevgen.
 ### Other systems
 
 Windows on ARM, Linux on ARM, macOS (Apple Silicon or Intel), Android and some other systems have
-no tested download. For them there are untested packages, listed in the next section. Linux older
+no tested download yet. For them there are preview packages, listed in the next section: try the one
+for your device and tell us how it went. Linux older
 than glibc 2.35 (e.g. Ubuntu 20.04, where the prebuilt download won't start) has no download —
 build from source instead. [docs/build-portable.md](docs/build-portable.md) has the exact options behind
 the release builds; for just your own machine, a plain `cmake -B build -DGGML_NATIVE=ON` is
 fastest. None of this is tested by this project on those systems. Windows Subsystem for Linux
 (WSL2) is also untested — Windows users should use the Windows download above instead.
 
-### Untested builds for other systems
+<a name="untested-builds-for-other-systems"></a>
+### Preview builds for other systems
 
-For the systems below there are packages on the [v1.2.7 release page](https://github.com/aiddevgen-dev/aidevgen-engine/releases/tag/v1.2.7) with `UNTESTED` in their names. They were compiled from the v1.2.7 source by an automatic build. **None of them has been tried on a real device of its kind**, and no graphics card was part of any build machine. If you try one, please open an issue and say what happened.
+For the systems below there are packages on the [v1.2.7 release page](https://github.com/aiddevgen-dev/aidevgen-engine/releases/tag/v1.2.7) with `PREVIEW` in their names. They were compiled from the v1.2.7 source by an automatic build. **We do not own these devices, so none of the packages has been run on a real device of its kind yet, and no graphics card was part of any build machine: you may be the first.** If you own such a device, please try the package for it and [open an issue](https://github.com/aiddevgen-dev/aidevgen-engine/issues) to say what happened, also when it simply works. Every report moves a build from "preview" to "tested".
 
-Every package holds the engine and the launcher together; the iPhone file is a library.
+Every package holds the engine and the launcher together; the iPhone file is a library. Until 2026-12-30 these files had `UNTESTED` in their names. They are the same files (content and check sums are unchanged), and the text file inside each is still called `README-UNTESTED.txt`.
 
-| File | For | Started on a build machine | Tried on a real device |
+| File | For | Started on a build machine | Run on a real device |
 |---|---|---|---|
-| `aidevgen-1.2.7-linux-arm64-UNTESTED.tar.gz` | Linux on an ARM processor | yes: tiny model and launcher, on an ARM machine | no |
-| `aidevgen-1.2.7-windows-arm64-UNTESTED.zip` | Windows on ARM (Snapdragon X class) | yes: tiny model and launcher, on an ARM machine | no |
-| `aidevgen-1.2.7-macos-arm64-UNTESTED.tar.gz` | Mac with an Apple processor (M1 and later), macOS 13.3 or newer | yes: tiny model and launcher, on an M1 build machine | no |
-| `aidevgen-1.2.7-macos-x64-UNTESTED.tar.gz` | Mac with an Intel processor, processor only | yes: tiny model and launcher | no |
-| `aidevgen-1.2.7-linux-x64-rocm-UNTESTED.tar.gz` | Linux x64 with an AMD card through ROCm; needs AMD's ROCm kit | on the processor only: tiny model and launcher | no |
-| `aidevgen-1.2.7-windows-x64-rocm-UNTESTED.zip` | Windows x64 with an AMD card through ROCm (built for gfx1100 chips); needs AMD's ROCm kit | on the processor only: tiny model and launcher | no |
-| `aidevgen-1.2.7-linux-x64-sycl-UNTESTED.tar.gz` | Linux x64 with an Intel card through SYCL; needs Intel's oneAPI run-time | on the processor only: tiny model | no |
-| `aidevgen-1.2.7-windows-x64-sycl-UNTESTED.zip` | Windows x64 with an Intel card through SYCL; needs Intel's oneAPI run-time | on the processor only: tiny model and launcher | no |
-| `aidevgen-1.2.7-linux-x64-openvino-UNTESTED.tar.gz` | Linux x64 with OpenVINO; needs Intel's OpenVINO run-time | on the processor only: tiny model | no |
-| `aidevgen-1.2.7-windows-x64-openvino-UNTESTED.zip` | Windows x64 with OpenVINO; needs Intel's OpenVINO run-time | on the processor only: tiny model and launcher | no |
-| `aidevgen-1.2.7-linux-arm64-cuda-UNTESTED.tar.gz` | Linux on ARM with an NVIDIA card (CUDA 13) | on the processor only: tiny model | no |
-| `aidevgen-1.2.7-linux-arm64-vulkan-UNTESTED.tar.gz` | Linux on ARM with a Vulkan card | on the processor only: tiny model | no |
-| `aidevgen-1.2.7-windows-arm64-vulkan-UNTESTED.zip` | Windows on ARM with a Vulkan card | on the processor only: tiny model, on an ARM machine | no |
-| `aidevgen-1.2.7-android-arm64-UNTESTED.tar.gz` | Android (ARM64), for a terminal app such as Termux | no | no |
-| `aidevgen-1.2.7-android-arm64-opencl-UNTESTED.tar.gz` | Android (ARM64) with OpenCL for Adreno graphics | no | no |
-| `aidevgen-1.2.7-linux-arm64-opencl-UNTESTED.tar.gz` | Linux on ARM with OpenCL for Adreno graphics | no | no |
-| `aidevgen-1.2.7-windows-arm64-opencl-UNTESTED.zip` | Windows on ARM with OpenCL for Adreno graphics | no | no |
-| `aidevgen-1.2.7-linux-s390x-UNTESTED.tar.gz` | Linux on IBM Z (s390x) | no | no |
-| `aidevgen-1.2.7-linux-ppc64le-UNTESTED.tar.gz` | Linux on POWER (ppc64le) | the engine only, under an emulator | no |
-| `aidevgen-1.2.7-linux-riscv64-UNTESTED.tar.gz` | Linux on RISC-V (riscv64) | the engine only, under an emulator | no |
-| `aidevgen-1.2.7-linux-loongarch64-UNTESTED.tar.gz` | Linux on LoongArch | no | no |
-| `aidevgen-1.2.7-ios-xcframework-LIBRARY-ONLY-UNTESTED.zip` | iPhone and iPad: a library for app developers, no launcher | no | no |
+| `aidevgen-1.2.7-linux-arm64-PREVIEW.tar.gz` | Linux on an ARM processor | yes: tiny model and launcher, on an ARM machine | not yet |
+| `aidevgen-1.2.7-windows-arm64-PREVIEW.zip` | Windows on ARM (Snapdragon X class) | yes: tiny model and launcher, on an ARM machine | not yet |
+| `aidevgen-1.2.7-macos-arm64-PREVIEW.tar.gz` | Mac with an Apple processor (M1 and later), macOS 13.3 or newer | yes: tiny model and launcher, on an M1 build machine | not yet |
+| `aidevgen-1.2.7-macos-x64-PREVIEW.tar.gz` | Mac with an Intel processor, processor only | yes: tiny model and launcher | not yet |
+| `aidevgen-1.2.7-linux-x64-rocm-PREVIEW.tar.gz` | Linux x64 with an AMD card through ROCm; needs AMD's ROCm kit | on the processor only: tiny model and launcher | not yet |
+| `aidevgen-1.2.7-windows-x64-rocm-PREVIEW.zip` | Windows x64 with an AMD card through ROCm (built for gfx1100 chips); needs AMD's ROCm kit | on the processor only: tiny model and launcher | not yet |
+| `aidevgen-1.2.7-linux-x64-sycl-PREVIEW.tar.gz` | Linux x64 with an Intel card through SYCL; needs Intel's oneAPI run-time | on the processor only: tiny model | not yet |
+| `aidevgen-1.2.7-windows-x64-sycl-PREVIEW.zip` | Windows x64 with an Intel card through SYCL; needs Intel's oneAPI run-time | on the processor only: tiny model and launcher | not yet |
+| `aidevgen-1.2.7-linux-x64-openvino-PREVIEW.tar.gz` | Linux x64 with OpenVINO; needs Intel's OpenVINO run-time | on the processor only: tiny model | not yet |
+| `aidevgen-1.2.7-windows-x64-openvino-PREVIEW.zip` | Windows x64 with OpenVINO; needs Intel's OpenVINO run-time | on the processor only: tiny model and launcher | not yet |
+| `aidevgen-1.2.7-linux-arm64-cuda-PREVIEW.tar.gz` | Linux on ARM with an NVIDIA card (CUDA 13) | on the processor only: tiny model | not yet |
+| `aidevgen-1.2.7-linux-arm64-vulkan-PREVIEW.tar.gz` | Linux on ARM with a Vulkan card | on the processor only: tiny model | not yet |
+| `aidevgen-1.2.7-windows-arm64-vulkan-PREVIEW.zip` | Windows on ARM with a Vulkan card | on the processor only: tiny model, on an ARM machine | not yet |
+| `aidevgen-1.2.7-android-arm64-PREVIEW.tar.gz` | Android (ARM64), for a terminal app such as Termux | no | not yet |
+| `aidevgen-1.2.7-android-arm64-opencl-PREVIEW.tar.gz` | Android (ARM64) with OpenCL for Adreno graphics | no | not yet |
+| `aidevgen-1.2.7-linux-arm64-opencl-PREVIEW.tar.gz` | Linux on ARM with OpenCL for Adreno graphics | no | not yet |
+| `aidevgen-1.2.7-windows-arm64-opencl-PREVIEW.zip` | Windows on ARM with OpenCL for Adreno graphics | no | not yet |
+| `aidevgen-1.2.7-linux-s390x-PREVIEW.tar.gz` | Linux on IBM Z (s390x) | no | not yet |
+| `aidevgen-1.2.7-linux-ppc64le-PREVIEW.tar.gz` | Linux on POWER (ppc64le) | the engine only, under an emulator | not yet |
+| `aidevgen-1.2.7-linux-riscv64-PREVIEW.tar.gz` | Linux on RISC-V (riscv64) | the engine only, under an emulator | not yet |
+| `aidevgen-1.2.7-linux-loongarch64-PREVIEW.tar.gz` | Linux on LoongArch | no | not yet |
+| `aidevgen-1.2.7-ios-xcframework-LIBRARY-ONLY-PREVIEW.zip` | iPhone and iPad: a library for app developers, no launcher | no | not yet |
 
 - By itself the launcher (`aidevgen`) of version 1.2.7 picks NVIDIA (CUDA) cards, Vulkan cards with their own memory, and the processor. In the AMD ROCm, Intel SYCL, OpenVINO, OpenCL and Metal (Mac with an Apple processor) packages the card is listed as an "untested card type" and used when you ask: `aidevgen --library NAME`, or `aidevgen --where gpu` on a PC with no other usable card (not for OpenVINO). Built-in graphics that share the memory are treated the same way. `llama-server` can also be started by hand. The text files in each package say what must be installed first.
 - The AMD ROCm, Intel SYCL and OpenVINO packages hold no file of AMD or Intel. The maker's own kit, which AMD and Intel give out free of charge, has to be installed; a text file in the package says which one.
@@ -519,8 +533,8 @@ accuracy were measured on the **Windows** build, on one machine (a Ryzen 9 5900X
 12 GB); other Windows hardware is expected to work but was not measured. **The Linux build has no
 speed measurements yet** — it has only been functionally tested in a clean Ubuntu 22.04 container.
 
-Packages for other systems are on the v1.2.7 release page with `UNTESTED` in their names: see
-[Untested builds for other systems](#untested-builds-for-other-systems).
+Packages for other systems are on the v1.2.7 release page with `PREVIEW` in their names: see
+[Preview builds for other systems](#preview-builds-for-other-systems).
 
 ## Models
 
