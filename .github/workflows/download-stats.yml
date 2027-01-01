@@ -1,0 +1,38 @@
+# Download stats: records the total number of release downloads once a day and draws the chart in the README.
+#
+# What it does: reads the download counts of all release files from GitHub, puts today's total into
+# downloads.csv and draws downloads-light.svg and downloads-dark.svg again. The three files are kept on the
+# side branch "stats". The main branch is never written.
+#
+# It uses no secret and no action from outside GitHub. Its only sign-in is the token GitHub gives this run,
+# which is limited to this repository.
+#
+# Start it by hand: Actions -> "Download stats" -> Run workflow.
+
+name: Download stats
+
+on:
+  workflow_dispatch: # allows manual triggering
+  schedule:
+    - cron: '17 3 * * *' # every day at 03:17 UTC
+
+permissions:
+  contents: write # to push the branch "stats"
+
+concurrency:
+  group: download-stats
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.repository == 'aiddevgen-dev/aidevgen-engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Get the repository
+        uses: actions/checkout@v6
+
+      - name: Record today's total and draw the chart
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/download_stats.py
