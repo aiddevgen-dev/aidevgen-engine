@@ -3,6 +3,7 @@
 # aidevgen engine: run Qwen4-35B-A3B on your own PC
 
 [![Latest release](https://img.shields.io/github/v/release/aiddevgen-dev/aidevgen-engine?label=latest%20release&color=f5c400)](https://github.com/aiddevgen-dev/aidevgen-engine/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/aiddevgen-dev/aidevgen-engine/total?label=downloads&color=257de0)](#downloads-over-time)
 [![License: free, commercial use allowed](https://img.shields.io/badge/license-free%2C%20commercial%20use%20allowed-2ea44f)](#license)
 [![Models on Hugging Face](https://img.shields.io/badge/models-on%20Hugging%20Face-ffcc4d)](https://huggingface.co/aidevgen)
 
@@ -668,6 +669,18 @@ speed measurements yet** — it has only been functionally tested in a clean Ubu
 
 Packages for other systems are on the v1.2.7 release page with `PREVIEW` in their names: see
 [Preview builds for other systems](#preview-builds-for-other-systems).
+
+### Downloads over time
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/aiddevgen-dev/aidevgen-engine/stats/downloads-dark.svg">
+  <img alt="Line chart: the total number of downloads of all release files, one point per day" src="https://raw.githubusercontent.com/aiddevgen-dev/aidevgen-engine/stats/downloads-light.svg" width="680">
+</picture>
+
+The line is the total of all release files as GitHub counts it, recorded once a day since 30 December 2026.
+GitHub keeps no history of its own, so earlier days cannot be shown. One download is one fetch of a file, by
+a person or by a program. The numbers behind the chart are in
+[downloads.csv](https://github.com/aiddevgen-dev/aidevgen-engine/blob/stats/downloads.csv).
 
 ## Using it in your product
 
